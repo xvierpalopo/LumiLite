@@ -1,0 +1,430 @@
+import Foundation
+import Observation
+
+public enum StudySyncTransition: String, Codable, Equatable, Sendable {
+    case start
+    case pause
+    case resume
+    case finish
+}
+
+public struct ActiveLocalStudySession: Codable, Equatable, Sendable {
+    public let id: String
+    public let mode: StudyTimerMode
+    public var label: String
+    public var subject: String?
+    public var groupId: String?
+    public var together: Bool
+    public let startedAt: Date
+    public var activeSegmentStartedAt: Date?
+    public var accumulatedSeconds: TimeInterval
+    public var flushedMinutesToDay: Int
+
+    public init(
+        id: String = UUID().uuidString,
+        mode: StudyTimerMode,
+        label: String,
+        subject: String? = nil,
+        groupId: String? = nil,
+        together: Bool = false,
+        startedAt: Date = Date(),
+        activeSegmentStartedAt: Date? = Date(),
+        accumulatedSeconds: TimeInterval = 0,
+        flushedMinutesToDay: Int = 0
+    ) {
+        self.id = id
+        self.mode = mode
+        self.label = label
+        self.subject = subject
+        self.groupId = groupId
+        self.together = together
+        self.startedAt = startedAt
+        self.activeSegmentStartedAt = activeSegmentStartedAt
+        self.accumulatedSeconds = max(0, accumulatedSeconds)
+        self.flushedMinutesToDay = max(0, flushedMinutesToDay)
+    }
+
+    public var isPaused: Bool {
+        activeSegmentStartedAt == nil
+    }
+
+    public func totalElapsedSeconds(at now: Date = Date()) -> TimeInterval {
+        if let segmentStart = activeSegmentStartedAt {
+            return accumulatedSeconds + max(0, now.timeIntervalSince(segmentStart))
+        }
+        return accumulatedSeconds
+    }
+}
+
+private struct LocalStudyTrackerSnapshot: Codable {
+    var privacy: SocialPrivacySettings
+    var daysByKey: [String: StudyDayRecord]
+    var sessions: [StudySessionRecord]
+    var activeSession: ActiveLocalStudySession?
+
+    init(
+        privacy: SocialPrivacySettings = SocialPrivacySettings(),
+        daysByKey: [String: StudyDayRecord] = [:],
+        sessions: [StudySessionRecord] = [],
+        activeSession: ActiveLocalStudySession? = nil
+    ) {
+        self.privacy = privacy
+        self.daysByKey = daysByKey
+        self.sessions = sessions
+        self.activeSession = activeSession
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.privacy = (try? container.decodeIfPresent(SocialPrivacySettings.self, forKey: .privacy)) ?? SocialPrivacySettings()
+        self.daysByKey = (try? container.decodeIfPresent([String: StudyDayRecord].self, forKey: .daysByKey)) ?? [:]
+        self.sessions = (try? container.decodeIfPresent([StudySessionRecord].self, forKey: .sessions)) ?? []
+        self.activeSession = try? container.decodeIfPresent(ActiveLocalStudySession.self, forKey: .activeSession)
+    }
+}
+
+/// Local-first JSON study tracker persisted in `~/Library/Application Support/LumiLite/study-tracker.json`.
+/// Works 100% offline across all campuses with zero background timers.
+/// Emits server sync callbacks ONLY at transition points (`start`, `pause`, `resume`, `finish`)
+/// and ONLY when `privacy.shareStudy == true` and `minutes > 0`.
+@MainActor
+@Observable
+public final class LocalStudyTrackerStore {
+    public private(set) var privacy: SocialPrivacySettings = SocialPrivacySettings()
+    public private(set) var daysByKey: [String: StudyDayRecord] = [:]
+    public private(set) var sessions: [StudySessionRecord] = []
+    public private(set) var activeSession: ActiveLocalStudySession?
+
+    /// Invoked strictly on `start`/`pause`/`resume`/`finish` when `privacy.shareStudy == true` and `dayRecord.minutes > 0`.
+    public var onStudySyncTransition: (@Sendable (StudySyncTransition, StudyDayRecord, StudySessionRecord?) async -> Void)?
+
+    private let fileURL: URL
+    private let calendar: Calendar
+
+    public init(
+        directoryURL: URL? = nil,
+        fileName: String = "study-tracker.json",
+        calendar: Calendar = .current
+    ) {
+        self.calendar = calendar
+        let resolvedDir: URL
+        if let directoryURL {
+            resolvedDir = directoryURL
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            resolvedDir = appSupport.appendingPathComponent("LumiLite", isDirectory: true)
+        }
+        self.fileURL = resolvedDir.appendingPathComponent(fileName)
+        loadFromDisk()
+    }
+
+    public var storageFileURL: URL { fileURL }
+
+    public func updatePrivacy(_ update: (inout SocialPrivacySettings) -> Void) {
+        var next = privacy
+        update(&next)
+        guard next != privacy else { return }
+        privacy = next
+        persistToDisk()
+    }
+
+    public func setShareStudy(_ enabled: Bool) {
+        updatePrivacy { $0.shareStudy = enabled }
+    }
+
+    public func setShareSsoName(_ enabled: Bool) {
+        updatePrivacy { $0.shareSsoName = enabled }
+    }
+
+    public func shouldEmitRemoteSync(for record: StudyDayRecord) -> Bool {
+        privacy.shareStudy && record.minutes > 0
+    }
+
+    // MARK: - Transition-Driven Study Tracking
+
+    public func startSession(
+        mode: StudyTimerMode,
+        label: String = "Focus",
+        subject: String? = nil,
+        groupId: String? = nil,
+        together: Bool = false,
+        userId: String = "local",
+        now: Date = Date()
+    ) {
+        let cleanedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedSubject = subject?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedSubject = (cleanedSubject?.isEmpty == false) ? cleanedSubject : nil
+        activeSession = ActiveLocalStudySession(
+            mode: mode,
+            label: cleanedLabel.isEmpty ? "Focus" : String(cleanedLabel.prefix(60)),
+            subject: normalizedSubject,
+            groupId: groupId,
+            together: together,
+            startedAt: now,
+            activeSegmentStartedAt: now,
+            accumulatedSeconds: 0,
+            flushedMinutesToDay: 0
+        )
+        persistToDisk()
+
+        let dayKey = SocialDateCodec.dayKey(for: now, calendar: calendar)
+        if let record = recordForSync(dayKey: dayKey, userId: userId) {
+            emitSyncIfAllowed(transition: .start, dayRecord: record, finishedSession: nil)
+        }
+    }
+
+    public func pauseSession(userId: String = "local", now: Date = Date()) {
+        guard var current = activeSession, let segmentStart = current.activeSegmentStartedAt else {
+            return
+        }
+        current.accumulatedSeconds += max(0, now.timeIntervalSince(segmentStart))
+        current.activeSegmentStartedAt = nil
+
+        let totalMinutes = Int(current.accumulatedSeconds / 60.0)
+        let deltaMinutes = max(0, totalMinutes - current.flushedMinutesToDay)
+        if deltaMinutes > 0 {
+            addMinutesInternal(deltaMinutes, subject: current.subject, on: now, userId: userId)
+            current.flushedMinutesToDay += deltaMinutes
+        }
+
+        activeSession = current
+        persistToDisk()
+
+        let dayKey = SocialDateCodec.dayKey(for: now, calendar: calendar)
+        if let record = recordForSync(dayKey: dayKey, userId: userId) {
+            emitSyncIfAllowed(transition: .pause, dayRecord: record, finishedSession: nil)
+        }
+    }
+
+    public func resumeSession(userId: String = "local", now: Date = Date()) {
+        guard var current = activeSession, current.activeSegmentStartedAt == nil else {
+            return
+        }
+        current.activeSegmentStartedAt = now
+        activeSession = current
+        persistToDisk()
+
+        let dayKey = SocialDateCodec.dayKey(for: now, calendar: calendar)
+        if let record = recordForSync(dayKey: dayKey, userId: userId) {
+            emitSyncIfAllowed(transition: .resume, dayRecord: record, finishedSession: nil)
+        }
+    }
+
+    @discardableResult
+    public func finishSession(
+        note: String? = nil,
+        userId: String = "local",
+        now: Date = Date()
+    ) -> StudySessionRecord? {
+        guard var current = activeSession else { return nil }
+        if let segmentStart = current.activeSegmentStartedAt {
+            current.accumulatedSeconds += max(0, now.timeIntervalSince(segmentStart))
+            current.activeSegmentStartedAt = nil
+        }
+
+        let totalMinutes = Int((current.accumulatedSeconds / 60.0).rounded(.down))
+        let remainingDelta = max(0, totalMinutes - current.flushedMinutesToDay)
+        if remainingDelta > 0 {
+            addMinutesInternal(remainingDelta, subject: current.subject, on: now, userId: userId)
+            current.flushedMinutesToDay += remainingDelta
+        }
+
+        var completedRecord: StudySessionRecord? = nil
+        if totalMinutes >= 1 {
+            let record = StudySessionRecord(
+                id: current.id,
+                userId: userId,
+                mode: current.mode,
+                label: current.label,
+                startedAt: current.startedAt,
+                endedAt: now,
+                minutes: totalMinutes,
+                together: current.together,
+                groupId: current.groupId,
+                note: note
+            )
+            sessions.insert(record, at: 0)
+            if sessions.count > 200 {
+                sessions = Array(sessions.prefix(200))
+            }
+            completedRecord = record
+        }
+
+        activeSession = nil
+        persistToDisk()
+
+        let dayKey = SocialDateCodec.dayKey(for: now, calendar: calendar)
+        if let record = recordForSync(dayKey: dayKey, userId: userId) {
+            emitSyncIfAllowed(transition: .finish, dayRecord: record, finishedSession: completedRecord)
+        }
+
+        return completedRecord
+    }
+
+    public func logManualMinutes(
+        _ minutes: Int,
+        subject: String? = nil,
+        label: String = "Study",
+        userId: String = "local",
+        on date: Date = Date()
+    ) {
+        guard minutes > 0 else { return }
+        addMinutesInternal(minutes, subject: subject, on: date, userId: userId)
+        let session = StudySessionRecord(
+            userId: userId,
+            mode: .stopwatch,
+            label: label,
+            startedAt: date.addingTimeInterval(-Double(minutes * 60)),
+            endedAt: date,
+            minutes: minutes
+        )
+        sessions.insert(session, at: 0)
+        if sessions.count > 200 {
+            sessions = Array(sessions.prefix(200))
+        }
+        persistToDisk()
+
+        let dayKey = SocialDateCodec.dayKey(for: date, calendar: calendar)
+        if let record = recordForSync(dayKey: dayKey, userId: userId) {
+            emitSyncIfAllowed(transition: .finish, dayRecord: record, finishedSession: session)
+        }
+    }
+
+    // MARK: - Stats & Streak Computation
+
+    public func computeStats(now: Date = Date()) -> StudyStreakStats {
+        let minutesByDay = daysByKey.mapValues(\.minutes)
+        let todayStart = calendar.startOfDay(for: now)
+        let todayKey = SocialDateCodec.dayKey(for: todayStart, calendar: calendar)
+        let todayMinutes = minutesByDay[todayKey] ?? 0
+
+        let weekdayFormatter = DateFormatter()
+        weekdayFormatter.locale = Locale(identifier: "en_US_POSIX")
+        weekdayFormatter.dateFormat = "EEE"
+
+        var last7: [DailyStudyPoint] = []
+        var weekTotal = 0
+        for offset in stride(from: -6, through: 0, by: 1) {
+            guard let date = calendar.date(byAdding: .day, value: offset, to: todayStart) else { continue }
+            let key = SocialDateCodec.dayKey(for: date, calendar: calendar)
+            let mins = minutesByDay[key] ?? 0
+            weekTotal += mins
+            last7.append(
+                DailyStudyPoint(
+                    day: key,
+                    weekdayShort: weekdayFormatter.string(from: date),
+                    minutes: mins,
+                    isToday: offset == 0
+                )
+            )
+        }
+
+        var monthTotal = 0
+        for offset in stride(from: -29, through: 0, by: 1) {
+            guard let date = calendar.date(byAdding: .day, value: offset, to: todayStart) else { continue }
+            let key = SocialDateCodec.dayKey(for: date, calendar: calendar)
+            monthTotal += minutesByDay[key] ?? 0
+        }
+
+        let currentStreak = StudyLeaderboardCalculator.currentStreak(
+            minutesByDay: minutesByDay,
+            now: now,
+            calendar: calendar
+        )
+        let longestStreak = StudyLeaderboardCalculator.longestStreak(
+            minutesByDay: minutesByDay,
+            calendar: calendar
+        )
+
+        return StudyStreakStats(
+            currentStreakDays: currentStreak,
+            longestStreakDays: max(longestStreak, currentStreak),
+            todayMinutes: todayMinutes,
+            weekMinutes: weekTotal,
+            monthMinutes: monthTotal,
+            last7Days: last7
+        )
+    }
+
+    public func allDayRecords(userId: String = "local") -> [StudyDayRecord] {
+        daysByKey.values.map { record in
+            StudyDayRecord(
+                userId: userId,
+                day: record.day,
+                minutes: record.minutes,
+                subjects: record.subjects
+            )
+        }.sorted { $0.day < $1.day }
+    }
+
+    // MARK: - Private Helpers
+
+    private func addMinutesInternal(_ minutes: Int, subject: String?, on date: Date, userId: String) {
+        let key = SocialDateCodec.dayKey(for: date, calendar: calendar)
+        var existing = daysByKey[key] ?? StudyDayRecord(userId: userId, day: key, minutes: 0, subjects: [:])
+        existing.minutes += minutes
+        if let subject, !subject.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let clean = String(subject.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+            existing.subjects[clean, default: 0] += minutes
+        }
+        daysByKey[key] = existing
+    }
+
+    private func recordForSync(dayKey: String, userId: String) -> StudyDayRecord? {
+        guard let existing = daysByKey[dayKey], existing.minutes > 0 else {
+            return nil
+        }
+        return StudyDayRecord(
+            userId: userId,
+            day: existing.day,
+            minutes: existing.minutes,
+            subjects: existing.subjects
+        )
+    }
+
+    private func emitSyncIfAllowed(
+        transition: StudySyncTransition,
+        dayRecord: StudyDayRecord,
+        finishedSession: StudySessionRecord?
+    ) {
+        guard shouldEmitRemoteSync(for: dayRecord), let callback = onStudySyncTransition else {
+            return
+        }
+        Task {
+            await callback(transition, dayRecord, finishedSession)
+        }
+    }
+
+    private func loadFromDisk() {
+        guard let data = try? Data(contentsOf: fileURL) else { return }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let snapshot = try? decoder.decode(LocalStudyTrackerSnapshot.self, from: data) else {
+            return
+        }
+        self.privacy = snapshot.privacy
+        self.daysByKey = snapshot.daysByKey
+        self.sessions = snapshot.sessions
+        self.activeSession = snapshot.activeSession
+    }
+
+    private func persistToDisk() {
+        let dir = fileURL.deletingLastPathComponent()
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: dir.path) {
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        let snapshot = LocalStudyTrackerSnapshot(
+            privacy: privacy,
+            daysByKey: daysByKey,
+            sessions: sessions,
+            activeSession: activeSession
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(snapshot) else { return }
+        try? data.write(to: fileURL, options: [.atomic])
+    }
+}

@@ -1,0 +1,32 @@
+# Swift & macOS build artifacts
+.build/
+build/
+.swiftpm/
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+.DS_Store
+
+# Installers, binaries & archives
+*.exe
+*.msi
+*.dmg
+*.pkg
+*.zip
+*.app/
+
+# Secrets & local environment
+.env
+.env.*
+sso.json
+*.keychain
+
+# Local reverse-engineering specs & session handoffs (JANGAN di-push)
+*-spec.md
+lumi-spec.md
+lumi-ui-spec.md
+lumi-mascot-spec.md
+lumi-social-spec.md
+ugm-campus-spec.md
+itb-campus-spec.md
+handoff*.md

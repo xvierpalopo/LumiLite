@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 120" width="420" height="120" role="img" aria-label="Lumi LITE">
+  <!-- Main typography -->
+  <text x="252" y="88" text-anchor="end"
+        font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Helvetica Neue', sans-serif"
+        font-size="76" font-weight="800" letter-spacing="-3" fill="#0F172A">Lumi</text>
+
+  <!-- Pixelated LITE badge (top-right) -->
+  <g transform="translate(262, 22)" shape-rendering="crispEdges">
+    <!-- Stepped pixel container -->
+    <rect x="4" y="0" width="70" height="30" fill="#16A34A"/>
+    <rect x="0" y="4" width="78" height="22" fill="#16A34A"/>
+    <!-- Subtle pixel highlight top edge -->
+    <rect x="4" y="0" width="70" height="2" fill="#22C55E"/>
+    <!-- Subtle pixel shadow bottom edge -->
+    <rect x="4" y="28" width="70" height="2" fill="#15803D"/>
+
+    <!-- Pixel letters: L I T E (3x5 grid per char, 4px unit) -->
+    <g transform="translate(9, 5)" fill="#F0FDF4">
+      <!-- L -->
+      <rect x="0" y="0" width="4" height="20"/>
+      <rect x="4" y="16" width="8" height="4"/>
+      <!-- I -->
+      <rect x="16" y="0" width="12" height="4"/>
+      <rect x="20" y="4" width="4" height="12"/>
+      <rect x="16" y="16" width="12" height="4"/>
+      <!-- T -->
+      <rect x="32" y="0" width="12" height="4"/>
+      <rect x="36" y="4" width="4" height="16"/>
+      <!-- E -->
+      <rect x="48" y="0" width="4" height="20"/>
+      <rect x="52" y="0" width="8" height="4"/>
+      <rect x="52" y="8" width="8" height="4"/>
+      <rect x="52" y="16" width="8" height="4"/>
+    </g>
+  </g>
+</svg>

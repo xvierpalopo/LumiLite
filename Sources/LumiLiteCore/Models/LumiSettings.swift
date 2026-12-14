@@ -1,0 +1,888 @@
+import Foundation
+import Observation
+
+// MARK: - Appearance Enums
+
+public enum ThemeMode: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
+    case dark
+    case light
+    case glass
+    case gradient
+    case auto
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .dark: return "Dark"
+        case .light: return "Light"
+        case .glass: return "Glass"
+        case .gradient: return "Gradient"
+        case .auto: return "Auto"
+        }
+    }
+}
+
+public enum GlassTint: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
+    case auto
+    case dark
+    case light
+
+    public var id: String { rawValue }
+    public var label: String { rawValue.capitalized }
+}
+
+public enum GlassColorMode: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
+    case none
+    case accent
+    case custom
+
+    public var id: String { rawValue }
+    public var label: String { rawValue.capitalized }
+}
+
+public struct CustomGradientColors: Codable, Equatable, Sendable {
+    public var base: String
+    public var a: String
+    public var b: String
+    public var c: String
+
+    public init(
+        base: String = "#0a0d18",
+        a: String = "#2563eb",
+        b: String = "#7c3aed",
+        c: String = "#b45309"
+    ) {
+        self.base = base
+        self.a = a
+        self.b = b
+        self.c = c
+    }
+
+    public static let `default` = CustomGradientColors()
+}
+
+public enum GradientPreset: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
+    case accent
+    case cobalt
+    case graphite
+    case dusk
+    case aurora
+    case ember
+    case custom
+
+    public var id: String { rawValue }
+    public var label: String { rawValue.capitalized }
+
+    public var presetColors: CustomGradientColors? {
+        switch self {
+        case .cobalt:
+            return CustomGradientColors(base: "#8d9fd2", a: "#0b45cf", b: "#d3d9ea", c: "#b4c0df")
+        case .graphite:
+            return CustomGradientColors(base: "#09090b", a: "#45454b", b: "#2a2a2f", c: "#77777f")
+        case .dusk:
+            return CustomGradientColors(base: "#15131f", a: "#34488f", b: "#7b3a6e", c: "#6e6122")
+        case .aurora:
+            return CustomGradientColors(base: "#06131a", a: "#0e9a78", b: "#2a5bd0", c: "#7c3aed")
+        case .ember:
+            return CustomGradientColors(base: "#170a0a", a: "#c2410c", b: "#9d174d", c: "#f59e0b")
+        case .accent, .custom:
+            return nil
+        }
+    }
+}
+
+// MARK: - Pill, Motion, Sound & Language Enums
+
+public enum IdleContentMode: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
+    case clock
+    case lyrics
+    case weather
+    case deadline
+
+    public var id: String { rawValue }
+    public var label: String { rawValue.capitalized }
+}
+
+public enum EqualizerStyle: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
+    case bars
+    case wave
+    case pulse
+
+    public var id: String { rawValue }
+    public var label: String { rawValue.capitalized }
+}
+
+public enum IslandAnimationStyle: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
+    case bouncy
+    case smooth
+    case snappy
+
+    public var id: String { rawValue }
+    public var label: String { rawValue.capitalized }
+
+    public var stiffness: Double {
+        switch self {
+        case .bouncy: return 380
+        case .smooth: return 220
+        case .snappy: return 620
+        }
+    }
+
+    public var damping: Double {
+        switch self {
+        case .bouncy: return 28
+        case .smooth: return 30
+        case .snappy: return 42
+        }
+    }
+
+    public var mass: Double {
+        switch self {
+        case .bouncy: return 0.9
+        case .smooth: return 1.0
+        case .snappy: return 0.8
+        }
+    }
+}
+
+public enum TabAnimationStyle: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
+    case fade
+    case slide
+    case liquid
+    case zoom
+    case stack
+    case flip
+    case blur
+    case rise
+    case morph
+    case elastic
+
+    public var id: String { rawValue }
+    public var label: String { rawValue.capitalized }
+}
+
+public enum SoundPack: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
+    case mech
+    case basic
+    case bubble
+    case press
+
+    public var id: String { rawValue }
+    public var label: String { rawValue.capitalized }
+}
+
+public enum AppLanguage: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
+    case en
+    case id
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .en: return "English"
+        case .id: return "Bahasa Indonesia"
+        }
+    }
+
+    public var locale: Locale {
+        Locale(identifier: self == .id ? "id_ID" : "en_US")
+    }
+}
+
+// MARK: - Lumi Character Customization
+
+public enum LumiEyeShape: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
+    case spirit
+    case soft
+    case round
+    case dot
+    case star
+
+    public var id: String { rawValue }
+    public var label: String { rawValue.capitalized }
+}
+
+public enum LumiEnergy: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
+    case chill
+    case normal
+    case playful
+
+    public var id: String { rawValue }
+    public var label: String {
+        switch self {
+        case .chill: return "Chill"
+        case .normal: return "Usual"
+        case .playful: return "Playful"
+        }
+    }
+}
+
+public enum LumiCursorBehavior: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
+    case glance
+    case stare
+    case off
+
+    public var id: String { rawValue }
+    public var label: String {
+        switch self {
+        case .glance: return "Glance"
+        case .stare: return "Watch"
+        case .off: return "Ignore"
+        }
+    }
+}
+
+public enum LumiPreset: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
+    case classic
+    case friendly
+    case sparkly
+    case sweet
+    case sleepy
+
+    public var id: String { rawValue }
+    public var label: String { rawValue.capitalized }
+}
+
+public struct LumiLook: Codable, Equatable, Sendable {
+    public var shape: LumiEyeShape
+    public var colorHex: String
+    public var bodyHex: String
+    public var size: Double
+    public var gap: Double
+    public var tilt: Double
+    public var glow: Double
+    public var lively: LumiEnergy
+    public var follow: LumiCursorBehavior
+    public var wander: Bool
+    public var sounds: Bool
+    public var x: Double
+    public var y: Double
+
+    public init(
+        shape: LumiEyeShape = .spirit,
+        colorHex: String = "#ffffff",
+        bodyHex: String = "#262843",
+        size: Double = 1.0,
+        gap: Double = 0.0,
+        tilt: Double = 14.0,
+        glow: Double = 1.0,
+        lively: LumiEnergy = .normal,
+        follow: LumiCursorBehavior = .glance,
+        wander: Bool = true,
+        sounds: Bool = true,
+        x: Double = 0.0,
+        y: Double = 0.0
+    ) {
+        self.shape = shape
+        self.colorHex = colorHex
+        self.bodyHex = bodyHex
+        self.size = size
+        self.gap = gap
+        self.tilt = tilt
+        self.glow = glow
+        self.lively = lively
+        self.follow = follow
+        self.wander = wander
+        self.sounds = sounds
+        self.x = x
+        self.y = y
+    }
+
+    public static let classicDefault = LumiLook()
+
+    public mutating func apply(preset: LumiPreset) {
+        switch preset {
+        case .classic:
+            shape = .spirit; colorHex = "#ffffff"; bodyHex = "#262843"
+            size = 1.0; gap = 0; tilt = 14; glow = 1.0
+        case .friendly:
+            shape = .soft; colorHex = "#ffffff"; bodyHex = "#262843"
+            size = 1.05; gap = 0; tilt = 0; glow = 1.0
+        case .sparkly:
+            shape = .star; colorHex = "#ffe08a"; bodyHex = "#1f3a44"
+            size = 1.0; gap = 1; tilt = 0; glow = 1.6
+        case .sweet:
+            shape = .round; colorHex = "#ffb3d1"; bodyHex = "#43263a"
+            size = 1.0; gap = 0; tilt = 0; glow = 1.2
+        case .sleepy:
+            shape = .dot; colorHex = "#9ad7ff"; bodyHex = "#2e2e33"
+            size = 0.95; gap = 2; tilt = -6; glow = 0.6
+        }
+    }
+
+    public static func from(preset: LumiPreset) -> LumiLook {
+        var look = LumiLook.classicDefault
+        look.apply(preset: preset)
+        return look
+    }
+}
+
+// MARK: - Pomodoro Settings
+
+public struct PomodoroSettings: Codable, Equatable, Sendable {
+    public var focus: Int
+    public var short: Int
+    public var long: Int
+    public var every: Int
+
+    public init(focus: Int = 25, short: Int = 5, long: Int = 15, every: Int = 4) {
+        self.focus = min(max(focus, 1), 999)
+        self.short = min(max(short, 1), 999)
+        self.long = min(max(long, 1), 999)
+        self.every = min(max(every, 1), 999)
+    }
+
+    public func toPomodoroConfig(soundEnabled: Bool) -> PomodoroConfig {
+        PomodoroConfig(
+            focusDuration: TimeInterval(max(1, focus) * 60),
+            shortBreakDuration: TimeInterval(max(1, short) * 60),
+            longBreakDuration: TimeInterval(max(1, long) * 60),
+            cyclesBeforeLongBreak: max(1, every),
+            soundEnabled: soundEnabled
+        )
+    }
+}
+
+// MARK: - Navigation Groups & Pages (Non-Social)
+
+public enum NavGroup: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
+    case home
+    case campus
+    case focus
+    case social
+    case files
+    case settings
+
+    public var id: String { rawValue }
+
+    public var symbolName: String {
+        switch self {
+        case .home: return "house.fill"
+        case .campus: return "graduationcap.fill"
+        case .focus: return "target"
+        case .social: return "person.2.fill"
+        case .files: return "folder.fill"
+        case .settings: return "gearshape.fill"
+        }
+    }
+
+    public func title(language: AppLanguage) -> String {
+        switch self {
+        case .home: return language == .id ? "Hari Ini" : "Today"
+        case .campus: return language == .id ? "Kampus" : "Campus"
+        case .focus: return language == .id ? "Fokus" : "Focus"
+        case .social: return language == .id ? "Sosial" : "Social"
+        case .files: return language == .id ? "Berkas" : "Files"
+        case .settings: return language == .id ? "Pengaturan" : "Settings"
+        }
+    }
+
+    public var pages: [LumiPage] {
+        LumiPage.allCases.filter { $0.group == self }
+    }
+}
+
+public enum LumiPage: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
+    case today
+    case calendar
+    case media
+    case weather
+    case classes
+    case deadlines
+    case todo
+    case timer
+    case study
+    case notes
+    case clipboard
+    case deadlist
+    case prompter
+    case social
+    case shelf
+    case apps
+    case lumi
+    case settings
+
+    public var id: String { rawValue }
+
+    public var group: NavGroup {
+        switch self {
+        case .today, .calendar, .media, .weather:
+            return .home
+        case .classes, .deadlines:
+            return .campus
+        case .todo, .timer, .study, .notes, .clipboard, .deadlist, .prompter:
+            return .focus
+        case .social:
+            return .social
+        case .shelf, .apps:
+            return .files
+        case .lumi, .settings:
+            return .settings
+        }
+    }
+
+    public var isAlwaysVisible: Bool {
+        self == .settings
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .today: return "sun.horizon.fill"
+        case .calendar: return "calendar"
+        case .media: return "music.note"
+        case .weather: return "cloud.rain.fill"
+        case .classes: return "book.closed.fill"
+        case .deadlines: return "checklist"
+        case .todo: return "checkmark.circle"
+        case .timer: return "timer"
+        case .study: return "brain.head.profile"
+        case .notes: return "note.text"
+        case .clipboard: return "doc.on.clipboard"
+        case .deadlist: return "calendar.badge.exclamationmark"
+        case .prompter: return "text.alignleft"
+        case .social: return "person.2.fill"
+        case .shelf: return "tray.full.fill"
+        case .apps: return "square.grid.2x2.fill"
+        case .lumi: return "sparkles"
+        case .settings: return "gearshape.fill"
+        }
+    }
+
+    public func title(language: AppLanguage) -> String {
+        switch self {
+        case .today: return language == .id ? "Hari Ini" : "Today"
+        case .calendar: return language == .id ? "Kalender" : "Calendar"
+        case .media: return "Media"
+        case .weather: return language == .id ? "Cuaca" : "Weather"
+        case .classes: return language == .id ? "Kelas" : "Classes"
+        case .deadlines: return "Deadlines"
+        case .todo: return "To-Do"
+        case .timer: return "Timer"
+        case .study: return language == .id ? "Belajar" : "Study"
+        case .notes: return language == .id ? "Catatan" : "Notes"
+        case .clipboard: return "Clipboard"
+        case .deadlist: return language == .id ? "Tenggat" : "Deadlist"
+        case .prompter: return "Prompter"
+        case .social: return language == .id ? "Sosial" : "Social"
+        case .shelf: return "Shelf"
+        case .apps: return "Apps"
+        case .lumi: return "Lumi"
+        case .settings: return language == .id ? "Pengaturan" : "Settings"
+        }
+    }
+
+    public func title(language: AppLanguage, campus: CampusProfile) -> String {
+        switch self {
+        case .classes: return campus.scheduleName
+        case .deadlines: return campus.lmsName
+        default: return title(language: language)
+        }
+    }
+
+    public func title(language: AppLanguage, campus: CampusProfile, uiFacultyMode: UIFacultyMode) -> String {
+        switch self {
+        case .classes: return campus.scheduleName(uiFacultyMode: uiFacultyMode)
+        case .deadlines: return campus.lmsName(uiFacultyMode: uiFacultyMode)
+        default: return title(language: language)
+        }
+    }
+}
+
+// MARK: - Complete Non-Social LumiSettings (1:1 with lumi-ui-spec.md)
+
+public struct LumiSettings: Codable, Equatable, Sendable {
+    public static let accentSwatches: [String] = [
+        "#4ade80", "#60a5fa", "#c084fc", "#f472b6",
+        "#fb923c", "#facc15", "#f87171", "#2dd4bf"
+    ]
+    public static let lumiEyeSwatches: [String] = [
+        "#ffffff", "#ffe08a", "#9ad7ff", "#ffb3d1", "#b8f5c8"
+    ]
+    public static let lumiBodySwatches: [String] = [
+        "#262843", "#1f3a44", "#2b3a2e", "#43263a", "#3a3226", "#2e2e33"
+    ]
+    public static let defaultHiddenPages: [String] = ["prompter", "apps", "shelf"]
+    public static let macDefaultCardW: Double = 480
+    public static let macDefaultCardH: Double = 304
+
+    // 2.1 Appearance
+    public var theme: ThemeMode = .dark
+    public var glassTint: GlassTint = .auto
+    public var glassOpacity: Double = 0.80
+    public var glassColor: GlassColorMode = .none
+    public var glassCustomHex: String = "#60a5fa"
+    public var glassShine: Double = 1.0
+    public var gradientPreset: GradientPreset = .accent
+    public var gradientCustom: CustomGradientColors = .default
+    public var gradientGrain: Double = 0.32
+    public var accentHex: String = "#4ade80"
+    public var accentFromMusic: Bool = true
+
+    // 2.2 System pop-ups
+    public var popVolume: Bool = true
+    public var popBrightness: Bool = true
+    public var popLockKeys: Bool = true
+    public var popCharging: Bool = true
+
+    // 2.3 Resting pill
+    public var idle: IdleContentMode = .lyrics
+    public var idleBars: Bool = true
+    public var eqStyle: EqualizerStyle = .bars
+    public var eqColor: String = "art"
+    public var clockSize: Double = 15
+    public var lyricOffset: Double = 0.35
+    public var hoverPeek: Bool = true
+    public var hoverDwellDelay: Double = NotchHoverPolicy.defaultDwellDelay
+    public var lyricOverflowMarquee: Bool = true
+    public var posX: Double = 0
+    public var posY: Double = 0
+    public var posBottom: Bool = false
+    public var posSide: Int = 0
+
+    // 2.4 Size
+    public var scale: Double = 1.0
+    public var cardW: Double = LumiSettings.macDefaultCardW
+    public var cardFit: Bool = false
+    public var cardH: Double = LumiSettings.macDefaultCardH
+
+    // 2.5 Motion
+    public var anim: IslandAnimationStyle = .bouncy
+    public var tabAnim: TabAnimationStyle = .slide
+
+    // 2.6 Sound
+    public var uiSounds: Bool = true
+    public var soundPack: SoundPack = .mech
+    public var soundVolume: Double = 1.0
+    public var typingSounds: Bool = true
+
+    // 2.7 Pages
+    public var hiddenPages: [String] = LumiSettings.defaultHiddenPages
+
+    // 2.8 Study and focus
+    public var focusMute: Bool = true
+    public var classPill: Bool = true
+    public var classMode: Bool = true
+    public var deadlineAlert: Bool = true
+    public var wellbeing: Bool = true
+    public var pomodoro: PomodoroSettings = PomodoroSettings()
+
+    // 2.9 Clipboard privacy
+    public var clipPaused: Bool = false
+    public var clipMask: Bool = false
+    public var clipSkipSecrets: Bool = true
+    public var clipAutoClear: Int = 5
+
+    // 2.10 General
+    public var language: AppLanguage = .en
+    public var campusProfile: CampusProfile = .ui
+    public var uiFacultyMode: UIFacultyMode = .fasilkom
+    public var uiSceleEnabled: Bool = true
+    public var uiEmas3Enabled: Bool = false
+    public var hasCompletedCampusOnboarding: Bool = false
+    public var catchUp: Bool = true
+    public var sceleAutoTodo: Bool = false
+    public var studyPlan: Bool = false
+    public var lumi: Bool = true
+    public var lumiNudges: Bool = true
+    public var lumiClock: Bool = true
+    public var lumiCalm: Bool = false
+    public var callMe: String = ""
+    public var hideInFullscreen: Bool = true
+    public var smartMode: Bool = false
+    public var clock24: Bool = true
+    public var fahrenheit: Bool = false
+    public var weatherAlerts: Bool = false
+    public var weatherAuto: Bool = false
+    public var monitor: Int = 0
+
+    // 2.11 Internal
+    public var keepOpen: Bool = false
+    public var lumiLook: LumiLook = .classicDefault
+    public var city: String = ""
+
+    public init() {}
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = LumiSettings()
+        self.theme = try c.decodeIfPresent(ThemeMode.self, forKey: .theme) ?? d.theme
+        self.glassTint = try c.decodeIfPresent(GlassTint.self, forKey: .glassTint) ?? d.glassTint
+        self.glassOpacity = try c.decodeIfPresent(Double.self, forKey: .glassOpacity) ?? d.glassOpacity
+        self.glassColor = try c.decodeIfPresent(GlassColorMode.self, forKey: .glassColor) ?? d.glassColor
+        self.glassCustomHex = try c.decodeIfPresent(String.self, forKey: .glassCustomHex) ?? d.glassCustomHex
+        self.glassShine = try c.decodeIfPresent(Double.self, forKey: .glassShine) ?? d.glassShine
+        self.gradientPreset = try c.decodeIfPresent(GradientPreset.self, forKey: .gradientPreset) ?? d.gradientPreset
+        self.gradientCustom = try c.decodeIfPresent(CustomGradientColors.self, forKey: .gradientCustom) ?? d.gradientCustom
+        self.gradientGrain = try c.decodeIfPresent(Double.self, forKey: .gradientGrain) ?? d.gradientGrain
+        self.accentHex = try c.decodeIfPresent(String.self, forKey: .accentHex) ?? d.accentHex
+        self.accentFromMusic = try c.decodeIfPresent(Bool.self, forKey: .accentFromMusic) ?? d.accentFromMusic
+        self.popVolume = try c.decodeIfPresent(Bool.self, forKey: .popVolume) ?? d.popVolume
+        self.popBrightness = try c.decodeIfPresent(Bool.self, forKey: .popBrightness) ?? d.popBrightness
+        self.popLockKeys = try c.decodeIfPresent(Bool.self, forKey: .popLockKeys) ?? d.popLockKeys
+        self.popCharging = try c.decodeIfPresent(Bool.self, forKey: .popCharging) ?? d.popCharging
+        self.idle = try c.decodeIfPresent(IdleContentMode.self, forKey: .idle) ?? d.idle
+        self.idleBars = try c.decodeIfPresent(Bool.self, forKey: .idleBars) ?? d.idleBars
+        self.eqStyle = try c.decodeIfPresent(EqualizerStyle.self, forKey: .eqStyle) ?? d.eqStyle
+        self.eqColor = try c.decodeIfPresent(String.self, forKey: .eqColor) ?? d.eqColor
+        self.clockSize = try c.decodeIfPresent(Double.self, forKey: .clockSize) ?? d.clockSize
+        self.lyricOffset = try c.decodeIfPresent(Double.self, forKey: .lyricOffset) ?? d.lyricOffset
+        self.hoverPeek = try c.decodeIfPresent(Bool.self, forKey: .hoverPeek) ?? d.hoverPeek
+        self.hoverDwellDelay = try c.decodeIfPresent(Double.self, forKey: .hoverDwellDelay) ?? d.hoverDwellDelay
+        self.lyricOverflowMarquee = try c.decodeIfPresent(Bool.self, forKey: .lyricOverflowMarquee) ?? d.lyricOverflowMarquee
+        self.posX = try c.decodeIfPresent(Double.self, forKey: .posX) ?? d.posX
+        self.posY = try c.decodeIfPresent(Double.self, forKey: .posY) ?? d.posY
+        self.posBottom = try c.decodeIfPresent(Bool.self, forKey: .posBottom) ?? d.posBottom
+        self.posSide = try c.decodeIfPresent(Int.self, forKey: .posSide) ?? d.posSide
+        self.scale = try c.decodeIfPresent(Double.self, forKey: .scale) ?? d.scale
+        self.cardW = try c.decodeIfPresent(Double.self, forKey: .cardW) ?? d.cardW
+        self.cardFit = try c.decodeIfPresent(Bool.self, forKey: .cardFit) ?? d.cardFit
+        self.cardH = try c.decodeIfPresent(Double.self, forKey: .cardH) ?? d.cardH
+        self.anim = try c.decodeIfPresent(IslandAnimationStyle.self, forKey: .anim) ?? d.anim
+        self.tabAnim = try c.decodeIfPresent(TabAnimationStyle.self, forKey: .tabAnim) ?? d.tabAnim
+        self.uiSounds = try c.decodeIfPresent(Bool.self, forKey: .uiSounds) ?? d.uiSounds
+        self.soundPack = try c.decodeIfPresent(SoundPack.self, forKey: .soundPack) ?? d.soundPack
+        self.soundVolume = try c.decodeIfPresent(Double.self, forKey: .soundVolume) ?? d.soundVolume
+        self.typingSounds = try c.decodeIfPresent(Bool.self, forKey: .typingSounds) ?? d.typingSounds
+        self.hiddenPages = try c.decodeIfPresent([String].self, forKey: .hiddenPages) ?? d.hiddenPages
+        self.focusMute = try c.decodeIfPresent(Bool.self, forKey: .focusMute) ?? d.focusMute
+        self.classPill = try c.decodeIfPresent(Bool.self, forKey: .classPill) ?? d.classPill
+        self.classMode = try c.decodeIfPresent(Bool.self, forKey: .classMode) ?? d.classMode
+        self.deadlineAlert = try c.decodeIfPresent(Bool.self, forKey: .deadlineAlert) ?? d.deadlineAlert
+        self.wellbeing = try c.decodeIfPresent(Bool.self, forKey: .wellbeing) ?? d.wellbeing
+        self.pomodoro = try c.decodeIfPresent(PomodoroSettings.self, forKey: .pomodoro) ?? d.pomodoro
+        self.clipPaused = try c.decodeIfPresent(Bool.self, forKey: .clipPaused) ?? d.clipPaused
+        self.clipMask = try c.decodeIfPresent(Bool.self, forKey: .clipMask) ?? d.clipMask
+        self.clipSkipSecrets = try c.decodeIfPresent(Bool.self, forKey: .clipSkipSecrets) ?? d.clipSkipSecrets
+        self.clipAutoClear = try c.decodeIfPresent(Int.self, forKey: .clipAutoClear) ?? d.clipAutoClear
+        self.language = try c.decodeIfPresent(AppLanguage.self, forKey: .language) ?? d.language
+        self.campusProfile = try c.decodeIfPresent(CampusProfile.self, forKey: .campusProfile) ?? d.campusProfile
+        let decodedFacultyMode = try c.decodeIfPresent(UIFacultyMode.self, forKey: .uiFacultyMode) ?? d.uiFacultyMode
+        self.uiFacultyMode = decodedFacultyMode
+        self.uiSceleEnabled = try c.decodeIfPresent(Bool.self, forKey: .uiSceleEnabled) ?? (decodedFacultyMode == .fasilkom)
+        self.uiEmas3Enabled = try c.decodeIfPresent(Bool.self, forKey: .uiEmas3Enabled) ?? (decodedFacultyMode == .nonFasilkom)
+        self.hasCompletedCampusOnboarding = try c.decodeIfPresent(Bool.self, forKey: .hasCompletedCampusOnboarding) ?? d.hasCompletedCampusOnboarding
+        self.catchUp = try c.decodeIfPresent(Bool.self, forKey: .catchUp) ?? d.catchUp
+        self.sceleAutoTodo = try c.decodeIfPresent(Bool.self, forKey: .sceleAutoTodo) ?? d.sceleAutoTodo
+        self.studyPlan = try c.decodeIfPresent(Bool.self, forKey: .studyPlan) ?? d.studyPlan
+        self.lumi = try c.decodeIfPresent(Bool.self, forKey: .lumi) ?? d.lumi
+        self.lumiNudges = try c.decodeIfPresent(Bool.self, forKey: .lumiNudges) ?? d.lumiNudges
+        self.lumiClock = try c.decodeIfPresent(Bool.self, forKey: .lumiClock) ?? d.lumiClock
+        self.lumiCalm = try c.decodeIfPresent(Bool.self, forKey: .lumiCalm) ?? d.lumiCalm
+        self.callMe = try c.decodeIfPresent(String.self, forKey: .callMe) ?? d.callMe
+        self.hideInFullscreen = try c.decodeIfPresent(Bool.self, forKey: .hideInFullscreen) ?? d.hideInFullscreen
+        self.smartMode = try c.decodeIfPresent(Bool.self, forKey: .smartMode) ?? d.smartMode
+        self.clock24 = try c.decodeIfPresent(Bool.self, forKey: .clock24) ?? d.clock24
+        self.fahrenheit = try c.decodeIfPresent(Bool.self, forKey: .fahrenheit) ?? d.fahrenheit
+        self.weatherAlerts = try c.decodeIfPresent(Bool.self, forKey: .weatherAlerts) ?? d.weatherAlerts
+        self.weatherAuto = try c.decodeIfPresent(Bool.self, forKey: .weatherAuto) ?? d.weatherAuto
+        self.monitor = try c.decodeIfPresent(Int.self, forKey: .monitor) ?? d.monitor
+        self.keepOpen = try c.decodeIfPresent(Bool.self, forKey: .keepOpen) ?? d.keepOpen
+        self.lumiLook = try c.decodeIfPresent(LumiLook.self, forKey: .lumiLook) ?? d.lumiLook
+        self.city = try c.decodeIfPresent(String.self, forKey: .city) ?? d.city
+    }
+
+    public func isPageVisible(_ page: LumiPage) -> Bool {
+        if page.isAlwaysVisible { return true }
+        return !hiddenPages.contains(page.rawValue)
+    }
+
+    public func visiblePages(in group: NavGroup) -> [LumiPage] {
+        group.pages.filter { isPageVisible($0) }
+    }
+
+    public var visibleGroups: [NavGroup] {
+        NavGroup.allCases.filter { !visiblePages(in: $0).isEmpty }
+    }
+
+    public var allVisiblePages: [LumiPage] {
+        LumiPage.allCases.filter { isPageVisible($0) }
+    }
+
+    public var isUISceleActive: Bool {
+        uiFacultyMode == .fasilkom || uiSceleEnabled
+    }
+
+    public var isUIEmas3Active: Bool {
+        uiFacultyMode == .nonFasilkom || uiEmas3Enabled
+    }
+
+    public var activeAcademicProfile: AcademicProfileSelection {
+        AcademicProfileSelection(
+            campus: campusProfile,
+            uiFacultyMode: campusProfile == .ui ? uiFacultyMode : nil
+        )
+    }
+}
+
+// MARK: - Persistent SettingsStore
+
+@MainActor
+@Observable
+public final class SettingsStore {
+    public nonisolated static let settingsKey = "di.settings"
+    public nonisolated static let openSectionsKey = "di.settings.open"
+
+    public var settings: LumiSettings {
+        didSet {
+            if settings != oldValue {
+                persistSettings()
+                onSettingsChanged?(settings)
+            }
+        }
+    }
+
+    public var openSections: Set<String> {
+        didSet {
+            if openSections != oldValue {
+                persistOpenSections()
+            }
+        }
+    }
+
+    public var onSettingsChanged: ((LumiSettings) -> Void)?
+
+    private let userDefaults: UserDefaults
+    private let key: String
+    private let sectionsKey: String
+
+    public init(
+        userDefaults: UserDefaults = .standard,
+        key: String = SettingsStore.settingsKey,
+        sectionsKey: String = SettingsStore.openSectionsKey
+    ) {
+        self.userDefaults = userDefaults
+        self.key = key
+        self.sectionsKey = sectionsKey
+
+        if let data = userDefaults.data(forKey: key),
+           let decoded = try? JSONDecoder().decode(LumiSettings.self, from: data) {
+            self.settings = decoded
+        } else {
+            self.settings = LumiSettings()
+        }
+
+        if let saved = userDefaults.stringArray(forKey: sectionsKey) {
+            self.openSections = Set(saved)
+        } else {
+            self.openSections = ["Appearance"]
+        }
+    }
+
+    public func setAccentHex(_ hex: String) {
+        settings.accentHex = hex
+        settings.accentFromMusic = false
+    }
+
+    public func setStudyPlan(_ enabled: Bool) {
+        settings.studyPlan = enabled
+        if enabled {
+            settings.hiddenPages.removeAll { $0 == LumiPage.calendar.rawValue }
+        }
+    }
+
+    public func setPageVisible(_ page: LumiPage, visible: Bool) {
+        guard !page.isAlwaysVisible else { return }
+        if visible {
+            settings.hiddenPages.removeAll { $0 == page.rawValue }
+        } else if !settings.hiddenPages.contains(page.rawValue) {
+            settings.hiddenPages.append(page.rawValue)
+        }
+    }
+
+    public func setCallMe(_ raw: String) {
+        settings.callMe = String(raw.prefix(24))
+    }
+
+    public func selectCampus(
+        _ campus: CampusProfile,
+        uiFacultyMode: UIFacultyMode? = nil,
+        completeOnboarding: Bool = true
+    ) {
+        var updated = settings
+        updated.campusProfile = campus
+        if campus == .ui, let mode = uiFacultyMode {
+            updated.uiFacultyMode = mode
+            updated.uiSceleEnabled = (mode == .fasilkom)
+            updated.uiEmas3Enabled = (mode == .nonFasilkom)
+        }
+        if completeOnboarding {
+            updated.hasCompletedCampusOnboarding = true
+        }
+        settings = updated
+    }
+
+    public func setUIFacultyMode(_ mode: UIFacultyMode) {
+        var updated = settings
+        updated.uiFacultyMode = mode
+        updated.uiSceleEnabled = (mode == .fasilkom)
+        updated.uiEmas3Enabled = (mode == .nonFasilkom)
+        settings = updated
+    }
+
+    public func setUILMSSource(_ source: UILMSSource, enabled: Bool) {
+        var updated = settings
+        let primary = updated.uiFacultyMode.primarySource
+        switch source {
+        case .scele:
+            updated.uiSceleEnabled = (primary == .scele) ? true : enabled
+        case .emas3:
+            updated.uiEmas3Enabled = (primary == .emas3) ? true : enabled
+        }
+        settings = updated
+    }
+
+    public func applyProfileSwitch(_ decision: CampusSwitchDecision) {
+        var updated = settings
+        updated.campusProfile = decision.to.campus
+        updated.hasCompletedCampusOnboarding = true
+        if decision.to.campus == .ui {
+            let mode = decision.to.uiFacultyMode ?? .fasilkom
+            updated.uiFacultyMode = mode
+            updated.uiSceleEnabled = (mode == .fasilkom)
+            updated.uiEmas3Enabled = (mode == .nonFasilkom)
+        }
+        settings = updated
+    }
+
+    public func skipCampusOnboarding() {
+        guard !settings.hasCompletedCampusOnboarding else { return }
+        settings.hasCompletedCampusOnboarding = true
+    }
+
+    public func resetSize() {
+        settings.scale = 1.0
+        settings.cardW = LumiSettings.macDefaultCardW
+        settings.cardFit = false
+        settings.cardH = LumiSettings.macDefaultCardH
+    }
+
+    public func resetPosition() {
+        settings.posX = 0
+        settings.posY = 0
+        settings.posBottom = false
+        settings.posSide = 0
+    }
+
+    public func resetLumiLook() {
+        settings.lumiLook = .classicDefault
+    }
+
+    public func toggleSection(_ name: String) {
+        if openSections.contains(name) {
+            openSections.remove(name)
+        } else {
+            openSections.insert(name)
+        }
+    }
+
+    private func persistSettings() {
+        if let data = try? JSONEncoder().encode(settings) {
+            userDefaults.set(data, forKey: key)
+        }
+    }
+
+    private func persistOpenSections() {
+        userDefaults.set(Array(openSections).sorted(), forKey: sectionsKey)
+    }
+}

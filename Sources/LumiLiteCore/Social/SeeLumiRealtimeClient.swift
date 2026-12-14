@@ -1,0 +1,591 @@
+import AppKit
+import Foundation
+import Observation
+
+// MARK: - Phoenix Channels Wire Protocol
+
+public struct PhoenixFrame: Equatable, Sendable {
+    public let topic: String
+    public let event: String
+    public let payload: [String: SocialJSONValue]
+    public let ref: String?
+    public let joinRef: String?
+
+    public init(
+        topic: String,
+        event: String,
+        payload: [String: SocialJSONValue] = [:],
+        ref: String? = nil,
+        joinRef: String? = nil
+    ) {
+        self.topic = topic
+        self.event = event
+        self.payload = payload
+        self.ref = ref
+        self.joinRef = joinRef
+    }
+
+    public static func heartbeat(ref: String) -> PhoenixFrame {
+        PhoenixFrame(topic: "phoenix", event: "heartbeat", payload: [:], ref: ref, joinRef: nil)
+    }
+
+    public static func phxJoin(
+        topic: String,
+        ref: String,
+        joinRef: String,
+        payload: [String: SocialJSONValue] = [:]
+    ) -> PhoenixFrame {
+        PhoenixFrame(topic: topic, event: "phx_join", payload: payload, ref: ref, joinRef: joinRef)
+    }
+
+    public static func phxLeave(topic: String, ref: String) -> PhoenixFrame {
+        PhoenixFrame(topic: topic, event: "phx_leave", payload: [:], ref: ref, joinRef: nil)
+    }
+
+    public static func accessToken(topic: String, ref: String, token: String) -> PhoenixFrame {
+        PhoenixFrame(
+            topic: topic,
+            event: "access_token",
+            payload: ["access_token": .string(token)],
+            ref: ref,
+            joinRef: nil
+        )
+    }
+
+    public static func presenceTrack(
+        topic: String,
+        ref: String,
+        payload: [String: SocialJSONValue]
+    ) -> PhoenixFrame {
+        PhoenixFrame(
+            topic: topic,
+            event: "presence",
+            payload: [
+                "type": .string("presence"),
+                "event": .string("track"),
+                "payload": .object(payload)
+            ],
+            ref: ref,
+            joinRef: nil
+        )
+    }
+
+    public func encode() throws -> String {
+        var obj: [String: SocialJSONValue] = [
+            "topic": .string(topic),
+            "event": .string(event),
+            "payload": .object(payload)
+        ]
+        if let ref { obj["ref"] = .string(ref) } else { obj["ref"] = .null }
+        if let joinRef { obj["join_ref"] = .string(joinRef) }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(obj)
+        guard let str = String(data: data, encoding: .utf8) else {
+            throw SocialError.decodingError("Unable to encode Phoenix frame to UTF-8.")
+        }
+        return str
+    }
+
+    /// Defensively decodes both Phoenix v1 JSON objects and v2 5-element arrays `[join_ref, ref, topic, event, payload]`.
+    public static func decode(from text: String) throws -> PhoenixFrame {
+        let data = Data(text.utf8)
+        let decoded = try JSONDecoder().decode(SocialJSONValue.self, from: data)
+
+        if case .object(let dict) = decoded {
+            guard let topic = dict["topic"]?.stringValue,
+                  let event = dict["event"]?.stringValue else {
+                throw SocialError.decodingError("Phoenix frame missing topic or event.")
+            }
+            let payload = dict["payload"]?.objectValue ?? [:]
+            let ref = dict["ref"]?.stringValue
+            let joinRef = dict["join_ref"]?.stringValue
+            return PhoenixFrame(topic: topic, event: event, payload: payload, ref: ref, joinRef: joinRef)
+        }
+
+        if case .array(let arr) = decoded, arr.count >= 5 {
+            let joinRef = arr[0].stringValue
+            let ref = arr[1].stringValue
+            guard let topic = arr[2].stringValue,
+                  let event = arr[3].stringValue else {
+                throw SocialError.decodingError("Phoenix v2 array frame missing topic or event.")
+            }
+            let payload = arr[4].objectValue ?? [:]
+            return PhoenixFrame(topic: topic, event: event, payload: payload, ref: ref, joinRef: joinRef)
+        }
+
+        throw SocialError.decodingError("Unrecognized Phoenix frame JSON format.")
+    }
+}
+
+// MARK: - WebSocket Abstraction
+
+public protocol RealtimeWebSocketTask: AnyObject, Sendable {
+    func resume()
+    func sendText(_ text: String) async throws
+    func receiveText() async throws -> String
+    func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?)
+}
+
+public final class URLSessionRealtimeSocket: RealtimeWebSocketTask, @unchecked Sendable {
+    private let task: URLSessionWebSocketTask
+
+    public init(url: URL, session: URLSession = .shared) {
+        self.task = session.webSocketTask(with: url)
+    }
+
+    public func resume() {
+        task.resume()
+    }
+
+    public func sendText(_ text: String) async throws {
+        try await task.send(.string(text))
+    }
+
+    public func receiveText() async throws -> String {
+        let message = try await task.receive()
+        switch message {
+        case .string(let text):
+            return text
+        case .data(let data):
+            return String(data: data, encoding: .utf8) ?? ""
+        @unknown default:
+            return ""
+        }
+    }
+
+    public func cancel(with closeCode: URLSessionWebSocketTask.CloseCode, reason: Data?) {
+        task.cancel(with: closeCode, reason: reason)
+    }
+}
+
+// MARK: - Realtime Connection State
+
+public enum RealtimeConnectionState: Equatable, Sendable {
+    case disconnected
+    case connecting
+    case connected
+    case pausedForSleep
+}
+
+// MARK: - Battery-Saving Supabase Realtime Phoenix Channels Client
+
+/// Native `URLSessionWebSocketTask` client for Supabase Realtime Phoenix Channels (`lumi-social-spec.md` §4).
+/// - 30s Phoenix heartbeat, 60s `last_seen` presence heartbeat, 180s offline threshold.
+/// - Connects ONLY when signed in and awake.
+/// - Immediately disconnects & invalidates timers on `willSleepNotification`, `screensDidSleepNotification`, and screen lock.
+/// - Reconnects with exponential backoff on wake/unlock.
+@MainActor
+@Observable
+public final class SeeLumiRealtimeClient {
+    public nonisolated static let heartbeatInterval: TimeInterval = 30
+    public nonisolated static let lastSeenInterval: TimeInterval = 60
+    public nonisolated static let offlineThreshold: TimeInterval = 180
+    public nonisolated static let backoffScheduleSeconds: [TimeInterval] = [
+        0.01, 0.05, 0.1, 0.15, 0.2, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0
+    ]
+
+    public private(set) var connectionState: RealtimeConnectionState = .disconnected
+    public private(set) var joinedTopics: Set<String> = []
+    public private(set) var friendPresences: [String: FriendPresence] = [:]
+    public private(set) var isSystemAsleep: Bool = false
+    public private(set) var reconnectAttempt: Int = 0
+
+    public var hasActiveHeartbeatTimer: Bool { heartbeatTimer != nil }
+    public var hasActiveLastSeenTimer: Bool { lastSeenTimer != nil }
+
+    public var onLastSeenTick: (@Sendable (_ userId: String, _ accessToken: String) async -> Void)?
+    public var onRealtimeEvent: ((PhoenixFrame) -> Void)?
+    public var onPresenceUpdated: (([String: FriendPresence]) -> Void)?
+
+    private let config: SeeLumiAPIConfig
+    private let socketFactory: @Sendable (URL) -> any RealtimeWebSocketTask
+    private let observeSystemNotifications: Bool
+
+    private var activeSession: SocialSession?
+    private var studyGroupIds: Set<String> = []
+    private var socketTask: (any RealtimeWebSocketTask)?
+    private var receiveLoopTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var heartbeatTimer: Timer?
+    private var lastSeenTimer: Timer?
+    private var refCounter: Int = 0
+
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var distributedObservers: [NSObjectProtocol] = []
+
+    public init(
+        config: SeeLumiAPIConfig = SeeLumiAPIConfig(),
+        socketFactory: (@Sendable (URL) -> any RealtimeWebSocketTask)? = nil,
+        observeSystemNotifications: Bool = true
+    ) {
+        self.config = config
+        self.socketFactory = socketFactory ?? { url in URLSessionRealtimeSocket(url: url) }
+        self.observeSystemNotifications = observeSystemNotifications
+
+        if observeSystemNotifications {
+            installSleepAndLockObservers()
+        }
+    }
+
+    public func stopObservers() {
+        for token in workspaceObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
+        workspaceObservers.removeAll()
+
+        for token in distributedObservers {
+            DistributedNotificationCenter.default().removeObserver(token)
+        }
+        distributedObservers.removeAll()
+    }
+
+    // MARK: - Lifecycle
+
+    public func connect(session: SocialSession, studyGroupIds: [String] = []) {
+        guard !session.accessToken.isEmpty, !session.userId.isEmpty else {
+            disconnect()
+            return
+        }
+        self.activeSession = session
+        self.studyGroupIds = Set(studyGroupIds.filter { !$0.isEmpty })
+
+        guard !isSystemAsleep else {
+            connectionState = .pausedForSleep
+            return
+        }
+
+        openSocket(for: session)
+    }
+
+    public func updateAccessToken(_ newSession: SocialSession) {
+        self.activeSession = newSession
+        guard connectionState == .connected, let socket = socketTask else { return }
+        let topics = joinedTopics
+        for topic in topics {
+            let frame = PhoenixFrame.accessToken(topic: topic, ref: nextRef(), token: newSession.accessToken)
+            if let encoded = try? frame.encode() {
+                Task { try? await socket.sendText(encoded) }
+            }
+        }
+    }
+
+    public func joinStudyGroup(_ groupId: String) {
+        let cleaned = groupId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        studyGroupIds.insert(cleaned)
+        guard connectionState == .connected, let session = activeSession else { return }
+        sendJoin(topic: "realtime:study-\(cleaned)", token: session.accessToken)
+    }
+
+    public func disconnect() {
+        activeSession = nil
+        reconnectAttempt = 0
+        teardownSocketAndTimers()
+        connectionState = .disconnected
+    }
+
+    // MARK: - Sleep / Screen Lock Auto-Disconnect (Battery Guard)
+
+    public func handleSystemWillSleep() {
+        isSystemAsleep = true
+        reconnectAttempt = 0
+        teardownSocketAndTimers()
+        connectionState = activeSession != nil ? .pausedForSleep : .disconnected
+    }
+
+    public func handleSystemDidWake() {
+        isSystemAsleep = false
+        guard let session = activeSession else {
+            connectionState = .disconnected
+            return
+        }
+        scheduleReconnect(for: session)
+    }
+
+    public static func backoffDelay(forAttempt attempt: Int) -> TimeInterval {
+        let idx = min(max(attempt, 0), backoffScheduleSeconds.count - 1)
+        return backoffScheduleSeconds[idx]
+    }
+
+    // MARK: - Inbound Frame Processing (Testable)
+
+    public func handleInboundFrame(_ frame: PhoenixFrame) {
+        if frame.event == "presence_state" {
+            parsePresenceState(frame.payload, topic: frame.topic)
+        } else if frame.event == "presence_diff" {
+            parsePresenceDiff(frame.payload, topic: frame.topic)
+        }
+        onRealtimeEvent?(frame)
+    }
+
+    // MARK: - Private Socket & Timer Management
+
+    private func openSocket(for session: SocialSession) {
+        teardownSocketAndTimers()
+        connectionState = .connecting
+
+        let wsURL = config.realtimeWebSocketURL(vsn: "1.0.0")
+        let socket = socketFactory(wsURL)
+        self.socketTask = socket
+        socket.resume()
+
+        connectionState = .connected
+        reconnectAttempt = 0
+
+        let socialTopic = "realtime:social-\(session.userId)"
+        let groupsTopic = "realtime:groups-\(session.userId)"
+        sendJoin(topic: socialTopic, token: session.accessToken)
+        sendJoin(topic: groupsTopic, token: session.accessToken)
+        for gid in studyGroupIds {
+            sendJoin(topic: "realtime:study-\(gid)", token: session.accessToken)
+        }
+
+        startHeartbeatTimer()
+        startLastSeenTimer()
+
+        receiveLoopTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    let text = try await socket.receiveText()
+                    if Task.isCancelled { break }
+                    if let frame = try? PhoenixFrame.decode(from: text) {
+                        self?.handleInboundFrame(frame)
+                    }
+                } catch {
+                    if !Task.isCancelled {
+                        self?.handleSocketDrop()
+                    }
+                    break
+                }
+            }
+        }
+    }
+
+    private func handleSocketDrop() {
+        guard !isSystemAsleep, let session = activeSession else {
+            teardownSocketAndTimers()
+            connectionState = isSystemAsleep ? .pausedForSleep : .disconnected
+            return
+        }
+        teardownSocketAndTimers()
+        connectionState = .disconnected
+        scheduleReconnect(for: session)
+    }
+
+    private func scheduleReconnect(for session: SocialSession) {
+        reconnectTask?.cancel()
+        let delay = Self.backoffDelay(forAttempt: reconnectAttempt)
+        reconnectAttempt += 1
+
+        reconnectTask = Task { [weak self] in
+            let nanos = UInt64(max(0.01, delay) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled, let self, !self.isSystemAsleep, let current = self.activeSession else {
+                return
+            }
+            if current.userId == session.userId {
+                self.openSocket(for: current)
+            }
+        }
+    }
+
+    private func sendJoin(topic: String, token: String) {
+        guard let socket = socketTask else { return }
+        let ref = nextRef()
+        let frame = PhoenixFrame.phxJoin(
+            topic: topic,
+            ref: ref,
+            joinRef: ref,
+            payload: ["access_token": .string(token)]
+        )
+        joinedTopics.insert(topic)
+        if let encoded = try? frame.encode() {
+            Task { try? await socket.sendText(encoded) }
+        }
+    }
+
+    private func startHeartbeatTimer() {
+        heartbeatTimer?.invalidate()
+        let timer = Timer(timeInterval: Self.heartbeatInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.sendHeartbeat()
+            }
+        }
+        timer.tolerance = 2.0
+        RunLoop.main.add(timer, forMode: .common)
+        heartbeatTimer = timer
+    }
+
+    private func startLastSeenTimer() {
+        lastSeenTimer?.invalidate()
+        let timer = Timer(timeInterval: Self.lastSeenInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let session = self.activeSession, !self.isSystemAsleep else { return }
+                await self.onLastSeenTick?(session.userId, session.accessToken)
+            }
+        }
+        timer.tolerance = 5.0
+        RunLoop.main.add(timer, forMode: .common)
+        lastSeenTimer = timer
+    }
+
+    private func sendHeartbeat() {
+        guard !isSystemAsleep, connectionState == .connected, let socket = socketTask else { return }
+        let frame = PhoenixFrame.heartbeat(ref: nextRef())
+        if let encoded = try? frame.encode() {
+            Task { try? await socket.sendText(encoded) }
+        }
+    }
+
+    private func teardownSocketAndTimers() {
+        heartbeatTimer?.invalidate()
+        heartbeatTimer = nil
+
+        lastSeenTimer?.invalidate()
+        lastSeenTimer = nil
+
+        reconnectTask?.cancel()
+        reconnectTask = nil
+
+        receiveLoopTask?.cancel()
+        receiveLoopTask = nil
+
+        socketTask?.cancel(with: .goingAway, reason: nil)
+        socketTask = nil
+
+        joinedTopics.removeAll()
+    }
+
+    private func nextRef() -> String {
+        refCounter += 1
+        return String(refCounter)
+    }
+
+    private func parsePresenceState(_ payload: [String: SocialJSONValue], topic: String) {
+        let groupId = extractGroupId(from: topic)
+        var updated = friendPresences
+        for (key, value) in payload {
+            if let presence = extractPresence(userId: key, entry: value, groupId: groupId) {
+                updated[presence.id] = presence
+            }
+        }
+        friendPresences = updated
+        onPresenceUpdated?(updated)
+    }
+
+    private func parsePresenceDiff(_ payload: [String: SocialJSONValue], topic: String) {
+        let groupId = extractGroupId(from: topic)
+        var updated = friendPresences
+
+        if let leaves = payload["leaves"]?.objectValue {
+            for key in leaves.keys {
+                updated.removeValue(forKey: key)
+            }
+        }
+        if let joins = payload["joins"]?.objectValue {
+            for (key, value) in joins {
+                if let presence = extractPresence(userId: key, entry: value, groupId: groupId) {
+                    updated[presence.id] = presence
+                }
+            }
+        }
+
+        friendPresences = updated
+        onPresenceUpdated?(updated)
+    }
+
+    private func extractGroupId(from topic: String) -> String? {
+        if let range = topic.range(of: "study-") {
+            return String(topic[range.upperBound...])
+        }
+        return nil
+    }
+
+    private func extractPresence(userId: String, entry: SocialJSONValue, groupId: String?) -> FriendPresence? {
+        let meta: [String: SocialJSONValue]
+        if let metas = entry.objectValue?["metas"]?.arrayValue,
+           let first = metas.first?.objectValue {
+            meta = first
+        } else if let direct = entry.objectValue {
+            meta = direct
+        } else {
+            return nil
+        }
+
+        let resolvedId = meta["id"]?.stringValue ?? userId
+        let state = meta["state"]?.stringValue ?? "studying"
+        let label = meta["label"]?.stringValue
+        let todayMin = meta["todayMin"]?.intValue ?? meta["today_min"]?.intValue ?? 0
+
+        var startedAt: Date? = nil
+        if let sinceDouble = meta["since"]?.doubleValue {
+            startedAt = sinceDouble > 10_000_000_000
+                ? Date(timeIntervalSince1970: sinceDouble / 1000.0)
+                : Date(timeIntervalSince1970: sinceDouble)
+        } else if let sinceStr = meta["since"]?.stringValue ?? meta["started_at"]?.stringValue {
+            startedAt = SocialDateCodec.parseISO8601(sinceStr)
+        }
+
+        return FriendPresence(
+            id: resolvedId,
+            state: state,
+            label: label,
+            startedAt: startedAt,
+            todayMinutes: todayMin,
+            groupId: groupId
+        )
+    }
+
+    private func installSleepAndLockObservers() {
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let sleepNames: [NSNotification.Name] = [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification
+        ]
+        for name in sleepNames {
+            let token = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleSystemWillSleep()
+                }
+            }
+            workspaceObservers.append(token)
+        }
+
+        let wakeNames: [NSNotification.Name] = [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification
+        ]
+        for name in wakeNames {
+            let token = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.handleSystemDidWake()
+                }
+            }
+            workspaceObservers.append(token)
+        }
+
+        let distCenter = DistributedNotificationCenter.default()
+        let lockToken = distCenter.addObserver(
+            forName: NSNotification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemWillSleep()
+            }
+        }
+        distributedObservers.append(lockToken)
+
+        let unlockToken = distCenter.addObserver(
+            forName: NSNotification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemDidWake()
+            }
+        }
+        distributedObservers.append(unlockToken)
+    }
+}

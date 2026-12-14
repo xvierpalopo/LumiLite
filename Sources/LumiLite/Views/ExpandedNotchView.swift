@@ -1,0 +1,473 @@
+import AppKit
+import LumiLiteCore
+import SwiftUI
+
+public struct ExpandedNotchView: View {
+    @Bindable var viewModel: NotchViewModel
+    let palette: ThemePalette
+    let contentTop: CGFloat
+    let isExpandSettled: Bool
+
+    @Namespace private var dockNamespace
+    @State private var isDraggingTopBar = false
+
+    public init(
+        viewModel: NotchViewModel,
+        palette: ThemePalette,
+        contentTop: CGFloat,
+        isExpandSettled: Bool = true
+    ) {
+        self.viewModel = viewModel
+        self.palette = palette
+        self.contentTop = contentTop
+        self.isExpandSettled = isExpandSettled
+    }
+
+    public var body: some View {
+        ZStack {
+            VStack(spacing: 0) {
+                if contentTop > 0 {
+                    Color.clear
+                        .frame(height: contentTop)
+                }
+
+                // Layer 1: Top Bar (.xtop)
+                topBar
+
+                if viewModel.isShowingCampusOnboarding {
+                    CampusOnboardingView(viewModel: viewModel, palette: palette)
+                        .transition(.opacity)
+                } else {
+                    // Layer 2: Body Area (.xbody) with all 10 Tab Transitions
+                    bodyArea
+
+                    // Layer 3: Bottom 2-Level Expanding Dock + Pin Button (.xrail)
+                    bottomDock
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+
+            if viewModel.isFileDropOverlayVisible {
+                dropOverlay
+                    .transition(.opacity)
+            }
+        }
+        .animation(.easeInOut(duration: 0.16), value: viewModel.isFileDropOverlayVisible)
+    }
+
+    // MARK: - Layer 1: Top Bar (.xtop)
+
+    private var topBar: some View {
+        HStack(spacing: 8) {
+            Text(viewModel.formattedShortDate(viewModel.currentMinuteDate))
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(palette.text2)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 7) {
+                if viewModel.isMusicPlaying {
+                    Button {
+                        withAnimation(TabTransitions.animation(for: viewModel.settings.tabAnim)) {
+                            viewModel.selectPage(.media)
+                        }
+                    } label: {
+                        EqualizerView(
+                            style: viewModel.settings.eqStyle,
+                            color: viewModel.effectiveEqualizerColor,
+                            isAnimating: viewModel.isMusicPlaying && viewModel.isExpanded
+                        )
+                        .padding(.horizontal, 6)
+                        .frame(height: 22)
+                        .background(Capsule().fill(palette.raised))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open Media Player")
+                }
+
+                if viewModel.pomodoroTimer.isRunning {
+                    Button {
+                        withAnimation(TabTransitions.animation(for: viewModel.settings.tabAnim)) {
+                            viewModel.selectPage(.timer)
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            MiniTimerRing(progress: viewModel.pomodoroTimer.progress, accent: palette.accent)
+                            Text(viewModel.pomodoroTimer.formattedRemaining)
+                                .font(.system(size: 11, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(palette.foreground)
+                        }
+                        .padding(.horizontal, 6)
+                        .frame(height: 22)
+                        .background(Capsule().fill(palette.raised))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open Focus Timer")
+                }
+
+                Text(viewModel.formattedClock(viewModel.currentMinuteDate))
+                    .font(.system(size: 13, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(palette.foreground)
+            }
+        }
+        .padding(.top, 12)
+        .padding(.horizontal, 20)
+        .padding(.bottom, 6)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 6)
+                .onChanged { _ in
+                    let screenPt = NSEvent.mouseLocation
+                    if !isDraggingTopBar {
+                        isDraggingTopBar = true
+                        viewModel.beginPanelDrag(screenPoint: screenPt)
+                    }
+                    viewModel.updatePanelDrag(screenPoint: screenPt)
+                }
+                .onEnded { _ in
+                    let screenPt = NSEvent.mouseLocation
+                    if isDraggingTopBar {
+                        isDraggingTopBar = false
+                        viewModel.endPanelDrag(screenPoint: screenPt)
+                    }
+                }
+        )
+        .contextMenu {
+            Button(viewModel.settings.language == .id ? "Reset posisi ke Notch" : "Reset position to Notch") {
+                viewModel.resetPositionToNotch()
+            }
+        }
+    }
+
+    // MARK: - Layer 2: Body Area (.xbody)
+
+    private var bodyArea: some View {
+        let transition = TabTransitions.transition(
+            for: viewModel.settings.tabAnim,
+            direction: viewModel.navigationDirection
+        )
+        let usesSolidFadeOverlay: Bool = {
+            switch viewModel.settings.theme {
+            case .dark, .light, .auto: return true
+            case .glass, .gradient: return false
+            }
+        }()
+        let solidSurfaceColor: Color = palette.isLight ? Color(hex: "#f6f6f8") : Color.black
+
+        return ZStack {
+            activePageView
+                .id(viewModel.selectedPage)
+                .transition(transition)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .padding(.top, 2)
+        .padding(.horizontal, 18)
+        .padding(.bottom, 2)
+        .overlay(alignment: .bottom) {
+            if usesSolidFadeOverlay {
+                LinearGradient(
+                    colors: [.clear, solidSurfaceColor],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .frame(height: 14)
+                .allowsHitTesting(false)
+            }
+        }
+        .modifier(ConditionalBottomFadeMask(enabled: !usesSolidFadeOverlay && isExpandSettled))
+        .clipped()
+        .animation(TabTransitions.animation(for: viewModel.settings.tabAnim), value: viewModel.selectedPage)
+        .modifier(ConditionalElasticSwipe(
+            enabled: viewModel.settings.tabAnim == .elastic && viewModel.selectedPage != .weather,
+            onSwipeStep: { delta in
+                withAnimation(TabTransitions.animation(for: .elastic)) {
+                    viewModel.stepVisiblePage(by: delta)
+                }
+            }
+        ))
+    }
+
+    @ViewBuilder
+    private var activePageView: some View {
+        switch viewModel.selectedPage {
+        case .today:
+            TodayTabView(viewModel: viewModel, palette: palette)
+        case .calendar:
+            CalendarTabView(viewModel: viewModel, palette: palette)
+        case .media:
+            MediaLyricsTabView(monitor: viewModel.nowPlayingMonitor, palette: palette, lyricOffset: viewModel.settings.lyricOffset)
+        case .weather:
+            WeatherTabView(
+                monitor: viewModel.weatherMonitor,
+                palette: palette,
+                fahrenheit: viewModel.settings.fahrenheit,
+                language: viewModel.settings.language,
+                lumiEnabled: viewModel.settings.lumi,
+                lumiLook: viewModel.settings.lumiLook,
+                lumiCalm: viewModel.settings.lumiCalm,
+                weatherAlertsEnabled: Binding(
+                    get: { viewModel.settings.weatherAlerts },
+                    set: { viewModel.settings.weatherAlerts = $0 }
+                )
+            )
+        case .classes:
+            ScheduleTabContentView(
+                provider: viewModel.scheduleProvider,
+                campusID: viewModel.settings.campusProfile.logoID,
+                uiFacultyMode: viewModel.settings.campusProfile == .ui ? viewModel.settings.uiFacultyMode : nil,
+                palette: palette,
+                language: viewModel.settings.language,
+                onOpenCampusSettings: { viewModel.openCampusSettings() }
+            )
+        case .deadlines:
+            LMSTabView(viewModel: viewModel, palette: palette)
+        case .todo:
+            TodoTabView(store: viewModel.todoStore, palette: palette, soundPlayer: viewModel.soundPlayer, settings: viewModel.settings)
+        case .timer:
+            PomodoroTabView(timer: viewModel.pomodoroTimer, palette: palette, settingsStore: viewModel.settingsStore)
+        case .study:
+            StudyTabView(viewModel: viewModel, palette: palette)
+        case .notes:
+            NotesTabView(store: viewModel.notesStore, palette: palette, soundPlayer: viewModel.soundPlayer, settings: viewModel.settings)
+        case .clipboard:
+            ClipboardTabView(viewModel: viewModel, palette: palette)
+        case .deadlist:
+            DeadlineListTabView(store: viewModel.deadlineStore, palette: palette)
+        case .prompter:
+            PrompterTabView(store: viewModel.notesStore, palette: palette)
+        case .social:
+            SocialHubView(
+                coordinator: viewModel.socialCoordinator,
+                palette: palette,
+                language: viewModel.settings.language
+            )
+        case .shelf:
+            FileShelfTabView(store: viewModel.fileShelfStore, palette: palette, soundPlayer: viewModel.soundPlayer, settings: viewModel.settings)
+        case .apps:
+            PinnedAppsTabView(store: viewModel.pinnedAppsStore, palette: palette, soundPlayer: viewModel.soundPlayer, settings: viewModel.settings)
+        case .lumi:
+            LumiCustomizationTabView(viewModel: viewModel, palette: palette)
+        case .settings:
+            SettingsTabView(viewModel: viewModel, palette: palette)
+        }
+    }
+
+    // MARK: - Layer 3: Bottom 2-Level Expanding Dock + Pin Button (.xrail)
+
+    private var bottomDock: some View {
+        let visibleGroups = viewModel.settings.visibleGroups
+        let activeGroup = viewModel.selectedPage.group
+
+        return HStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 2) {
+                    ForEach(visibleGroups) { group in
+                        let isGroupActive = (group == activeGroup)
+                        let pages = viewModel.settings.visiblePages(in: group)
+
+                        HStack(spacing: 2) {
+                            // Group icon button (30x28 pt)
+                            Button {
+                                withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                                    viewModel.selectGroup(group)
+                                }
+                            } label: {
+                                ZStack(alignment: .topTrailing) {
+                                    Image(systemName: group.symbolName)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(isGroupActive ? palette.foreground : palette.text2)
+                                        .frame(width: 30, height: 28)
+                                        .background(
+                                            Capsule().fill(isGroupActive && pages.count == 1 ? palette.pressed : .clear)
+                                        )
+
+                                    if let badge = groupBadgeCount(group), badge > 0, !isGroupActive {
+                                        Text(badge > 9 ? "9+" : "\(badge)")
+                                            .font(.system(size: 8, weight: .bold))
+                                            .foregroundStyle(palette.onAccent)
+                                            .padding(.horizontal, 3.5)
+                                            .padding(.vertical, 1)
+                                            .background(Capsule().fill(palette.accent))
+                                            .offset(x: 2, y: -1)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .help(group.title(language: viewModel.settings.language))
+
+                            // Expanding sub-pages for the active group
+                            if isGroupActive && pages.count > 1 {
+                                HStack(spacing: 2) {
+                                    ForEach(pages) { page in
+                                        let isSelected = (viewModel.selectedPage == page)
+                                        Button {
+                                            withAnimation(TabTransitions.animation(for: viewModel.settings.tabAnim)) {
+                                                viewModel.selectPage(page)
+                                            }
+                                        } label: {
+                                            Text(page.title(
+                                                language: viewModel.settings.language,
+                                                campus: viewModel.settings.campusProfile,
+                                                uiFacultyMode: viewModel.settings.uiFacultyMode
+                                            ))
+                                                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                                                .foregroundStyle(isSelected ? palette.foreground : palette.text2)
+                                                .padding(.horizontal, 8)
+                                                .frame(height: 26)
+                                                .background {
+                                                    if isSelected {
+                                                        Capsule()
+                                                            .fill(palette.pressed)
+                                                            .matchedGeometryEffect(id: "activeSubTab", in: dockNamespace)
+                                                    }
+                                                }
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .leading)))
+                            }
+                        }
+                    }
+                }
+                .padding(3)
+            }
+            .background(Capsule().fill(palette.raised))
+            .clipShape(Capsule())
+            .frame(height: 34)
+
+            // Right-side Pin Toggle Button (34x34 pt) with floating toast
+            ZStack(alignment: .top) {
+                if let toast = viewModel.pinToastMessage {
+                    Text(toast)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(palette.foreground)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            Capsule()
+                                .fill(palette.isLight ? Color.white.opacity(0.95) : Color.black.opacity(0.90))
+                                .overlay(Capsule().stroke(palette.rim, lineWidth: 0.75))
+                        )
+                        .fixedSize()
+                        .offset(y: -30)
+                        .transition(.opacity.combined(with: .offset(y: 4)))
+                }
+
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.76)) {
+                        viewModel.togglePinOpen()
+                    }
+                } label: {
+                    let pinned = viewModel.settings.keepOpen
+                    Image(systemName: pinned ? "pin.fill" : "pin")
+                        .font(.system(size: 13, weight: .semibold))
+                        .rotationEffect(.degrees(pinned ? 0 : 45))
+                        .foregroundStyle(pinned ? palette.onAccent : palette.text2)
+                        .frame(width: 34, height: 34)
+                        .background(
+                            Circle()
+                                .fill(pinned ? palette.accent : palette.raised)
+                                .shadow(color: pinned ? palette.accent.opacity(0.45) : .clear, radius: 8)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help(viewModel.settings.keepOpen ? "Unpin panel" : "Pin panel open")
+            }
+        }
+        .padding(.top, 4)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 12)
+        .animation(.spring(response: 0.34, dampingFraction: 0.80), value: viewModel.selectedPage)
+        .animation(.easeInOut(duration: 0.2), value: viewModel.pinToastMessage)
+    }
+
+    private func groupBadgeCount(_ group: NavGroup) -> Int? {
+        switch group {
+        case .focus:
+            let count = viewModel.todoStore.incompleteCount
+            return count > 0 ? count : nil
+        case .files:
+            let count = viewModel.fileShelfStore.items.count
+            return count > 0 ? count : nil
+        default:
+            return nil
+        }
+    }
+
+    // MARK: - Finder File Drag-Over Overlay
+
+    private var dropOverlay: some View {
+        let label = viewModel.selectedPage == .apps ? "Release to pin" : "Release to add to Shelf"
+        return ZStack {
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .fill(palette.isLight ? Color(hex: "#f6f6f8").opacity(0.96) : Color.black.opacity(0.95))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .strokeBorder(
+                            palette.foreground.opacity(0.60),
+                            style: StrokeStyle(lineWidth: 2, dash: [7, 5])
+                        )
+                )
+
+            VStack(spacing: 8) {
+                Image(systemName: viewModel.selectedPage == .apps ? "square.grid.2x2.fill" : "tray.and.arrow.down.fill")
+                    .font(.system(size: 26, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                Text(label)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(palette.foreground)
+            }
+        }
+        .padding(.top, contentTop + 48)
+        .padding(.horizontal, 18)
+        .padding(.bottom, 64)
+    }
+}
+
+private struct ConditionalBottomFadeMask: ViewModifier {
+    let enabled: Bool
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.mask(
+                VStack(spacing: 0) {
+                    Rectangle().fill(Color.black)
+                    LinearGradient(
+                        colors: [Color.black, Color.clear],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 14)
+                }
+            )
+        } else {
+            content
+        }
+    }
+}
+
+private struct ConditionalElasticSwipe: ViewModifier {
+    let enabled: Bool
+    let onSwipeStep: (Int) -> Void
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.gesture(
+                DragGesture(minimumDistance: 24)
+                    .onEnded { value in
+                        let dx = value.translation.width
+                        let predicted = value.predictedEndTranslation.width
+                        if abs(dx) >= 70 || abs(predicted) >= 140 {
+                            onSwipeStep(dx < 0 ? 1 : -1)
+                        }
+                    }
+            )
+        } else {
+            content
+        }
+    }
+}

@@ -1,0 +1,1116 @@
+import AppKit
+import Foundation
+import LumiLiteCore
+import Observation
+import SwiftUI
+
+@MainActor
+@Observable
+public final class NotchViewModel {
+    // MARK: - Core Stores & Monitors
+    public let settingsStore: SettingsStore
+    public let volumeMonitor: VolumeMonitor
+    public let batteryMonitor: BatteryMonitor
+    public let lockKeyMonitor: LockKeyMonitor
+    public let nowPlayingMonitor: NowPlayingMonitor
+    public let weatherMonitor: WeatherMonitor
+    public let pomodoroTimer: PomodoroTimer
+    public let fileShelfStore: FileShelfStore
+    public let pinnedAppsStore: PinnedAppsStore
+    public let clipboardStore: ClipboardHistoryStore
+    public let todoStore: TodoStore
+    public let notesStore: NotesStore
+    public let deadlineStore: DeadlineStore
+    public let soundPlayer: SoundEffectPlayer
+    public let socialCoordinator: SocialCoordinator
+    public var studyTracker: LocalStudyTrackerStore { socialCoordinator.studyTracker }
+    public var socialAuthClient: SeeLumiAuthClient { socialCoordinator.authClient }
+    public var socialClient: SeeLumiSocialClient { socialCoordinator.socialClient }
+    public var socialRealtimeClient: SeeLumiRealtimeClient { socialCoordinator.realtimeClient }
+
+    public private(set) var uiLMSProvider: UIAggregatedLMSProvider?
+    public private(set) var moodleLMSProvider: MoodleLMSProvider?
+    public private(set) var itbLMSProvider: ITBAggregatedLMSProvider?
+    public var lmsProvider: any LMSProvider {
+        if let uiLMSProvider { return uiLMSProvider }
+        if let itbLMSProvider { return itbLMSProvider }
+        return moodleLMSProvider ?? SceleUIProvider()
+    }
+    public var isLMSConnected: Bool {
+        if let uiLMSProvider { return uiLMSProvider.isConnected }
+        if let itbLMSProvider { return itbLMSProvider.isConnected }
+        return moodleLMSProvider?.isConnected ?? false
+    }
+    public var activeLMSDeadlines: [AcademicDeadline] {
+        if let uiLMSProvider { return uiLMSProvider.deadlines }
+        if let itbLMSProvider { return itbLMSProvider.deadlines }
+        return moodleLMSProvider?.deadlines ?? []
+    }
+    public var activeLMSAccountFullName: String? {
+        if let uiLMSProvider { return uiLMSProvider.accountFullName }
+        if let itbLMSProvider { return itbLMSProvider.accountFullName }
+        return moodleLMSProvider?.accountFullName
+    }
+
+    public private(set) var scheduleProvider: any ScheduleProvider
+    public var activeClassSessions: [ClassSession] {
+        if let identifiable = scheduleProvider as? any CampusIdentifiable {
+            return identifiable.cachedSessions
+        }
+        return cachedClassSessions
+    }
+
+    // MARK: - Presentation & UI State
+    public var isExpanded: Bool = false
+    public var isPeeking: Bool = false
+    public var isHoveringNotch: Bool = false
+    public var isFileDropOverlayVisible: Bool = false
+    public var activeAlert: NotchAlertKind? = nil
+    public var activeBriefing: BriefingCardState? = nil
+    public var selectedPage: LumiPage = .media
+    public var navigationDirection: Int = 1
+    public var lastPageByGroup: [NavGroup: LumiPage] = [
+        .home: .media,
+        .campus: .deadlines,
+        .focus: .timer,
+        .social: .social,
+        .files: .shelf,
+        .settings: .settings
+    ]
+    public var pinToastMessage: String? = nil
+    public var lastProfileSwitchNotice: String? = nil
+    public var lumiCursorOffset: CGPoint = .zero
+    public var currentMinuteDate: Date = Date()
+    public var hardwareMetrics: NotchHardwareMetrics = NotchHardwareMetrics.from(screen: NotchHardwareMetrics.preferredScreen())
+    public var fittedContentHeight: CGFloat? = nil
+    public var currentScreenWidth: CGFloat = NotchHardwareMetrics.preferredScreen()?.frame.width ?? 1512
+    public var currentScreenHeight: CGFloat = NotchHardwareMetrics.preferredScreen()?.frame.height ?? 982
+    public var canvasVerticalAnchor: NotchCanvasVerticalAnchor = .top
+    public var isDraggingPanel: Bool = false
+    public var dragPreviewPosition: (posX: Double, posY: Double)? = nil
+    public var simulatedDeadlineState: DeadlineAlertState? = nil
+    public private(set) var liveDeadlineAlertState: DeadlineAlertState? = nil
+    public private(set) var cachedClassSessions: [ClassSession] = []
+
+    public var effectiveDeadlineAlertState: DeadlineAlertState? {
+        if let simulatedDeadlineState { return simulatedDeadlineState }
+        if isLMSConnected { return liveDeadlineAlertState }
+        return nil
+    }
+
+    // MARK: - Window Coordinator Hooks
+    public var onPanelOriginChanged: (() -> Void)?
+    public var onCapsuleGeometryChanged: (() -> Void)?
+    public var onAlertDismissed: (() -> Void)?
+    public var onRequestExpand: ((LumiPage?) -> Void)?
+    public var onRequestCollapse: (() -> Void)?
+    public var onFullscreenPolicyChanged: ((Bool) -> Void)?
+    public var onCursorTrackingPolicyChanged: ((Bool) -> Void)?
+
+    private var dragStartScreenPoint: CGPoint? = nil
+    private var dragStartSettingsPos: (posX: Double, posY: Double) = (0, 0)
+    private var pendingAlertWorkItem: DispatchWorkItem?
+    private var alertDismissWorkItem: DispatchWorkItem?
+    private var pinToastWorkItem: DispatchWorkItem?
+    private var minuteTimer: Timer?
+    private var isMonitorsStarted = false
+    private var sleepObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
+    private var lastSleepTimestamp: Date?
+    private var alertedDeadlineKeys: Set<String> = []
+    private static let lastActiveDefaultsKey = "di.lastActive"
+    private var cachedClockFormatter: DateFormatter?
+    private var cachedClockFormatterKey: (AppLanguage, Bool)?
+    private var cachedShortDateFormatter: DateFormatter?
+    private var cachedShortDateFormatterLanguage: AppLanguage?
+
+    public var settings: LumiSettings {
+        get { settingsStore.settings }
+        set { settingsStore.settings = newValue }
+    }
+
+    public init(
+        settingsStore: SettingsStore? = nil,
+        volumeMonitor: VolumeMonitor? = nil,
+        batteryMonitor: BatteryMonitor? = nil,
+        lockKeyMonitor: LockKeyMonitor? = nil,
+        nowPlayingMonitor: NowPlayingMonitor? = nil,
+        weatherMonitor: WeatherMonitor? = nil,
+        pomodoroTimer: PomodoroTimer? = nil,
+        fileShelfStore: FileShelfStore? = nil,
+        pinnedAppsStore: PinnedAppsStore? = nil,
+        clipboardStore: ClipboardHistoryStore? = nil,
+        todoStore: TodoStore? = nil,
+        notesStore: NotesStore? = nil,
+        deadlineStore: DeadlineStore? = nil,
+        soundPlayer: SoundEffectPlayer? = nil,
+        socialCoordinator: SocialCoordinator? = nil
+    ) {
+        let store = settingsStore ?? SettingsStore()
+        self.settingsStore = store
+        self.volumeMonitor = volumeMonitor ?? VolumeMonitor()
+        self.batteryMonitor = batteryMonitor ?? BatteryMonitor()
+        self.lockKeyMonitor = lockKeyMonitor ?? LockKeyMonitor()
+        self.nowPlayingMonitor = nowPlayingMonitor ?? NowPlayingMonitor()
+        self.weatherMonitor = weatherMonitor ?? WeatherMonitor()
+        self.pomodoroTimer = pomodoroTimer ?? PomodoroTimer(
+            config: store.settings.pomodoro.toPomodoroConfig(soundEnabled: store.settings.uiSounds)
+        )
+        self.fileShelfStore = fileShelfStore ?? FileShelfStore()
+        self.pinnedAppsStore = pinnedAppsStore ?? PinnedAppsStore()
+        self.clipboardStore = clipboardStore ?? ClipboardHistoryStore()
+        self.todoStore = todoStore ?? TodoStore()
+        self.notesStore = notesStore ?? NotesStore()
+        self.deadlineStore = deadlineStore ?? DeadlineStore()
+        self.soundPlayer = soundPlayer ?? SoundEffectPlayer()
+        self.socialCoordinator = socialCoordinator ?? SocialCoordinator()
+
+        let initialCampus = store.settings.campusProfile
+        switch initialCampus {
+        case .ui:
+            let ui = UIAggregatedLMSProvider(defaultFacultyMode: store.settings.uiFacultyMode)
+            ui.applySettings(store.settings)
+            self.uiLMSProvider = ui
+            self.moodleLMSProvider = nil
+            self.itbLMSProvider = nil
+        case .ugm:
+            self.uiLMSProvider = nil
+            self.moodleLMSProvider = ElokUGMProvider()
+            self.itbLMSProvider = nil
+        case .itb:
+            self.uiLMSProvider = nil
+            self.moodleLMSProvider = nil
+            self.itbLMSProvider = ITBAggregatedLMSProvider(campus: .itb)
+        }
+        self.scheduleProvider = Self.makeScheduleProvider(for: initialCampus)
+
+        bindMonitorEvents()
+        bindActiveLMSProvider()
+        applySettingsToSubsystems(store.settings)
+    }
+
+    private static func makeScheduleProvider(for campus: CampusProfile) -> any ScheduleProvider {
+        switch campus {
+        case .ui: return SlcmUIProvider()
+        case .ugm: return SimasterUGMProvider()
+        case .itb: return SixITBScheduleProvider(campus: .itb)
+        }
+    }
+
+    // MARK: - Lifecycle
+
+    public func startMonitors() {
+        isMonitorsStarted = true
+        volumeMonitor.start()
+        batteryMonitor.start()
+        nowPlayingMonitor.start()
+        weatherMonitor.start()
+        startActiveLMSBackgroundSync()
+        socialCoordinator.connectRealtimeIfSignedIn()
+        applySettingsToSubsystems(settings)
+        scheduleMinuteClockTimer()
+        installReturnBriefingObservers()
+        evaluateLaunchBriefingIfNeeded()
+    }
+
+    public func stopMonitors() {
+        isMonitorsStarted = false
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastActiveDefaultsKey)
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+            self.sleepObserver = nil
+        }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
+        }
+        pendingAlertWorkItem?.cancel()
+        pendingAlertWorkItem = nil
+        alertDismissWorkItem?.cancel()
+        alertDismissWorkItem = nil
+        pinToastWorkItem?.cancel()
+        pinToastWorkItem = nil
+        minuteTimer?.invalidate()
+        minuteTimer = nil
+
+        volumeMonitor.stop()
+        batteryMonitor.stop()
+        lockKeyMonitor.stop()
+        nowPlayingMonitor.stop()
+        weatherMonitor.stop()
+        stopActiveLMSBackgroundSync()
+        socialCoordinator.realtimeClient.disconnect()
+        pomodoroTimer.stop()
+        clipboardStore.stop()
+    }
+
+    // MARK: - Derived Presentation State & Layout
+
+    public var isMusicPlaying: Bool {
+        nowPlayingMonitor.state.playbackState == .playing && nowPlayingMonitor.state.track != nil
+    }
+
+    /// Priority order from lumi-ui-spec.md §1.2:
+    /// 1. Active Pomodoro / Focus timer
+    /// 2. Urgent deadline (-30m..+3h) if enabled
+    /// 3. Active Playing Music / Live Synced Lyrics
+    /// 4. Weather (if idle == .weather and snapshot available)
+    public var hasActiveLiveStrip: Bool {
+        if pomodoroTimer.isRunning { return true }
+        if settings.deadlineAlert {
+            if isLMSConnected,
+               LMSDeadlineAlertEvaluator.urgentStripDeadline(from: activeLMSDeadlines, now: currentMinuteDate) != nil {
+                return true
+            }
+            if deadlineStore.urgentDeadline(now: currentMinuteDate) != nil { return true }
+        }
+        if isMusicPlaying { return true }
+        if settings.idle == .weather, weatherMonitor.snapshot?.current != nil { return true }
+        if settings.idle == .deadline {
+            let lmsDueToday = isLMSConnected
+                ? activeLMSDeadlines.filter { !$0.isSubmitted && Calendar.current.isDate($0.dueDate, inSameDayAs: currentMinuteDate) }.count
+                : 0
+            if lmsDueToday > 0 || deadlineStore.dueTodayCount(now: currentMinuteDate) > 0 { return true }
+        }
+        return false
+    }
+
+    public var currentLiveText: String {
+        if pomodoroTimer.isRunning {
+            return "\(pomodoroTimer.phase.rawValue) · \(pomodoroTimer.formattedRemaining)"
+        }
+        if settings.deadlineAlert {
+            if isLMSConnected,
+               let urgentLMS = LMSDeadlineAlertEvaluator.urgentStripDeadline(from: activeLMSDeadlines, now: currentMinuteDate) {
+                return "Due soon: \(urgentLMS.title)"
+            }
+            if let urgent = deadlineStore.urgentDeadline(now: currentMinuteDate) {
+                return "Due soon: \(urgent.title)"
+            }
+        }
+        if isMusicPlaying {
+            if settings.idle == .lyrics, let line = nowPlayingMonitor.activeLyricLine, !line.text.isEmpty {
+                return line.text
+            }
+            if let track = nowPlayingMonitor.state.track {
+                return track.artist.isEmpty ? track.title : "\(track.title) · \(track.artist)"
+            }
+        }
+        if settings.idle == .weather, let current = weatherMonitor.snapshot?.current {
+            let temp = formattedTemperature(current.temperatureC)
+            let area = weatherMonitor.snapshot?.bmkgAreaName ?? weatherMonitor.snapshot?.location.label ?? ""
+            return area.isEmpty ? temp : "\(temp) · \(area)"
+        }
+        if settings.idle == .deadline {
+            let lmsDueToday = isLMSConnected
+                ? activeLMSDeadlines.filter { !$0.isSubmitted && Calendar.current.isDate($0.dueDate, inSameDayAs: currentMinuteDate) }.count
+                : 0
+            let count = lmsDueToday + deadlineStore.dueTodayCount(now: currentMinuteDate)
+            if count > 0 { return "\(count) due today" }
+        }
+        return formattedClock(currentMinuteDate)
+    }
+
+    public var presentationMode: NotchPresentationMode {
+        if isExpanded { return .expanded }
+        if let activeBriefing { return .briefing(activeBriefing) }
+        if let activeAlert { return .alert(activeAlert) }
+        if isPeeking { return .peek }
+        return .idle
+    }
+
+    public var effectiveSettingsForGeometry: LumiSettings {
+        var s = settings
+        if let drag = dragPreviewPosition {
+            s.posX = drag.posX
+            s.posY = drag.posY
+            s.posBottom = false
+            s.posSide = 0
+        }
+        return s
+    }
+
+    public var currentLayout: NotchLayoutSpec {
+        NotchGeometryEngine.computeLayout(
+            metrics: hardwareMetrics,
+            settings: effectiveSettingsForGeometry,
+            mode: presentationMode,
+            hasActiveLiveStrip: hasActiveLiveStrip,
+            liveText: currentLiveText,
+            isTimerRunning: pomodoroTimer.isRunning,
+            hasLumi: settings.lumi,
+            fittedContentHeight: fittedContentHeight,
+            screenWidth: currentScreenWidth
+        )
+    }
+
+    public var expandedTargetLayout: NotchLayoutSpec {
+        NotchGeometryEngine.computeLayout(
+            metrics: hardwareMetrics,
+            settings: effectiveSettingsForGeometry,
+            mode: .expanded,
+            hasActiveLiveStrip: hasActiveLiveStrip,
+            liveText: currentLiveText,
+            isTimerRunning: pomodoroTimer.isRunning,
+            hasLumi: settings.lumi,
+            fittedContentHeight: fittedContentHeight,
+            screenWidth: currentScreenWidth
+        )
+    }
+
+    public var isShowingCampusOnboarding: Bool {
+        !settings.hasCompletedCampusOnboarding
+    }
+
+    public var springAnimation: Animation {
+        let anim = settings.anim
+        return .interpolatingSpring(mass: anim.mass, stiffness: anim.stiffness, damping: anim.damping)
+    }
+
+    public var shouldTrackLumiCursor: Bool {
+        settings.lumi && settings.lumiLook.follow != .off && (isExpanded || isPeeking || isHoveringNotch)
+    }
+
+    public var effectiveAccentColor: Color {
+        if settings.accentFromMusic, isMusicPlaying, let hue = nowPlayingMonitor.dominantHue {
+            let rgb = RGBColorComponents.fromHSL(hue: hue, saturation: 0.78, lightness: 0.62)
+            return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+        }
+        let rgb = RGBColorComponents.fromHex(settings.accentHex)
+        return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+    }
+
+    public var effectiveEqualizerColor: Color {
+        if settings.eqColor == "art", let hue = nowPlayingMonitor.dominantHue {
+            let rgb = RGBColorComponents.fromHSL(hue: hue, saturation: 0.90, lightness: 0.70)
+            return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+        }
+        if settings.eqColor == "accent" || settings.eqColor == "art" {
+            return effectiveAccentColor
+        }
+        let rgb = RGBColorComponents.fromHex(settings.eqColor)
+        return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
+    }
+
+    // MARK: - State Transitions
+
+    public func setExpanded(_ expanded: Bool) {
+        guard isExpanded != expanded else { return }
+        isExpanded = expanded
+        nowPlayingMonitor.isExpanded = expanded
+        if expanded {
+            isPeeking = false
+            pendingAlertWorkItem?.cancel()
+            pendingAlertWorkItem = nil
+            alertDismissWorkItem?.cancel()
+            alertDismissWorkItem = nil
+            activeAlert = nil
+            activeBriefing = nil
+            simulatedDeadlineState = nil
+        } else {
+            isPeeking = false
+            isFileDropOverlayVisible = false
+            lumiCursorOffset = .zero
+        }
+        reconcileLyricsSyncPolicy()
+        onCursorTrackingPolicyChanged?(shouldTrackLumiCursor)
+    }
+
+    public func setPeeking(_ peeking: Bool) {
+        guard !isExpanded else { return }
+        guard isPeeking != peeking else { return }
+        isPeeking = peeking
+        if !peeking {
+            lumiCursorOffset = .zero
+        }
+        reconcileLyricsSyncPolicy()
+        onCursorTrackingPolicyChanged?(shouldTrackLumiCursor)
+    }
+
+    public func selectPage(_ page: LumiPage, playSound: Bool = true) {
+        let allPages = LumiPage.allCases
+        if let oldIdx = allPages.firstIndex(of: selectedPage),
+           let newIdx = allPages.firstIndex(of: page),
+           oldIdx != newIdx {
+            navigationDirection = newIdx > oldIdx ? 1 : -1
+        }
+        selectedPage = page
+        lastPageByGroup[page.group] = page
+        if playSound {
+            soundPlayer.play(.tap, settings: settings)
+        }
+        reconcileLyricsSyncPolicy()
+    }
+
+    public func selectGroup(_ group: NavGroup) {
+        let visible = settings.visiblePages(in: group)
+        guard !visible.isEmpty else { return }
+        if let remembered = lastPageByGroup[group], visible.contains(remembered) {
+            selectPage(remembered)
+        } else {
+            selectPage(visible[0])
+        }
+    }
+
+    public func stepVisiblePage(by delta: Int) {
+        let pages = settings.allVisiblePages
+        guard pages.count > 1 else { return }
+        let currentIdx = pages.firstIndex(of: selectedPage) ?? 0
+        let nextIdx = (currentIdx + delta + pages.count) % pages.count
+        navigationDirection = delta >= 0 ? 1 : -1
+        let target = pages[nextIdx]
+        selectedPage = target
+        lastPageByGroup[target.group] = target
+        soundPlayer.play(.tap, settings: settings)
+    }
+
+    public func selectCampus(
+        _ campus: CampusProfile,
+        uiFacultyMode: UIFacultyMode? = nil,
+        navigateToCampusTab: Bool = false
+    ) {
+        settingsStore.selectCampus(campus, uiFacultyMode: uiFacultyMode, completeOnboarding: true)
+        soundPlayer.play(.tap, settings: settings)
+        if navigateToCampusTab {
+            if settings.isPageVisible(.deadlines) {
+                selectPage(.deadlines, playSound: false)
+            } else if settings.isPageVisible(.classes) {
+                selectPage(.classes, playSound: false)
+            } else if let first = settings.allVisiblePages.first {
+                selectPage(first, playSound: false)
+            }
+        }
+    }
+
+    public func setUILMSSource(_ source: UILMSSource, enabled: Bool) {
+        settingsStore.setUILMSSource(source, enabled: enabled)
+        soundPlayer.play(.toggle, settings: settings)
+    }
+
+    public func openCampusSettings() {
+        settingsStore.openSections.insert("Campus & Accounts")
+        selectPage(.settings)
+    }
+
+    /// Executes a 2-step confirmed Campus or UI Faculty switch:
+    /// clears in-memory UI academic state, optionally deletes previous Keychain credentials,
+    /// persists the new profile, and re-binds LMS & Schedule providers cleanly.
+    public func applyCampusSwitch(_ decision: CampusSwitchDecision) async {
+        stopActiveLMSBackgroundSync()
+
+        await CampusProfileSwitchExecutor.execute(
+            decision: decision,
+            settingsStore: settingsStore,
+            currentLMSProvider: lmsProvider,
+            currentUILMSProvider: uiLMSProvider,
+            currentScheduleProvider: scheduleProvider
+        ) { [weak self] in
+            guard let self else { return }
+            self.liveDeadlineAlertState = nil
+            self.simulatedDeadlineState = nil
+            self.activeBriefing = nil
+            self.cachedClassSessions = []
+            self.alertedDeadlineKeys.removeAll()
+        }
+
+        if decision.from.campus == .ui && decision.to.campus == .ui {
+            if decision.clearPreviousKeychainCredentials {
+                scheduleProvider = Self.makeScheduleProvider(for: .ui)
+            }
+            uiLMSProvider?.applySettings(settings)
+            handleLMSDeadlinesUpdated(activeLMSDeadlines, notifyUrgent: false)
+        }
+
+        if isMonitorsStarted {
+            startActiveLMSBackgroundSync()
+        }
+
+        soundPlayer.play(.tap, settings: settings)
+        let isID = settings.language == .id
+        let profileTitle = decision.to.title(language: settings.language)
+        if isLMSConnected {
+            lastProfileSwitchNotice = isID
+                ? "Beralih ke \(profileTitle). Akun LMS sudah terhubung."
+                : "Switched to \(profileTitle). LMS account is connected."
+        } else {
+            lastProfileSwitchNotice = isID
+                ? "Beralih ke \(profileTitle). Hubungkan akun baru di tab LMS atau Jadwal."
+                : "Switched to \(profileTitle). Connect your account in the LMS or Schedule tab."
+        }
+    }
+
+    public func skipCampusOnboarding() {
+        settingsStore.skipCampusOnboarding()
+        soundPlayer.play(.tap, settings: settings)
+    }
+
+    public func togglePinOpen() {
+        settings.keepOpen.toggle()
+        soundPlayer.play(.toggle, settings: settings)
+
+        let msg = settings.keepOpen
+            ? (settings.language == .id ? "Disematkan terbuka" : "Pinned open")
+            : (settings.language == .id ? "Sematan dilepas" : "Unpinned")
+        pinToastMessage = msg
+
+        pinToastWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.pinToastMessage = nil
+            }
+        }
+        pinToastWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: work)
+    }
+
+    // MARK: - Free Drag-to-Reposition & Deadline Simulation
+
+    public func beginPanelDrag(screenPoint: CGPoint) {
+        dragStartScreenPoint = screenPoint
+        dragStartSettingsPos = (settings.posX, settings.posY)
+        isDraggingPanel = true
+        if isPeeking {
+            isPeeking = false
+        }
+    }
+
+    public func updatePanelDrag(screenPoint: CGPoint) {
+        guard let start = dragStartScreenPoint else { return }
+        let dx = Double(screenPoint.x - start.x)
+        let dy = Double(start.y - screenPoint.y) // Invert AppKit Y so +posY moves downward
+        let rawX = CGFloat(dragStartSettingsPos.posX + dx)
+        let rawY = CGFloat(dragStartSettingsPos.posY + dy)
+
+        let screen = NotchHardwareMetrics.preferredScreen(monitorIndex: settings.monitor)
+        let screenFrame = screen?.frame ?? CGRect(x: 0, y: 0, width: currentScreenWidth, height: currentScreenHeight)
+        let visibleFrame = screen?.visibleFrame ?? screenFrame
+        let layout = currentLayout
+        let capsuleSize = CGSize(width: layout.capsuleWidth * layout.scale, height: layout.bodyHeight * layout.scale)
+
+        let result = NotchGeometryEngine.reposition(
+            rawPosX: rawX,
+            rawPosY: rawY,
+            capsuleSize: capsuleSize,
+            screenFrame: screenFrame,
+            visibleFrame: visibleFrame
+        )
+        dragPreviewPosition = (result.posX, result.posY)
+        onPanelOriginChanged?()
+    }
+
+    public func endPanelDrag(screenPoint: CGPoint) {
+        guard let start = dragStartScreenPoint else {
+            isDraggingPanel = false
+            dragPreviewPosition = nil
+            return
+        }
+        let dx = Double(screenPoint.x - start.x)
+        let dy = Double(start.y - screenPoint.y)
+        let rawX = CGFloat(dragStartSettingsPos.posX + dx)
+        let rawY = CGFloat(dragStartSettingsPos.posY + dy)
+
+        let screen = NotchHardwareMetrics.preferredScreen(monitorIndex: settings.monitor)
+        let screenFrame = screen?.frame ?? CGRect(x: 0, y: 0, width: currentScreenWidth, height: currentScreenHeight)
+        let visibleFrame = screen?.visibleFrame ?? screenFrame
+        let layout = currentLayout
+        let capsuleSize = CGSize(width: layout.capsuleWidth * layout.scale, height: layout.bodyHeight * layout.scale)
+
+        let result = NotchGeometryEngine.reposition(
+            rawPosX: rawX,
+            rawPosY: rawY,
+            capsuleSize: capsuleSize,
+            screenFrame: screenFrame,
+            visibleFrame: visibleFrame
+        )
+
+        dragStartScreenPoint = nil
+        dragPreviewPosition = nil
+        isDraggingPanel = false
+
+        settings.posX = result.posX
+        settings.posY = result.posY
+        settings.posBottom = false
+        settings.posSide = 0
+
+        if result.snappedToNotch {
+            soundPlayer.play(.tap, settings: settings)
+        }
+        onPanelOriginChanged?()
+    }
+
+    public func resetPositionToNotch() {
+        dragStartScreenPoint = nil
+        dragPreviewPosition = nil
+        isDraggingPanel = false
+        settingsStore.resetPosition()
+        soundPlayer.play(.tap, settings: settings)
+        onPanelOriginChanged?()
+    }
+
+    public func simulateDeadlineAlert(_ tier: DeadlineUrgencyTier, showInNotch: Bool = true) {
+        let state = DeadlineAlertState.sample(
+            for: tier,
+            language: settings.language,
+            campus: settings.campusProfile
+        )
+        simulatedDeadlineState = state
+        guard showInNotch else { return }
+
+        pendingAlertWorkItem?.cancel()
+        pendingAlertWorkItem = nil
+
+        let duration: TimeInterval = tier.isCinematicCard(isCalm: settings.lumiCalm) ? 6.5 : 5.2
+        if isExpanded {
+            onRequestCollapse?()
+            let pending = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isExpanded else { return }
+                    self.pendingAlertWorkItem = nil
+                    self.showAlert(.lumiDeadline(state), duration: duration, bypassFocusMute: true)
+                }
+            }
+            pendingAlertWorkItem = pending
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: pending)
+        } else {
+            showAlert(.lumiDeadline(state), duration: duration, bypassFocusMute: true)
+        }
+    }
+
+    public func showAlert(_ kind: NotchAlertKind, duration: TimeInterval = 2.6, bypassFocusMute: Bool = false) {
+        guard !isExpanded else { return }
+        if settings.focusMute && pomodoroTimer.isRunning && !bypassFocusMute {
+            return
+        }
+        pendingAlertWorkItem?.cancel()
+        pendingAlertWorkItem = nil
+        alertDismissWorkItem?.cancel()
+        alertDismissWorkItem = nil
+        isPeeking = false
+        activeAlert = kind
+        onCapsuleGeometryChanged?()
+
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.dismissAlert()
+            }
+        }
+        alertDismissWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+
+    public func dismissAlert() {
+        pendingAlertWorkItem?.cancel()
+        pendingAlertWorkItem = nil
+        alertDismissWorkItem?.cancel()
+        alertDismissWorkItem = nil
+
+        activeAlert = nil
+        simulatedDeadlineState = nil
+        isHoveringNotch = false
+        isPeeking = false
+        lumiCursorOffset = .zero
+        if !isDraggingPanel {
+            dragPreviewPosition = nil
+        }
+        reconcileLyricsSyncPolicy()
+        onCursorTrackingPolicyChanged?(shouldTrackLumiCursor)
+        onCapsuleGeometryChanged?()
+        onAlertDismissed?()
+    }
+
+    // MARK: - Daily Return / Morning Briefing Card
+
+    public func presentBriefing(kind: BriefingKind = .hello, lastActiveAt: Date? = nil, isPreview: Bool = false) {
+        let now = Date()
+        let since = lastActiveAt ?? now.addingTimeInterval(-45 * 60)
+        var built = BriefingBuilder.build(
+            kind: kind,
+            lastActiveAt: since,
+            now: now,
+            callMe: settings.callMe,
+            lmsFullName: activeLMSAccountFullName,
+            lmsDeadlines: isLMSConnected ? activeLMSDeadlines : [],
+            localDeadlines: deadlineStore.items,
+            classSessions: activeClassSessions,
+            uiFacultyMode: settings.uiFacultyMode,
+            clock24: settings.clock24,
+            language: settings.language
+        )
+
+        if isPreview && built.items.isEmpty {
+            built = BriefingBuilder.samplePreview(
+                campus: settings.campusProfile,
+                uiFacultyMode: settings.uiFacultyMode,
+                callMe: settings.callMe,
+                lmsFullName: activeLMSAccountFullName,
+                now: now,
+                language: settings.language
+            )
+        }
+
+        let presentCard: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.pendingAlertWorkItem?.cancel()
+            self.pendingAlertWorkItem = nil
+            self.alertDismissWorkItem?.cancel()
+            self.alertDismissWorkItem = nil
+            self.activeAlert = nil
+            self.isPeeking = false
+            self.activeBriefing = built
+            self.soundPlayer.play(.chirp, settings: self.settings)
+            self.onCapsuleGeometryChanged?()
+        }
+
+        if isExpanded {
+            onRequestCollapse?()
+            let pending = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isExpanded else { return }
+                    presentCard()
+                }
+            }
+            pendingAlertWorkItem = pending
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: pending)
+        } else {
+            presentCard()
+        }
+    }
+
+    public func dismissBriefing() {
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastActiveDefaultsKey)
+        activeBriefing = nil
+        isHoveringNotch = false
+        isPeeking = false
+        lumiCursorOffset = .zero
+        if !isDraggingPanel {
+            dragPreviewPosition = nil
+        }
+        reconcileLyricsSyncPolicy()
+        onCursorTrackingPolicyChanged?(shouldTrackLumiCursor)
+        onCapsuleGeometryChanged?()
+        onAlertDismissed?()
+    }
+
+    public func openTodayFromBriefing() {
+        let target: LumiPage = settings.isPageVisible(.today) ? .today : .deadlines
+        openPageFromBriefing(target)
+    }
+
+    public func openPageFromBriefing(_ page: LumiPage) {
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastActiveDefaultsKey)
+        activeBriefing = nil
+        onRequestExpand?(page)
+    }
+
+    private func installReturnBriefingObservers() {
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+        }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                let now = Date()
+                self?.lastSleepTimestamp = now
+                UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.lastActiveDefaultsKey)
+            }
+        }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.settings.catchUp, self.settings.hasCompletedCampusOnboarding else { return }
+                let now = Date()
+                if let sleptAt = self.lastSleepTimestamp, now.timeIntervalSince(sleptAt) >= 10 * 60 {
+                    self.presentBriefing(kind: .back, lastActiveAt: sleptAt, isPreview: false)
+                }
+                self.lastSleepTimestamp = nil
+            }
+        }
+    }
+
+    private func evaluateLaunchBriefingIfNeeded() {
+        let now = Date()
+        let storedEpoch = UserDefaults.standard.double(forKey: Self.lastActiveDefaultsKey)
+        UserDefaults.standard.set(now.timeIntervalSince1970, forKey: Self.lastActiveDefaultsKey)
+        guard settings.catchUp, settings.hasCompletedCampusOnboarding, storedEpoch > 0 else { return }
+        let lastActive = Date(timeIntervalSince1970: storedEpoch)
+        if now.timeIntervalSince(lastActive) >= 30 * 60 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self, !self.isExpanded else { return }
+                self.presentBriefing(kind: .hello, lastActiveAt: lastActive, isPreview: false)
+            }
+        }
+    }
+
+    // MARK: - Formatting Helpers
+
+    public func formattedClock(_ date: Date) -> String {
+        let key = (settings.language, settings.clock24)
+        if let cached = cachedClockFormatter, cachedClockFormatterKey?.0 == key.0, cachedClockFormatterKey?.1 == key.1 {
+            return cached.string(from: date)
+        }
+        let fmt = DateFormatter()
+        fmt.locale = settings.language.locale
+        fmt.dateFormat = settings.clock24 ? "HH:mm" : "h:mm a"
+        cachedClockFormatter = fmt
+        cachedClockFormatterKey = key
+        return fmt.string(from: date)
+    }
+
+    public func formattedShortDate(_ date: Date) -> String {
+        if let cached = cachedShortDateFormatter, cachedShortDateFormatterLanguage == settings.language {
+            return cached.string(from: date)
+        }
+        let fmt = DateFormatter()
+        fmt.locale = settings.language.locale
+        fmt.dateFormat = "EEE, d MMM"
+        cachedShortDateFormatter = fmt
+        cachedShortDateFormatterLanguage = settings.language
+        return fmt.string(from: date)
+    }
+
+    public func formattedTemperature(_ celsius: Double) -> String {
+        if settings.fahrenheit {
+            let f = (celsius * 9.0 / 5.0) + 32.0
+            return "\(Int(f.rounded()))°F"
+        }
+        return "\(Int(celsius.rounded()))°C"
+    }
+
+    // MARK: - Subsystem Wiring
+
+    private func bindMonitorEvents() {
+        settingsStore.onSettingsChanged = { [weak self] newSettings in
+            self?.applySettingsToSubsystems(newSettings)
+            self?.onPanelOriginChanged?()
+            self?.onCapsuleGeometryChanged?()
+        }
+
+        volumeMonitor.onVolumeEvent = { [weak self] state in
+            guard let self, self.settings.popVolume else { return }
+            self.showAlert(.volume(level: state.level, isMuted: state.isMuted), duration: 1.8)
+        }
+
+        batteryMonitor.onPowerStateChanged = { [weak self] state in
+            guard let self, self.settings.popCharging else { return }
+            self.showAlert(
+                .battery(percentage: state.percentage, isCharging: state.isCharging, isPluggedIn: state.isPluggedIn, isLow: false),
+                duration: 2.6
+            )
+        }
+
+        batteryMonitor.onLowBattery = { [weak self] state in
+            // Low battery (<= 20%) always shows per spec §2.2
+            self?.showAlert(
+                .battery(percentage: state.percentage, isCharging: state.isCharging, isPluggedIn: state.isPluggedIn, isLow: true),
+                duration: 3.4,
+                bypassFocusMute: true
+            )
+        }
+
+        lockKeyMonitor.onCapsLockChanged = { [weak self] isOn in
+            guard let self, self.settings.popLockKeys else { return }
+            self.showAlert(.lockKey(name: "Caps Lock", isOn: isOn), duration: 2.0)
+        }
+
+        nowPlayingMonitor.onTrackStarted = { [weak self] track in
+            guard let self else { return }
+            self.showAlert(.nowPlaying(title: track.title, artist: track.artist), duration: 2.6)
+        }
+
+        pomodoroTimer.onPhaseCompleted = { [weak self] phase in
+            guard let self else { return }
+            self.soundPlayer.play(.done, settings: self.settings)
+            self.showAlert(.pomodoroDone(phase: phase), duration: 2.8, bypassFocusMute: true)
+        }
+
+        pomodoroTimer.onStudyTransition = { [weak self] transition, phase in
+            guard let self, phase == .focus else { return }
+            let uid = self.socialCoordinator.currentUserId ?? "local"
+            switch transition {
+            case .start:
+                self.socialCoordinator.studyTracker.startSession(mode: .pomodoro, label: "Focus", userId: uid)
+            case .pause:
+                self.socialCoordinator.studyTracker.pauseSession(userId: uid)
+            case .resume:
+                self.socialCoordinator.studyTracker.resumeSession(userId: uid)
+            case .finish:
+                _ = self.socialCoordinator.studyTracker.finishSession(userId: uid)
+            }
+        }
+
+        weatherMonitor.upcomingClassProvider = { [weak self] in
+            guard let self else { return nil }
+            let now = Date()
+            let cal = Calendar.current
+            let todayWeekday = cal.component(.weekday, from: now)
+            let candidates: [(String, Date)] = self.activeClassSessions
+                .filter { $0.weekday == todayWeekday }
+                .compactMap { session in
+                    var comps = cal.dateComponents([.year, .month, .day], from: now)
+                    comps.hour = session.startHour
+                    comps.minute = session.startMinute
+                    guard let startDate = cal.date(from: comps) else { return nil }
+                    guard startDate >= now, startDate.timeIntervalSince(now) <= 3 * 3600 else { return nil }
+                    return (session.courseName, startDate)
+                }
+                .sorted { $0.1 < $1.1 }
+            return candidates.first
+        }
+    }
+
+    private func applySettingsToSubsystems(_ s: LumiSettings) {
+        nowPlayingMonitor.lyricOffsetSeconds = s.lyricOffset
+        reconcileLyricsSyncPolicy()
+
+        let clipboardVisible = s.isPageVisible(.clipboard)
+        clipboardStore.configure(
+            enabled: clipboardVisible,
+            paused: s.clipPaused,
+            skipSecrets: s.clipSkipSecrets,
+            autoClearMinutes: s.clipAutoClear
+        )
+
+        if s.popLockKeys {
+            lockKeyMonitor.start()
+        } else {
+            lockKeyMonitor.stop()
+        }
+
+        let newPomoConfig = s.pomodoro.toPomodoroConfig(soundEnabled: s.uiSounds)
+        if pomodoroTimer.config != newPomoConfig {
+            pomodoroTimer.config = newPomoConfig
+            if !pomodoroTimer.isRunning {
+                pomodoroTimer.reset()
+            }
+        }
+
+        if lmsProvider.campus != s.campusProfile {
+            stopActiveLMSBackgroundSync()
+            switch s.campusProfile {
+            case .ui:
+                let ui = UIAggregatedLMSProvider(defaultFacultyMode: s.uiFacultyMode)
+                ui.applySettings(s)
+                uiLMSProvider = ui
+                moodleLMSProvider = nil
+                itbLMSProvider = nil
+            case .ugm:
+                uiLMSProvider = nil
+                moodleLMSProvider = ElokUGMProvider()
+                itbLMSProvider = nil
+            case .itb:
+                uiLMSProvider = nil
+                moodleLMSProvider = nil
+                itbLMSProvider = ITBAggregatedLMSProvider(campus: .itb)
+            }
+            bindActiveLMSProvider()
+            if isMonitorsStarted {
+                startActiveLMSBackgroundSync()
+            }
+        } else if s.campusProfile == .ui, let uiProvider = uiLMSProvider {
+            uiProvider.applySettings(s)
+        }
+        if scheduleProvider.campus != s.campusProfile {
+            scheduleProvider = Self.makeScheduleProvider(for: s.campusProfile)
+        }
+
+        onFullscreenPolicyChanged?(s.hideInFullscreen)
+        onCursorTrackingPolicyChanged?(shouldTrackLumiCursor)
+    }
+
+    private func startActiveLMSBackgroundSync() {
+        uiLMSProvider?.startBackgroundSync()
+        moodleLMSProvider?.startBackgroundSync()
+        itbLMSProvider?.startBackgroundSync()
+    }
+
+    private func stopActiveLMSBackgroundSync() {
+        uiLMSProvider?.stopBackgroundSync()
+        moodleLMSProvider?.stopBackgroundSync()
+        itbLMSProvider?.stopBackgroundSync()
+    }
+
+    private func bindActiveLMSProvider() {
+        if let ui = uiLMSProvider {
+            ui.onDeadlinesUpdated = { [weak self] deadlines in
+                self?.handleLMSDeadlinesUpdated(deadlines)
+            }
+            handleLMSDeadlinesUpdated(ui.deadlines, notifyUrgent: false)
+        } else if let moodle = moodleLMSProvider {
+            moodle.onDeadlinesUpdated = { [weak self] deadlines in
+                self?.handleLMSDeadlinesUpdated(deadlines)
+            }
+            handleLMSDeadlinesUpdated(moodle.deadlines, notifyUrgent: false)
+        } else if let itb = itbLMSProvider {
+            itb.onDeadlinesUpdated = { [weak self] deadlines in
+                self?.handleLMSDeadlinesUpdated(deadlines)
+            }
+            handleLMSDeadlinesUpdated(itb.deadlines, notifyUrgent: false)
+        }
+    }
+
+    private func handleLMSDeadlinesUpdated(_ deadlines: [AcademicDeadline], notifyUrgent: Bool = true) {
+        let evaluated = LMSDeadlineAlertEvaluator.primaryAlert(
+            from: deadlines,
+            now: currentMinuteDate,
+            language: settings.language,
+            isConnected: isLMSConnected
+        )
+        liveDeadlineAlertState = evaluated
+        onCapsuleGeometryChanged?()
+
+        guard notifyUrgent,
+              settings.deadlineAlert,
+              let evaluated,
+              !isExpanded,
+              activeBriefing == nil,
+              (evaluated.tier == .overdue || evaluated.tier == .due1h || evaluated.tier == .due3h) else {
+            return
+        }
+
+        let dedupKey = "\(evaluated.title)|\(evaluated.tier.rawValue)"
+        guard alertedDeadlineKeys.insert(dedupKey).inserted else { return }
+        let dur: TimeInterval = evaluated.tier.isCinematicCard(isCalm: settings.lumiCalm) ? 6.5 : 5.2
+        showAlert(.lumiDeadline(evaluated), duration: dur, bypassFocusMute: false)
+    }
+
+    private func reconcileLyricsSyncPolicy() {
+        let wantsLyrics = settings.idle == .lyrics || (isExpanded && selectedPage == .media) || isPeeking
+        nowPlayingMonitor.isLyricsSyncEnabled = wantsLyrics
+    }
+
+    /// Lightweight minute-aligned clock update (fires once per minute, zero 1s/60Hz polling).
+    private func scheduleMinuteClockTimer() {
+        minuteTimer?.invalidate()
+        let now = Date()
+        currentMinuteDate = now
+        let sec = Calendar.current.component(.second, from: now)
+        let delay = TimeInterval(max(1, 60 - sec))
+
+        let firstFire = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.currentMinuteDate = Date()
+                let repeating = Timer(timeInterval: 60.0, repeats: true) { [weak self] _ in
+                    Task { @MainActor [weak self] in
+                        self?.currentMinuteDate = Date()
+                    }
+                }
+                repeating.tolerance = 1.0
+                RunLoop.main.add(repeating, forMode: .common)
+                self.minuteTimer = repeating
+            }
+        }
+        firstFire.tolerance = 0.5
+        RunLoop.main.add(firstFire, forMode: .common)
+        minuteTimer = firstFire
+    }
+}
