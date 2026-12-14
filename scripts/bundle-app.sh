@@ -24,5 +24,6 @@ for res in "$ROOT_DIR/Resources/"*; do
   cp -R "$res" "$CONTENTS_DIR/Resources/"
 done
 chmod +x "$MACOS_DIR/LumiLite"
+codesign --force --deep --sign - "$APP_DIR"
 
 echo "Bundled: $APP_DIR"
