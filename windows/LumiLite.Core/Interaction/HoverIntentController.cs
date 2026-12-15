@@ -8,24 +8,28 @@ public enum HoverIntent
 }
 
 /// <summary>
-/// Event-driven hover intent with a deliberate 1.0 s dwell before expanding and a 0.40 s
+/// Event-driven hover intent with a 0.45 s dwell before expanding and a 0.40 s
 /// grace before collapsing (parity with macOS). There is no cursor polling: the host calls
 /// <see cref="PointerEntered"/> / <see cref="PointerExited"/> from window events and arms a
 /// single one-shot timer for <see cref="NextDeadline"/>, then calls <see cref="Evaluate"/>.
 /// </summary>
 public sealed class HoverIntentController
 {
-    public static readonly TimeSpan DefaultDwell = TimeSpan.FromSeconds(1.0);
+    public static readonly TimeSpan DefaultDwell = TimeSpan.FromSeconds(0.45);
     public static readonly TimeSpan DefaultCollapseGrace = TimeSpan.FromSeconds(0.40);
+    public static readonly TimeSpan MinDwell = TimeSpan.FromSeconds(0.15);
+    public static readonly TimeSpan MaxDwell = TimeSpan.FromSeconds(3.0);
 
     private DateTimeOffset? _expandAt;
     private DateTimeOffset? _collapseAt;
 
     public HoverIntentController(TimeSpan? dwell = null, TimeSpan? collapseGrace = null)
     {
-        Dwell = dwell ?? DefaultDwell;
-        CollapseGrace = collapseGrace ?? DefaultCollapseGrace;
+        Dwell = ClampDwell(dwell ?? DefaultDwell);
+        CollapseGrace = TimeSpan.FromTicks(Math.Clamp((collapseGrace ?? DefaultCollapseGrace).Ticks, TimeSpan.FromSeconds(0.1).Ticks, TimeSpan.FromSeconds(2).Ticks));
     }
+
+    public static TimeSpan ClampDwell(TimeSpan dwell) => TimeSpan.FromTicks(Math.Clamp(dwell.Ticks, MinDwell.Ticks, MaxDwell.Ticks));
 
     public TimeSpan Dwell { get; }
     public TimeSpan CollapseGrace { get; }

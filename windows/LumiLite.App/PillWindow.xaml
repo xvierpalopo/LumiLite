@@ -6,11 +6,11 @@
     Title="Lumi Lite">
 
     <Grid x:Name="Root"
-          Background="#F0101118"
+          Background="{StaticResource LumiSurface}"
           PointerEntered="Root_PointerEntered"
           PointerExited="Root_PointerExited">
 
-        <!-- Resting pill: drag to any screen edge, click (or hover 1.0 s) to expand. -->
+        <!-- Resting pill / side tab: drag to any screen edge; a single click opens at once, hover opens after the dwell. -->
         <Grid x:Name="PillContent"
               Padding="12,0"
               ColumnSpacing="8"
@@ -24,13 +24,16 @@
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
-            <Ellipse x:Name="MascotOrb" Width="18" Height="18" VerticalAlignment="Center" />
+            <Border x:Name="PillMascot" Width="26" Height="18" CornerRadius="6" VerticalAlignment="Center" HorizontalAlignment="Center">
+                <Canvas x:Name="PillEyes" Width="16" Height="3" VerticalAlignment="Center" HorizontalAlignment="Center" />
+            </Border>
             <TextBlock x:Name="PillText"
                        Grid.Column="1"
                        VerticalAlignment="Center"
                        FontSize="12"
                        FontWeight="SemiBold"
                        TextTrimming="CharacterEllipsis"
+                       Foreground="{StaticResource LumiPrimaryText}"
                        Text="Lumi" />
             <TextBlock x:Name="ClockText"
                        Grid.Column="2"
@@ -40,8 +43,9 @@
         </Grid>
 
         <!-- Expanded card -->
-        <Grid x:Name="ExpandedContent" Visibility="Collapsed" Padding="16,10,16,14">
+        <Grid x:Name="ExpandedContent" Visibility="Collapsed" Padding="16,10,16,14" RowSpacing="6">
             <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="*" />
             </Grid.RowDefinitions>
@@ -52,23 +56,40 @@
                     <ColumnDefinition Width="*" />
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
-                <Ellipse x:Name="MascotOrbLarge" Width="34" Height="34" />
+                <Border x:Name="HeaderMascot" Width="44" Height="34" CornerRadius="10">
+                    <Canvas x:Name="HeaderEyes" Width="32" Height="6" VerticalAlignment="Center" HorizontalAlignment="Center" />
+                </Border>
                 <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                    <TextBlock x:Name="HeaderTitle" FontSize="15" FontWeight="SemiBold" Text="Lumi Lite" />
+                    <TextBlock x:Name="HeaderTitle" FontSize="15" FontWeight="SemiBold" Text="Lumi Lite" Foreground="{StaticResource LumiPrimaryText}" />
                     <TextBlock x:Name="HeaderSubtitle" FontSize="12" Foreground="{StaticResource LumiSecondaryText}" TextTrimming="CharacterEllipsis" />
                 </StackPanel>
-                <Button Grid.Column="2" Content="✕" Click="Collapse_Click" Padding="8,2" />
+                <Button Grid.Column="2" Content="✕" Click="Collapse_Click" Padding="8,2" AutomationProperties.Name="Collapse" />
             </Grid>
 
-            <Pivot x:Name="Tabs" Grid.Row="1" SelectionChanged="Tabs_SelectionChanged">
+            <!-- Proactive weather banner (auto-expands the card once per alert per day). -->
+            <Border x:Name="AlertBanner" Grid.Row="1" Visibility="Collapsed" CornerRadius="12" Padding="12,8">
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel>
+                        <TextBlock x:Name="AlertTitle" FontWeight="SemiBold" FontSize="13" TextWrapping="Wrap" Foreground="{StaticResource LumiPrimaryText}" />
+                        <TextBlock x:Name="AlertSubtitle" FontSize="12" TextWrapping="Wrap" Foreground="{StaticResource LumiSecondaryText}" />
+                    </StackPanel>
+                    <Button Grid.Column="1" Content="OK" Click="DismissAlert_Click" VerticalAlignment="Center" />
+                </Grid>
+            </Border>
+
+            <Pivot x:Name="Tabs" Grid.Row="2" SelectionChanged="Tabs_SelectionChanged">
                 <PivotItem Header="Today">
                     <ScrollViewer>
                         <StackPanel Spacing="8" Padding="0,6,0,0">
-                            <TextBlock x:Name="DeadlineHeadline" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap" />
-                            <ItemsControl x:Name="DeadlineList" />
-                            <Border CornerRadius="12" Background="#2486D4FF" Padding="10,8">
+                            <TextBlock x:Name="DeadlineHeadline" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap" Foreground="{StaticResource LumiPrimaryText}" />
+                            <TextBlock x:Name="NextClassText" FontSize="12" TextWrapping="Wrap" Foreground="{StaticResource LumiSecondaryText}" />
+                            <Border CornerRadius="12" Background="{StaticResource LumiCard}" Padding="10,8">
                                 <StackPanel Spacing="2">
-                                    <TextBlock x:Name="RainHeadline" TextWrapping="Wrap" FontSize="12" Text="Weather not loaded yet." />
+                                    <TextBlock x:Name="RainHeadline" TextWrapping="Wrap" FontSize="12" Text="Weather not loaded yet." Foreground="{StaticResource LumiPrimaryText}" />
                                     <TextBlock x:Name="UmbrellaText" TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource LumiAccent}" />
                                 </StackPanel>
                             </Border>
@@ -78,33 +99,119 @@
                     </ScrollViewer>
                 </PivotItem>
 
+                <!-- One Academic tab: Jadwal | Tugas -->
+                <PivotItem Header="Academic">
+                    <Grid RowSpacing="8" Padding="0,6,0,0">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
+                        <Grid ColumnSpacing="8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Orientation="Horizontal" Spacing="4">
+                                <ToggleButton x:Name="JadwalTab" Content="Jadwal" IsChecked="True" Click="AcademicSubTab_Click" />
+                                <ToggleButton x:Name="TugasTab" Content="Tugas" Click="AcademicSubTab_Click" />
+                            </StackPanel>
+                            <TextBlock x:Name="CampusSummary" Grid.Column="1" VerticalAlignment="Center" FontSize="11" TextTrimming="CharacterEllipsis" Foreground="{StaticResource LumiSecondaryText}" />
+                            <Button x:Name="SyncNowButton" Grid.Column="2" Content="Sync Now" Click="SyncNow_Click" />
+                        </Grid>
+                        <StackPanel Grid.Row="1" Spacing="2">
+                            <TextBlock x:Name="SyncStatusText" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource LumiPrimaryText}" TextWrapping="Wrap" />
+                            <TextBlock x:Name="SemesterText" FontSize="11" Foreground="{StaticResource LumiSecondaryText}" TextWrapping="Wrap" />
+                        </StackPanel>
+
+                        <Grid x:Name="JadwalPanel" Grid.Row="2" RowSpacing="6">
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="Auto" />
+                                <RowDefinition Height="*" />
+                            </Grid.RowDefinitions>
+                            <StackPanel Orientation="Horizontal" Spacing="4">
+                                <ToggleButton x:Name="ScopeToday" Content="Today" IsChecked="True" Click="Scope_Click" />
+                                <ToggleButton x:Name="ScopeWeek" Content="Week" Click="Scope_Click" />
+                            </StackPanel>
+                            <StackPanel x:Name="WeekStripPanel" Grid.Row="1" Orientation="Horizontal" Spacing="4" Visibility="Collapsed" />
+                            <ScrollViewer Grid.Row="2">
+                                <StackPanel x:Name="ScheduleList" Spacing="6" />
+                            </ScrollViewer>
+                        </Grid>
+
+                        <ScrollViewer x:Name="TugasPanel" Grid.Row="2" Visibility="Collapsed">
+                            <StackPanel x:Name="DeadlineList" Spacing="6" />
+                        </ScrollViewer>
+                    </Grid>
+                </PivotItem>
+
                 <PivotItem Header="Media">
                     <StackPanel Spacing="8" Padding="0,6,0,0">
-                        <TextBlock x:Name="MediaTitle" FontSize="15" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Text="Nothing playing" />
+                        <TextBlock x:Name="MediaTitle" FontSize="15" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Text="Nothing playing" Foreground="{StaticResource LumiPrimaryText}" />
                         <TextBlock x:Name="MediaArtist" FontSize="12" Foreground="{StaticResource LumiSecondaryText}" />
                         <TextBlock x:Name="LyricText" FontSize="14" TextWrapping="Wrap" Foreground="{StaticResource LumiAccent}" MinHeight="40" />
                         <StackPanel Orientation="Horizontal" Spacing="8">
-                            <Button Content="⏮" Click="Previous_Click" />
-                            <Button Content="⏯" Click="PlayPause_Click" />
-                            <Button Content="⏭" Click="Next_Click" />
+                            <Button Content="⏮" Click="Previous_Click" AutomationProperties.Name="Previous" />
+                            <Button Content="⏯" Click="PlayPause_Click" AutomationProperties.Name="Play or pause" />
+                            <Button Content="⏭" Click="Next_Click" AutomationProperties.Name="Next" />
                         </StackPanel>
+                        <Grid ColumnSpacing="8" x:Name="VolumeRow" Visibility="Collapsed">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+                            <Button x:Name="MuteButton" Content="🔊" Click="Mute_Click" AutomationProperties.Name="Mute" />
+                            <Slider x:Name="VolumeSlider" Grid.Column="1" Minimum="0" Maximum="100" StepFrequency="1" ValueChanged="Volume_ValueChanged" Header="Volume" />
+                        </Grid>
                     </StackPanel>
                 </PivotItem>
 
-                <PivotItem Header="Academic">
+                <PivotItem Header="Weather">
                     <ScrollViewer>
                         <StackPanel Spacing="8" Padding="0,6,0,0">
-                            <ComboBox x:Name="CampusBox" Header="Campus LMS" SelectionChanged="CampusBox_SelectionChanged" HorizontalAlignment="Stretch">
-                                <ComboBoxItem Content="Universitas Indonesia · SCELE" Tag="UI" />
-                                <ComboBoxItem Content="Universitas Gadjah Mada · eLOK" Tag="UGM" />
-                                <ComboBoxItem Content="Institut Teknologi Bandung · Edunex" Tag="ITB" />
-                            </ComboBox>
-                            <PasswordBox x:Name="MoodleKeyBox" Header="Moodle Security Key (Preferences → Security keys)" />
-                            <StackPanel Orientation="Horizontal" Spacing="8">
-                                <Button Content="Save &amp; sync" Click="SaveMoodleKey_Click" />
-                                <Button Content="Forget key" Click="ForgetMoodleKey_Click" />
+                            <TextBlock x:Name="WeatherNow" FontSize="22" FontWeight="SemiBold" Foreground="{StaticResource LumiPrimaryText}" />
+                            <TextBlock x:Name="WeatherDetail" FontSize="12" TextWrapping="Wrap" Foreground="{StaticResource LumiSecondaryText}" />
+                            <Border CornerRadius="12" Background="{StaticResource LumiCard}" Padding="8">
+                                <Canvas x:Name="WeatherChart" Height="120" PointerMoved="WeatherChart_PointerMoved" PointerPressed="WeatherChart_PointerMoved" SizeChanged="WeatherChart_SizeChanged" Background="Transparent" />
+                            </Border>
+                            <TextBlock x:Name="ChartReadout" FontSize="12" TextWrapping="Wrap" Foreground="{StaticResource LumiPrimaryText}" />
+                            <TextBlock x:Name="BmkgNote" FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource LumiSecondaryText}" />
+                            <TextBlock Text="Preview Alert" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource LumiPrimaryText}" />
+                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                <Button Content="Rainy" Tag="RainyToday" Click="PreviewAlert_Click" />
+                                <Button Content="Hot" Tag="HotToday" Click="PreviewAlert_Click" />
+                                <Button Content="High UV" Tag="HighUvToday" Click="PreviewAlert_Click" />
                             </StackPanel>
-                            <TextBlock x:Name="AcademicStatus" TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource LumiSecondaryText}" />
+                        </StackPanel>
+                    </ScrollViewer>
+                </PivotItem>
+
+                <PivotItem Header="Focus">
+                    <ScrollViewer>
+                        <StackPanel Spacing="8" Padding="0,6,0,0">
+                            <TextBlock x:Name="PomodoroPhaseText" FontSize="12" Foreground="{StaticResource LumiSecondaryText}" />
+                            <TextBlock x:Name="PomodoroTimeText" FontSize="30" FontWeight="SemiBold" Foreground="{StaticResource LumiPrimaryText}" Text="25:00" />
+                            <TextBox x:Name="FocusSubjectBox" PlaceholderText="What are you studying? (optional)" />
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button x:Name="PomodoroStartButton" Content="Start" Click="PomodoroStart_Click" />
+                                <Button Content="Reset" Click="PomodoroReset_Click" />
+                            </StackPanel>
+
+                            <TextBlock Text="File Shelf" FontSize="13" FontWeight="SemiBold" Margin="0,8,0,0" Foreground="{StaticResource LumiPrimaryText}" />
+                            <Border x:Name="ShelfDropZone" CornerRadius="12" Background="{StaticResource LumiCard}" Padding="10" AllowDrop="True"
+                                    DragOver="Shelf_DragOver" Drop="Shelf_Drop">
+                                <StackPanel Spacing="4">
+                                    <TextBlock Text="Drop files here to keep them handy. Click to open." FontSize="12" TextWrapping="Wrap" Foreground="{StaticResource LumiSecondaryText}" />
+                                    <StackPanel x:Name="ShelfList" Spacing="4" />
+                                    <Button Content="Clear shelf" Click="ShelfClear_Click" />
+                                </StackPanel>
+                            </Border>
+
+                            <TextBlock Text="Clipboard history" FontSize="13" FontWeight="SemiBold" Margin="0,8,0,0" Foreground="{StaticResource LumiPrimaryText}" />
+                            <TextBlock Text="Last 10 text copies, kept in memory only. Passwords and tokens are skipped; items clear after 5 minutes." FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource LumiSecondaryText}" />
+                            <StackPanel x:Name="ClipboardList" Spacing="4" />
                         </StackPanel>
                     </ScrollViewer>
                 </PivotItem>
@@ -122,29 +229,83 @@
                                 </StackPanel>
                             </StackPanel>
                             <StackPanel x:Name="SignedInPanel" Spacing="8" Visibility="Collapsed">
-                                <TextBlock x:Name="AccountText" FontWeight="SemiBold" />
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock x:Name="AccountText" FontWeight="SemiBold" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Foreground="{StaticResource LumiPrimaryText}" />
+                                    <Button Grid.Column="1" Content="Sign out" Click="SignOut_Click" />
+                                </Grid>
                                 <ToggleSwitch x:Name="ShareStudyToggle" Header="Share my study time with friends" Toggled="ShareStudy_Toggled" />
-                                <Button Content="Sign out" Click="SignOut_Click" />
                             </StackPanel>
-                            <TextBlock x:Name="StudyText" FontSize="13" />
-                            <Button Content="Log 25 min focus" Click="LogFocus_Click" />
+                            <StackPanel Orientation="Horizontal" Spacing="4">
+                                <ToggleButton x:Name="SocialFriendsTab" Content="Friends" Tag="0" IsChecked="True" Click="SocialSubTab_Click" />
+                                <ToggleButton x:Name="SocialRanksTab" Content="Ranks" Tag="1" Click="SocialSubTab_Click" />
+                                <ToggleButton x:Name="SocialGroupsTab" Content="Groups" Tag="2" Click="SocialSubTab_Click" />
+                                <ToggleButton x:Name="SocialStatsTab" Content="Stats" Tag="3" Click="SocialSubTab_Click" />
+                            </StackPanel>
+                            <TextBlock x:Name="SocialModeText" FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource LumiSecondaryText}" />
+                            <StackPanel x:Name="SocialContent" Spacing="6" />
                             <TextBlock x:Name="SocialStatus" TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource LumiSecondaryText}" />
                         </StackPanel>
                     </ScrollViewer>
                 </PivotItem>
 
                 <PivotItem Header="Settings">
-                    <StackPanel Spacing="10" Padding="0,6,0,0">
-                        <ComboBox x:Name="DockBox" Header="Dock edge" SelectionChanged="DockBox_SelectionChanged" HorizontalAlignment="Stretch">
-                            <ComboBoxItem Content="Top" Tag="Top" />
-                            <ComboBoxItem Content="Bottom (above taskbar)" Tag="Bottom" />
-                            <ComboBoxItem Content="Left" Tag="Left" />
-                            <ComboBoxItem Content="Right" Tag="Right" />
-                        </ComboBox>
-                        <ComboBox x:Name="PresetBox" Header="Lumi appearance" SelectionChanged="PresetBox_SelectionChanged" HorizontalAlignment="Stretch" />
-                        <ToggleSwitch x:Name="CalmToggle" Header="Calm mode (softer deadline cards)" Toggled="Calm_Toggled" />
-                        <Button Content="Quit Lumi Lite" Click="Quit_Click" />
-                    </StackPanel>
+                    <ScrollViewer>
+                        <StackPanel Spacing="10" Padding="0,6,0,0">
+                            <ComboBox x:Name="ThemeBox" Header="Theme" SelectionChanged="ThemeBox_SelectionChanged" HorizontalAlignment="Stretch">
+                                <ComboBoxItem Content="Dark" Tag="Dark" />
+                                <ComboBoxItem Content="Light" Tag="Light" />
+                                <ComboBoxItem Content="Liquid Glass" Tag="LiquidGlass" />
+                                <ComboBoxItem Content="Liquid Glass Light" Tag="LiquidGlassLight" />
+                            </ComboBox>
+                            <StackPanel x:Name="GlassPanel" Spacing="4">
+                                <Slider x:Name="GlassSlider" Header="Glass transparency" Minimum="15" Maximum="85" StepFrequency="1" ValueChanged="GlassSlider_ValueChanged" />
+                                <StackPanel x:Name="GlassPresetPanel" Orientation="Horizontal" Spacing="6" />
+                            </StackPanel>
+                            <Slider x:Name="DwellSlider" Header="Hover to open (seconds)" Minimum="0.15" Maximum="3" StepFrequency="0.05" ValueChanged="DwellSlider_ValueChanged" />
+                            <ToggleSwitch x:Name="LaunchAtLoginToggle" Header="Launch at login" Toggled="LaunchAtLogin_Toggled" />
+
+                            <ComboBox x:Name="CampusBox" Header="Campus" SelectionChanged="CampusBox_SelectionChanged" HorizontalAlignment="Stretch">
+                                <ComboBoxItem Content="Universitas Indonesia" Tag="UI" />
+                                <ComboBoxItem Content="Universitas Gadjah Mada (Beta)" Tag="UGM" />
+                                <ComboBoxItem Content="Institut Teknologi Bandung (Beta)" Tag="ITB" />
+                            </ComboBox>
+                            <ComboBox x:Name="FacultyBox" Header="UI faculty" SelectionChanged="FacultyBox_SelectionChanged" HorizontalAlignment="Stretch">
+                                <ComboBoxItem Content="Fasilkom (SLCM + SCELE)" Tag="Fasilkom" />
+                                <ComboBoxItem Content="Non-Fasilkom (SLCM + EMAS 3)" Tag="NonFasilkom" />
+                            </ComboBox>
+                            <ToggleSwitch x:Name="Emas3Toggle" Header="Also sync EMAS 3 (Fasilkom)" Toggled="Emas3_Toggled" />
+                            <ToggleSwitch x:Name="TeamsToggle" Header="Also sync Microsoft Teams Assignments (ITB)" Toggled="Teams_Toggled" />
+                            <Button Content="Forget campus sign-in data" Click="ForgetCampus_Click" />
+
+                            <ToggleSwitch x:Name="ProactiveToggle" Header="Proactive weather alerts" Toggled="Proactive_Toggled" />
+                            <ToggleSwitch x:Name="ClipboardToggle" Header="Clipboard history" Toggled="Clipboard_Toggled" />
+                            <ComboBox x:Name="DockBox" Header="Dock edge" SelectionChanged="DockBox_SelectionChanged" HorizontalAlignment="Stretch">
+                                <ComboBoxItem Content="Top" Tag="Top" />
+                                <ComboBoxItem Content="Bottom (above taskbar)" Tag="Bottom" />
+                                <ComboBoxItem Content="Left" Tag="Left" />
+                                <ComboBoxItem Content="Right" Tag="Right" />
+                            </ComboBox>
+                            <ComboBox x:Name="PresetBox" Header="Lumi appearance" SelectionChanged="PresetBox_SelectionChanged" HorizontalAlignment="Stretch" />
+                            <ToggleSwitch x:Name="CalmToggle" Header="Calm mode (softer deadline cards)" Toggled="Calm_Toggled" />
+
+                            <Expander Header="Advanced: Moodle Security Key" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                                <StackPanel Spacing="8">
+                                    <TextBlock Text="Optional fallback if web sign-in is blocked. Stored encrypted with Windows DPAPI." FontSize="11" TextWrapping="Wrap" Foreground="{StaticResource LumiSecondaryText}" />
+                                    <PasswordBox x:Name="MoodleKeyBox" Header="Moodle Security Key" />
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button Content="Save &amp; sync" Click="SaveMoodleKey_Click" />
+                                        <Button Content="Forget key" Click="ForgetMoodleKey_Click" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Expander>
+                            <TextBlock x:Name="SettingsStatus" FontSize="12" TextWrapping="Wrap" Foreground="{StaticResource LumiSecondaryText}" />
+                            <Button Content="Quit Lumi Lite" Click="Quit_Click" />
+                        </StackPanel>
+                    </ScrollViewer>
                 </PivotItem>
             </Pivot>
         </Grid>

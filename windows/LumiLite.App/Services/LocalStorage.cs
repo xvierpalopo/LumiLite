@@ -1,12 +1,18 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using LumiLite.Core.Appearance;
 using LumiLite.Core.Campus;
 using LumiLite.Core.Geometry;
+using LumiLite.Core.Mascot;
+using LumiLite.Core.Productivity;
+using LumiLite.Core.Schedule;
 using LumiLite.Core.Social;
+using LumiLite.Core.Weather;
 
 namespace LumiLite.App.Services;
 
+/// <summary>Plain preferences only. Secrets (tokens, keys, sessions) never go here; they live in <see cref="SecretStore"/>.</summary>
 public sealed record AppSettings
 {
     public DockEdge DockEdge { get; init; } = DockEdge.Top;
@@ -14,7 +20,28 @@ public sealed record AppSettings
     public bool LumiCalm { get; init; }
     public string MascotPreset { get; init; } = "Classic";
     public CampusKind Campus { get; init; } = CampusKind.UI;
+    public UIFacultyMode Faculty { get; init; } = UIFacultyMode.Fasilkom;
+    public bool IncludeUIEmas3 { get; init; }
+    public bool IncludeItbTeams { get; init; }
     public bool ShareStudy { get; init; }
+    public ThemeMode Theme { get; init; } = ThemeMode.Dark;
+    public double GlassTransparency { get; init; } = ThemeRules.DefaultLiquidGlassTransparency;
+    public double HoverDwellSeconds { get; init; } = 0.45;
+    public bool ProactiveWeatherAlerts { get; init; } = true;
+    public HashSet<string> DeliveredWeatherAlerts { get; init; } = [];
+    public bool ClipboardHistory { get; init; } = true;
+    public AppLanguage Language { get; init; } = AppLanguage.Id;
+}
+
+/// <summary>Offline cache of the last successful campus sync (schedule + deadlines only, no credentials).</summary>
+public sealed record CampusCache
+{
+    public CampusKind Campus { get; init; }
+    public List<ClassSession> Sessions { get; init; } = [];
+    public List<AcademicDeadline> Deadlines { get; init; } = [];
+    public DateTimeOffset? SyncedAt { get; init; }
+    public string? SemesterLabel { get; init; }
+    public Dictionary<string, string> StepErrors { get; init; } = [];
 }
 
 /// <summary>Per-user storage under %LOCALAPPDATA%\LumiLite (unpackaged apps have no ApplicationData).</summary>
@@ -52,6 +79,38 @@ public static class LocalStorage
     }
 
     public static void SaveLedger(LocalStudyLedger ledger) => WriteAtomic("study-ledger.json", ledger.Serialize());
+
+    public static CampusCache? LoadCampusCache(CampusKind campus) => Read<CampusCache>($"campus-cache-{campus.ToString().ToLowerInvariant()}.json");
+
+    public static void SaveCampusCache(CampusCache cache) => WriteAtomic($"campus-cache-{cache.Campus.ToString().ToLowerInvariant()}.json", JsonSerializer.Serialize(cache));
+
+    public static void DeleteCampusCache(CampusKind campus)
+    {
+        var path = Path.Combine(Root, $"campus-cache-{campus.ToString().ToLowerInvariant()}.json");
+        if (File.Exists(path)) File.Delete(path);
+    }
+
+    public static BmkgPlace? LoadBmkgPlace() => Read<BmkgPlace>("bmkg-place.json");
+
+    public static void SaveBmkgPlace(BmkgPlace place) => WriteAtomic("bmkg-place.json", JsonSerializer.Serialize(place));
+
+    public static List<ShelfItem> LoadShelf() => Read<List<ShelfItem>>("file-shelf.json") ?? [];
+
+    public static void SaveShelf(IEnumerable<ShelfItem> items) => WriteAtomic("file-shelf.json", JsonSerializer.Serialize(items));
+
+    private static T? Read<T>(string name)
+        where T : class
+    {
+        try
+        {
+            var path = Path.Combine(Root, name);
+            return File.Exists(path) ? JsonSerializer.Deserialize<T>(File.ReadAllText(path)) : null;
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return null;
+        }
+    }
 
     internal static void WriteAtomic(string name, string contents)
     {

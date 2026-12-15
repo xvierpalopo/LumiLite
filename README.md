@@ -79,7 +79,7 @@ open build/LumiLite.app
 
 ## Windows Version
 
-A native Windows port lives in [`windows/`](windows/README.md) (**C# · .NET 9 · WinUI 3 / Windows App SDK**). Platform-agnostic logic (docking, mascot rules, lyrics, rain ensemble, SeeLumi auth, campus parsers) sits in a unit-tested `LumiLite.Core` library. The WinUI 3 shell adds a borderless always-on-top pill with magnetic edge docking, SMTC Now Playing, and DPAPI-encrypted secrets. CI builds it on `windows-latest`.
+A native Windows port lives in [`windows/`](windows/README.md) (**C# · .NET 9 · WinUI 3 / Windows App SDK**) with feature parity: one-door campus SSO through an ephemeral WebView2 window (UI SLCM + SCELE/EMAS 3, UGM eLOK + SIMASTER, ITB SIX + Edunex + Teams), a single Academic tab (`Jadwal | Tugas`), Liquid Glass themes with a live transparency slider, Lumi's pixel eyes with idle micro-animations, multi-day weather with proactive alerts, Pomodoro, File Shelf, clipboard history, volume, launch at login, and SeeLumi Friends/Ranks/Groups/Stats with realtime presence. Platform-agnostic logic sits in a unit-tested `LumiLite.Core` library; CI builds x64 and ARM64 on `windows-latest`.
 
 ```powershell
 cd windows
@@ -92,8 +92,7 @@ dotnet build LumiLite.App/LumiLite.App.csproj -c Release -r win-x64 -p:Platform=
 - [x] **macOS Native App:** Notch shell, floating pill, media/lyrics, multi-day weather, Pomodoro, File Shelf, Clipboard, UI/UGM/ITB academic providers, local + SeeLumi social study tracking.
 - [ ] **Live Campus Runtime Verification:** End-to-end tests with real UGM (eLOK/SIMASTER) and ITB (Edunex/Teams/SIX) accounts.
 - [ ] **White-Box Security Audit:** Full review of Keychain attributes, WKWebView domain allowlists, and OAuth PKCE loopback listener.
-- [x] **Windows Native Version (`windows/`):** C# (.NET 9 + WinUI 3 / Windows App SDK) with SMTC Now Playing, edge docking, and GitHub Actions CI (`windows-latest`).
-- [ ] **Windows Campus WebView2 Sync:** SLCM, SIMASTER, Edunex, Teams, and SIX ephemeral sign-in on Windows (allowlists are already in `LumiLite.Core`).
+- [x] **Windows Native Version (`windows/`):** C# (.NET 9 + WinUI 3 / Windows App SDK) with macOS feature parity, including ephemeral WebView2 campus sync (SLCM, SCELE, EMAS 3, eLOK, SIMASTER, SIX, Edunex, Teams) and GitHub Actions CI (`windows-latest`, x64 + ARM64).
 
 ## License
 

@@ -87,8 +87,8 @@ jobs:
         shell: pwsh
         run: |
           $src = Get-ChildItem -Recurse -Include *.cs -Path LumiLite.Core, LumiLite.App
-          $hits = $src | Select-String -Pattern 'Process\.Start\(\s*"(cmd|powershell|pwsh)', 'osascript', 'pmset', 'Thread\.Sleep\('
-          if ($hits) { $hits | ForEach-Object { Write-Host $_ }; throw "Guardrail violation: subprocess or sleep-polling found." }
+          $hits = $src | Select-String -Pattern 'Process\.Start', 'ProcessStartInfo', 'osascript', 'pmset', 'Thread\.Sleep\(', '0\.0\.0\.0', 'IPAddress\.Any', '/Users/[A-Za-z]', '[A-Za-z]:\\Users\\'
+          if ($hits) { $hits | ForEach-Object { Write-Host $_ }; throw "Guardrail violation: subprocess, sleep-polling, wildcard bind or local path found." }
           Write-Host "Guardrails OK"
 
       - name: Upload app

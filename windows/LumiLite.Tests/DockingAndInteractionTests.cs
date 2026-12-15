@@ -122,11 +122,29 @@ public class DockingAndInteractionTests
     {
         var t0 = DateTimeOffset.UnixEpoch;
         var hover = new HoverIntentController();
+        Assert.Equal(TimeSpan.FromMilliseconds(450), hover.Dwell);
         hover.PointerEntered(t0);
-        Assert.Equal(t0.AddSeconds(1), hover.NextDeadline);
-        Assert.Equal(HoverIntent.None, hover.Evaluate(t0.AddMilliseconds(999)));
-        Assert.Equal(HoverIntent.Expand, hover.Evaluate(t0.AddSeconds(1)));
+        Assert.Equal(t0.AddMilliseconds(450), hover.NextDeadline);
+        Assert.Equal(HoverIntent.None, hover.Evaluate(t0.AddMilliseconds(449)));
+        Assert.Equal(HoverIntent.Expand, hover.Evaluate(t0.AddMilliseconds(450)));
         Assert.True(hover.IsExpanded);
+    }
+
+    [Theory]
+    [InlineData(0.05, 0.15)]
+    [InlineData(0.45, 0.45)]
+    [InlineData(9.0, 3.0)]
+    public void HoverDwellIsClampedToMacRange(double requested, double expected) =>
+        Assert.Equal(TimeSpan.FromSeconds(expected), new HoverIntentController(TimeSpan.FromSeconds(requested)).Dwell);
+
+    [Fact]
+    public void SingleClickExpandsImmediatelyFromIdle()
+    {
+        var hover = new HoverIntentController();
+        hover.PointerEntered(DateTimeOffset.UnixEpoch);
+        Assert.Equal(HoverIntent.Expand, hover.Click());
+        Assert.True(hover.IsExpanded);
+        Assert.Null(hover.NextDeadline);
     }
 
     [Fact]
@@ -135,7 +153,7 @@ public class DockingAndInteractionTests
         var t0 = DateTimeOffset.UnixEpoch;
         var hover = new HoverIntentController();
         hover.PointerEntered(t0);
-        hover.PointerExited(t0.AddMilliseconds(500));
+        hover.PointerExited(t0.AddMilliseconds(300));
         Assert.Equal(HoverIntent.None, hover.Evaluate(t0.AddSeconds(2)));
         Assert.Null(hover.NextDeadline);
     }

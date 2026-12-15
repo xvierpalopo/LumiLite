@@ -2,15 +2,18 @@
 <Application
     x:Class="LumiLite.App.App"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-    RequestedTheme="Dark">
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <Application.Resources>
         <ResourceDictionary>
             <ResourceDictionary.MergedDictionaries>
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
             </ResourceDictionary.MergedDictionaries>
+            <!-- Theme tokens: PillWindow rewrites these colors live from ThemeRules.Tokens (solid, no drop shadows). -->
+            <SolidColorBrush x:Key="LumiSurface" Color="#F0101118" />
+            <SolidColorBrush x:Key="LumiPrimaryText" Color="#FFFFFFFF" />
             <SolidColorBrush x:Key="LumiSecondaryText" Color="#B3FFFFFF" />
             <SolidColorBrush x:Key="LumiAccent" Color="#8AB4FF" />
+            <SolidColorBrush x:Key="LumiCard" Color="#2486D4FF" />
         </ResourceDictionary>
     </Application.Resources>
 </Application>

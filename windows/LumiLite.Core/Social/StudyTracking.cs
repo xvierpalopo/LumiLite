@@ -196,12 +196,63 @@ public sealed class SeeLumiSocialClient
         await SendAsync(HttpMethod.Post, "study_sessions", payload, session, "return=minimal", ct).ConfigureAwait(false);
     }
 
-    public async Task<IReadOnlyList<StudyDayRecord>> FetchStudyDaysAsync(SocialSession session, IEnumerable<string> userIds, DateOnly since, CancellationToken ct = default)
+    /// <summary>
+    /// Reads friends' <c>study_days</c>. With <paramref name="shareStudy"/> off this returns an empty list without
+    /// any request: Local Study Tracking Only mode sends zero <c>study_days</c> traffic in either direction.
+    /// </summary>
+    public async Task<IReadOnlyList<StudyDayRecord>> FetchStudyDaysAsync(SocialSession session, IEnumerable<string> userIds, DateOnly since, bool shareStudy, CancellationToken ct = default)
     {
-        var ids = string.Join(',', userIds);
+        if (!shareStudy) return [];
+        var ids = string.Join(',', userIds.Select(SanitizeFilterToken).Where(id => id.Length > 0));
+        if (ids.Length == 0) return [];
         var json = await SendAsync(HttpMethod.Get, $"study_days?select=user_id,day,minutes&user_id=in.({Uri.EscapeDataString(ids)})&day=gte.{StudyDayKey.For(since)}", null, session, null, ct).ConfigureAwait(false);
         return JsonSerializer.Deserialize<List<StudyDayRecord>>(json) ?? [];
     }
+
+    public async Task<IReadOnlyList<LeaderboardEntry>> FetchLeaderboardAsync(SocialSession session, LeaderboardWindow window, IReadOnlyList<string> participantIds, IReadOnlyDictionary<string, string> displayNames, DateOnly today, bool shareStudy, CancellationToken ct = default)
+    {
+        var rows = await FetchStudyDaysAsync(session, participantIds, today.AddDays(-60), shareStudy, ct).ConfigureAwait(false);
+        return StudyLeaderboardCalculator.Compute(window, rows, displayNames, session.UserId, today, participantIds);
+    }
+
+    public async Task<IReadOnlyList<FriendEntry>> FetchFriendsAsync(SocialSession session, IReadOnlyDictionary<string, FriendPresence>? live = null, CancellationToken ct = default)
+    {
+        var me = SanitizeFilterToken(session.UserId);
+        var json = await SendAsync(HttpMethod.Get, $"friendships?select=id,requester,addressee,status&or=(requester.eq.{me},addressee.eq.{me})", null, session, null, ct).ConfigureAwait(false);
+        var rows = JsonSerializer.Deserialize<List<FriendshipRow>>(json) ?? [];
+        var profiles = await FetchProfilesAsync(session, rows.Select(r => r.PeerId(session.UserId)), ct).ConfigureAwait(false);
+        return rows
+            .Select(r => new FriendEntry(r, profiles.GetValueOrDefault(r.PeerId(session.UserId)), live?.GetValueOrDefault(r.PeerId(session.UserId))))
+            .OrderByDescending(f => f.IsAccepted)
+            .ThenByDescending(f => f.LivePresence is not null)
+            .ThenBy(f => f.Peer?.Label ?? string.Empty, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    public async Task<IReadOnlyDictionary<string, SocialProfile>> FetchProfilesAsync(SocialSession session, IEnumerable<string> ids, CancellationToken ct = default)
+    {
+        var unique = ids.Select(SanitizeFilterToken).Where(i => i.Length > 0).Distinct().ToList();
+        if (unique.Count == 0) return new Dictionary<string, SocialProfile>();
+        var json = await SendAsync(HttpMethod.Get, $"profiles?select=id,username,display_name,avatar_emoji,presence,last_seen&id=in.({string.Join(',', unique)})", null, session, null, ct).ConfigureAwait(false);
+        return (JsonSerializer.Deserialize<List<SocialProfile>>(json) ?? []).GroupBy(p => p.Id).ToDictionary(g => g.Key, g => g.First());
+    }
+
+    public async Task<IReadOnlyList<StudyGroup>> FetchGroupsAsync(SocialSession session, CancellationToken ct = default)
+    {
+        var me = SanitizeFilterToken(session.UserId);
+        var mine = JsonSerializer.Deserialize<List<GroupMemberRow>>(await SendAsync(HttpMethod.Get, $"group_members?select=group_id,user_id&user_id=eq.{me}", null, session, null, ct).ConfigureAwait(false)) ?? [];
+        var ids = mine.Select(m => SanitizeFilterToken(m.GroupId)).Where(i => i.Length > 0).Distinct().ToList();
+        if (ids.Count == 0) return [];
+        var list = string.Join(',', ids);
+        var groups = JsonSerializer.Deserialize<List<StudyGroup>>(await SendAsync(HttpMethod.Get, $"groups?select=id,name,emoji,invite_code&id=in.({list})", null, session, null, ct).ConfigureAwait(false)) ?? [];
+        var members = JsonSerializer.Deserialize<List<GroupMemberRow>>(await SendAsync(HttpMethod.Get, $"group_members?select=group_id,user_id&group_id=in.({list})", null, session, null, ct).ConfigureAwait(false)) ?? [];
+        var byGroup = members.GroupBy(m => m.GroupId).ToDictionary(g => g.Key, g => (IReadOnlyList<string>)g.Select(m => m.UserId).ToList());
+        return groups.Select(g => g with { MemberIds = byGroup.GetValueOrDefault(g.Id) ?? [session.UserId] }).OrderBy(g => g.Name, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    /// <summary>PostgREST filter values are restricted to UUID-ish characters so a crafted id cannot inject operators.</summary>
+    public static string SanitizeFilterToken(string? raw) =>
+        new((raw ?? string.Empty).Where(c => char.IsAsciiLetterOrDigit(c) || c == '-' || c == '_').ToArray());
 
     public Task MarkOfflineAsync(SocialSession session, CancellationToken ct = default) =>
         SendAsync(new HttpMethod("PATCH"), $"profiles?id=eq.{Uri.EscapeDataString(session.UserId)}", new Dictionary<string, object?> { ["last_seen"] = PresenceRules.OfflineEpochIso }, session, "return=minimal", ct);

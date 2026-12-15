@@ -237,7 +237,9 @@ public static class WeatherEndpoints
         "https://api.open-meteo.com/v1/forecast?" +
         $"latitude={F(latitude)}&longitude={F(longitude)}&models={OpenMeteoModels}" +
         "&minutely_15=precipitation&forecast_minutely_15=48&past_days=2&forecast_days=7" +
+        "&current=temperature_2m" +
         "&hourly=temperature_2m,weather_code,precipitation_probability,precipitation,uv_index,apparent_temperature,cloud_cover,relative_humidity_2m,wind_speed_10m" +
+        "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,precipitation_sum,uv_index_max" +
         "&timezone=auto");
 
     public static Uri BmkgForecast(string adm4) =>

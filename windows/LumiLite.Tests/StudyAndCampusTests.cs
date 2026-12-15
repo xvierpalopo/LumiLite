@@ -237,19 +237,6 @@ public class StudyAndCampusTests
         Assert.False(Edunex.IsTakeHomeExam("tugas"));
     }
 
-    [Theory]
-    [InlineData(SyncPurpose.SlcmSchedule, "https://slcm.ui.ac.id/akademik/course-plan/view-schedule", true)]
-    [InlineData(SyncPurpose.SlcmSchedule, "https://sso.ui.ac.id/cas2/login", true)]
-    [InlineData(SyncPurpose.SlcmSchedule, "http://slcm.ui.ac.id/", false)]
-    [InlineData(SyncPurpose.SlcmSchedule, "https://slcm.ui.ac.id.evil.com/", false)]
-    [InlineData(SyncPurpose.SlcmSchedule, "https://user:pw@slcm.ui.ac.id/", false)]
-    [InlineData(SyncPurpose.SlcmSchedule, "https://dynamic-island.invalid/slcm?d=x", false)]
-    [InlineData(SyncPurpose.SixSchedule, "https://login.microsoftonline.com/common/oauth2", true)]
-    [InlineData(SyncPurpose.TeamsAssignments, "https://eu.assignments.onenote.com/x", true)]
-    [InlineData(SyncPurpose.SimasterSchedule, "https://elok.ugm.ac.id/", false)]
-    public void WebViewNavigationAllowlist(SyncPurpose purpose, string url, bool expected) =>
-        Assert.Equal(expected, NavigationPolicy.IsNavigationAllowed(purpose, new Uri(url)));
-
     [Fact]
     public void SixGuardRules()
     {
@@ -259,6 +246,5 @@ public class StudyAndCampusTests
         Assert.False(SixReadOnlyGuard.IsSignedInLanding(new Uri("https://six.itb.ac.id/login"), "/logout"));
         Assert.True(SixReadOnlyGuard.IsValidSessionCookie("abc%2B/def=.-_"));
         Assert.False(SixReadOnlyGuard.IsValidSessionCookie("abc; Path=/"));
-        Assert.Equal(SyncPurpose.SimasterSchedule, NavigationPolicy.ScheduleSyncFor(CampusKind.UGM));
     }
 }

@@ -216,7 +216,7 @@ public static class LoopbackCallbackParser
 }
 
 /// <summary>
-/// One-shot loopback listener bound to 127.0.0.1 only (never 0.0.0.0). Uses the preferred port
+/// One-shot loopback listener bound to 127.0.0.1 only (never all interfaces). Uses the preferred port
 /// 53682 and falls back to an ephemeral port. Cross-platform (plain sockets), so it is unit-tested.
 /// </summary>
 public sealed class LoopbackOAuthListener : IDisposable

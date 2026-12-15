@@ -1,6 +1,6 @@
 # Lumi Lite for Windows
 
-Native Windows port of Lumi Lite: **C# · .NET 9 · WinUI 3 (Windows App SDK 1.8)**. No Electron, no WebView-rendered UI, no subprocesses, no polling loops.
+Native Windows port of Lumi Lite: **C# · .NET 9 · WinUI 3 (Windows App SDK 1.8)**. No Electron, no WebView-rendered UI, no subprocesses, no polling loops. WebView2 appears only in the short-lived campus sign-in window.
 
 ```text
 windows/
@@ -14,23 +14,24 @@ windows/
 
 | Area | `LumiLite.Core` (tested on any OS) | `LumiLite.App` (Windows only) |
 | --- | --- | --- |
-| Floating pill | `EdgeDocking` (4-edge magnetic snap, taskbar-aware work area, inclusive hitbox), `PillLayoutEngine`, `HoverIntentController` (1.0 s dwell / 0.40 s collapse), `PointerInteractionTracker` | Borderless `OverlappedPresenter` (always on top), tool window (no taskbar/Alt+Tab), `SetWindowRgn` rounded shape so everything outside the pill is click-through |
-| Lumi mascot | Deadline tiers (`U4` thresholds), calm mode, cinematic card rules, 5 presets, body-band palette | Gradient orb rendering |
-| Media | `LrcParser`, `TrackNormalizer`, `LrcLibClient`, `PlaybackClock` | SMTC `GlobalSystemMediaTransportControlsSessionManager` (event-driven) |
-| Weather | `RainEnsembleEngine` (BMKG + Open-Meteo ensemble), `OpenMeteoParser`, `BmkgParser` | Today tab rain headline |
-| SeeLumi Social | GoTrue auth, PKCE + 127.0.0.1 loopback listener, `AuthenticatedExecutor` (HTTP 401 → refresh once → retry once → sign out), study payload clamps, leaderboard and streaks | DPAPI-encrypted session store |
-| Campus | SSO UI CAS XML (XXE-safe), Moodle REST (SCELE / eLOK), Edunex answer rules, WebView2 domain allowlists, SIX read-only guard | Moodle Security Key sync |
+| Floating pill | `EdgeDocking` (4-edge magnetic snap, taskbar-aware work area), `PillLayoutEngine`, `HoverIntentController` (0.45 s dwell, 0.15–3 s; single click opens at once), `PointerInteractionTracker` | Borderless always-on-top tool window, `SetWindowRgn` click-through shape, symmetric side tab when docked left or right |
+| Theme | `ThemeRules`: Dark / Light / Liquid Glass / Liquid Glass Light, transparency clamp 15–85 % (default 68 %, presets Frosted / Clear / Crystal), light-surface scrim floor, high-contrast text tokens | `DesktopAcrylicController` / `MicaController` with live tint updates and a solid fallback when unsupported; no drop shadows |
+| Lumi mascot | Original 5×3 pixel eye sprites, adaptive eye ink (`#17171c` / `#0d0f14` on light surfaces), `IdleEyeMicroAnimator` (one-shot every 1.8–3.6 s: ~73 % glance, ~27 % 175 ms blink), deadline tiers | Pixel-cell rendering; the animator stops on lock, sleep, expand or hide |
+| Academic | `CampusSyncPlanner` (UI Fasilkom: SLCM + SCELE + optional EMAS 3; Non-Fasilkom: SLCM + EMAS 3, no SCELE; UGM: eLOK + SIMASTER; ITB: SIX + Edunex + optional Teams), dot-boundary `HostAllowlist`, SIMASTER positive-proof detection + 8-column parser, SLCM / SIX / Moodle AJAX + DOM / Teams / Edunex parsers, `WeeklyScheduleView`, two-step `CampusSwitchFlow` | `EphemeralWebSyncWindow`: new `%TEMP%` user-data folder + InPrivate profile per sync, allowlist checked on every navigation, frame and message, folder deleted on success, failure, timeout or window close. One Academic tab: `Jadwal` (Today / Week, Sen–Sab, sync status, active semester, Sync Now) and `Tugas` |
+| Weather | `RainEnsembleEngine` (BMKG + six-model Open-Meteo), `past_days=2` + `forecast_days=7` daily parse, `BmkgLocator` (Nominatim + wilayah.id ADM4, 7-day / 3 km cache), `ProactiveWeatherEvaluator` (Rainy / Hot / High UV, once per day) | Interactive daily chart, auto-expanding alert banner, three Preview Alert buttons |
+| Utilities | `PomodoroTimer` (25 / 5 / 15, long break every 4), `ClipboardHistory` (10 items, secrets skipped, 5-minute auto-clear), `FileShelf`, `LaunchAtLogin` | Core Audio `IAudioEndpointVolume` callbacks, `AddClipboardFormatListener` (`WM_CLIPBOARDUPDATE`), WTS lock/unlock and power events through one window subclass, drag-and-drop shelf, `HKCU\…\Run` |
+| SeeLumi Social | GoTrue auth, PKCE + 127.0.0.1 loopback, `AuthenticatedExecutor`, `SeeLumiRealtimeClient` (Phoenix Channels presence, heartbeat only while connected, paused on lock/sleep), friends / groups / leaderboard. With `shareStudy` off: zero `study_days` requests | Friends / Ranks / Groups / Stats with automatic fallback to Local Study Tracking Only |
 
 ## Build
 
 ```powershell
 cd windows
-dotnet test LumiLite.Tests/LumiLite.Tests.csproj
+dotnet test LumiLite.Tests/LumiLite.Tests.csproj --configuration Release
 dotnet build LumiLite.App/LumiLite.App.csproj -c Release -r win-x64 -p:Platform=x64
 ```
 
-`LumiLite.Core` and its tests also build and run on macOS/Linux (`dotnet test`). The WinUI 3 app needs Windows 10 1809+ to build and run. CI (`.github/workflows/windows.yml`) runs the tests and builds and publishes x64 and ARM64 artifacts on `windows-latest`.
+`LumiLite.Core` and its tests also build and run on macOS/Linux. The WinUI 3 app needs Windows 10 1809+ and the WebView2 Runtime (preinstalled on Windows 11). CI (`.github/workflows/windows.yml`) runs the tests, builds and publishes x64 and ARM64, and runs static guardrails (no subprocess, no `Thread.Sleep`, no wildcard bind).
 
 ## Privacy
 
-Secrets (SeeLumi session, Moodle security key) are encrypted with DPAPI for the current Windows user under `%LOCALAPPDATA%\LumiLite`. Passwords are never stored. Campus sync talks directly to official campus servers.
+Secrets (SeeLumi session, Edunex token, optional Moodle security key) are encrypted with DPAPI (`ProtectedData`, CurrentUser) under `%LOCALAPPDATA%\LumiLite`. Settings and the offline schedule cache hold no credentials, and nothing is logged. Passwords are never stored: you sign in on the official campus pages, and the sign-in window's profile is erased afterwards. Switching campus asks twice and offers to delete the previous campus's saved sign-in data.
