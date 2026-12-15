@@ -119,4 +119,4 @@ Use `-r win-arm64 -p:Platform=ARM64` for ARM. The Windows project layout is desc
 
 Lumi Lite is released under the [MIT License](LICENSE).
 
-It grew out of the SeeLumi ecosystem and borrows its idea of a small companion that keeps student life in view. Thanks to the SeeLumi community, and to Open-Meteo, BMKG and LRCLIB for the open data the app relies on.
+Lumi Lite is an independent open-source project inspired by SeeLumi and is not affiliated with the SeeLumi team. Thanks to Open-Meteo, BMKG and LRCLIB for the open data the app relies on.
