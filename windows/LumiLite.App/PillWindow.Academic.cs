@@ -76,7 +76,7 @@ public sealed partial class PillWindow
         CampusSummary.Text = CampusSyncPlanner.Build(SyncOptions).ServiceSummary;
         SyncStatusText.Text = _syncRunning ? "Syncing… finish sign-in in the Lumi sync window." : view.StatusText(now);
         var errors = _campusCache?.StepErrors.Values.ToList() ?? [];
-        SemesterText.Text = string.Join(" · ", new[] { view.SemesterLabel is { Length: > 0 } s ? $"Active semester: {s}" : null }
+        SemesterText.Text = string.Join(" · ", new[] { view.SemesterLabel is { Length: > 0 } semester ? $"Active semester: {semester}" : null }
             .Concat(errors.Take(2))
             .Where(x => !string.IsNullOrEmpty(x)));
         SyncNowButton.IsEnabled = !_syncRunning;
