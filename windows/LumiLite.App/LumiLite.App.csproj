@@ -6,6 +6,7 @@
     <RootNamespace>LumiLite.App</RootNamespace>
     <AssemblyName>LumiLite</AssemblyName>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\AppIcon.ico</ApplicationIcon>
     <Platforms>x64;ARM64</Platforms>
     <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
     <UseWinUI>true</UseWinUI>
@@ -20,6 +21,11 @@
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.9457" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="9.0.23" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Loose copy for AppWindow.SetIcon (window, Alt+Tab, dialogs); the .exe embeds it via ApplicationIcon. -->
+    <Content Include="Assets\AppIcon.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

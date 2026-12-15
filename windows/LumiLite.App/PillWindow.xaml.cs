@@ -73,6 +73,11 @@ public sealed partial class PillWindow : Window
         AppWindow.SetPresenter(presenter);
         AppWindow.IsShownInSwitchers = false;
         AppWindow.Title = "Lumi Lite";
+        var iconPath = System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico");
+        if (System.IO.File.Exists(iconPath))
+        {
+            AppWindow.SetIcon(iconPath);
+        }
         NativeMethods.MakeToolWindow(_hwnd);
         NativeMethods.DisableDwmChrome(_hwnd);
         _backdrop = new GlassBackdropService(this);
