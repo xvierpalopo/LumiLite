@@ -346,6 +346,20 @@ public struct PomodoroSettings: Codable, Equatable, Sendable {
 
 // MARK: - Navigation Groups & Pages (Non-Social)
 
+public enum AcademicHubSubTab: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
+    case schedule
+    case tasks
+
+    public var id: String { rawValue }
+
+    public func title(isID: Bool) -> String {
+        switch self {
+        case .schedule: return isID ? "Jadwal" : "Schedule"
+        case .tasks: return isID ? "Tugas" : "Tasks"
+        }
+    }
+}
+
 public enum NavGroup: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
     case home
     case campus
@@ -370,7 +384,7 @@ public enum NavGroup: String, CaseIterable, Codable, Equatable, Sendable, Identi
     public func title(language: AppLanguage) -> String {
         switch self {
         case .home: return language == .id ? "Hari Ini" : "Today"
-        case .campus: return language == .id ? "Kampus" : "Campus"
+        case .campus: return language == .id ? "Akademik" : "Academic"
         case .focus: return language == .id ? "Fokus" : "Focus"
         case .social: return language == .id ? "Sosial" : "Social"
         case .files: return language == .id ? "Berkas" : "Files"
@@ -380,6 +394,15 @@ public enum NavGroup: String, CaseIterable, Codable, Equatable, Sendable, Identi
 
     public var pages: [LumiPage] {
         LumiPage.allCases.filter { $0.group == self }
+    }
+
+    public var dockPages: [LumiPage] {
+        switch self {
+        case .campus:
+            return [.deadlines]
+        default:
+            return pages
+        }
     }
 }
 
@@ -487,6 +510,27 @@ public enum LumiPage: String, CaseIterable, Codable, Equatable, Sendable, Identi
         default: return title(language: language)
         }
     }
+
+    public var canonicalDockPage: LumiPage {
+        self == .classes ? .deadlines : self
+    }
+
+    public var resolvedAcademicSubTab: AcademicHubSubTab? {
+        switch self {
+        case .classes: return .schedule
+        case .deadlines: return .tasks
+        default: return nil
+        }
+    }
+
+    public func dockTitle(language: AppLanguage, campus: CampusProfile, uiFacultyMode: UIFacultyMode) -> String {
+        switch self {
+        case .classes, .deadlines:
+            return language == .id ? "Akademik" : "Academic"
+        default:
+            return title(language: language, campus: campus, uiFacultyMode: uiFacultyMode)
+        }
+    }
 }
 
 // MARK: - Complete Non-Social LumiSettings (1:1 with lumi-ui-spec.md)
@@ -505,11 +549,20 @@ public struct LumiSettings: Codable, Equatable, Sendable {
     public static let defaultHiddenPages: [String] = ["prompter", "apps", "shelf"]
     public static let macDefaultCardW: Double = 480
     public static let macDefaultCardH: Double = 304
+    public static let minLiquidGlassTransparency: Double = 0.15
+    public static let maxLiquidGlassTransparency: Double = 0.85
+    public static let defaultLiquidGlassTransparency: Double = 0.68
+
+    public static func clampedLiquidGlassTransparency(_ value: Double) -> Double {
+        guard value.isFinite else { return defaultLiquidGlassTransparency }
+        return min(max(value, minLiquidGlassTransparency), maxLiquidGlassTransparency)
+    }
 
     // 2.1 Appearance
     public var theme: ThemeMode = .dark
     public var glassTint: GlassTint = .auto
     public var glassOpacity: Double = 0.80
+    public var liquidGlassTransparency: Double = LumiSettings.defaultLiquidGlassTransparency
     public var glassColor: GlassColorMode = .none
     public var glassCustomHex: String = "#60a5fa"
     public var glassShine: Double = 1.0
@@ -539,6 +592,8 @@ public struct LumiSettings: Codable, Equatable, Sendable {
     public var posY: Double = 0
     public var posBottom: Bool = false
     public var posSide: Int = 0
+    public var dockEdge: NotchDockEdge = .top
+    public var dockOffset: Double = 0
 
     // 2.4 Size
     public var scale: Double = 1.0
@@ -609,6 +664,11 @@ public struct LumiSettings: Codable, Equatable, Sendable {
         self.theme = try c.decodeIfPresent(ThemeMode.self, forKey: .theme) ?? d.theme
         self.glassTint = try c.decodeIfPresent(GlassTint.self, forKey: .glassTint) ?? d.glassTint
         self.glassOpacity = try c.decodeIfPresent(Double.self, forKey: .glassOpacity) ?? d.glassOpacity
+        if let decodedTransparency = try c.decodeIfPresent(Double.self, forKey: .liquidGlassTransparency) {
+            self.liquidGlassTransparency = LumiSettings.clampedLiquidGlassTransparency(decodedTransparency)
+        } else {
+            self.liquidGlassTransparency = d.liquidGlassTransparency
+        }
         self.glassColor = try c.decodeIfPresent(GlassColorMode.self, forKey: .glassColor) ?? d.glassColor
         self.glassCustomHex = try c.decodeIfPresent(String.self, forKey: .glassCustomHex) ?? d.glassCustomHex
         self.glassShine = try c.decodeIfPresent(Double.self, forKey: .glassShine) ?? d.glassShine
@@ -628,12 +688,35 @@ public struct LumiSettings: Codable, Equatable, Sendable {
         self.clockSize = try c.decodeIfPresent(Double.self, forKey: .clockSize) ?? d.clockSize
         self.lyricOffset = try c.decodeIfPresent(Double.self, forKey: .lyricOffset) ?? d.lyricOffset
         self.hoverPeek = try c.decodeIfPresent(Bool.self, forKey: .hoverPeek) ?? d.hoverPeek
-        self.hoverDwellDelay = try c.decodeIfPresent(Double.self, forKey: .hoverDwellDelay) ?? d.hoverDwellDelay
+        if let decodedDwell = try c.decodeIfPresent(Double.self, forKey: .hoverDwellDelay) {
+            self.hoverDwellDelay = abs(decodedDwell - 1.0) < 0.0001 ? d.hoverDwellDelay : decodedDwell
+        } else {
+            self.hoverDwellDelay = d.hoverDwellDelay
+        }
         self.lyricOverflowMarquee = try c.decodeIfPresent(Bool.self, forKey: .lyricOverflowMarquee) ?? d.lyricOverflowMarquee
-        self.posX = try c.decodeIfPresent(Double.self, forKey: .posX) ?? d.posX
-        self.posY = try c.decodeIfPresent(Double.self, forKey: .posY) ?? d.posY
-        self.posBottom = try c.decodeIfPresent(Bool.self, forKey: .posBottom) ?? d.posBottom
-        self.posSide = try c.decodeIfPresent(Int.self, forKey: .posSide) ?? d.posSide
+        let decodedPosX = try c.decodeIfPresent(Double.self, forKey: .posX) ?? d.posX
+        let decodedPosY = try c.decodeIfPresent(Double.self, forKey: .posY) ?? d.posY
+        let decodedPosBottom = try c.decodeIfPresent(Bool.self, forKey: .posBottom) ?? d.posBottom
+        let decodedPosSide = try c.decodeIfPresent(Int.self, forKey: .posSide) ?? d.posSide
+        self.posX = decodedPosX
+        self.posY = decodedPosY
+        self.posBottom = decodedPosBottom
+        self.posSide = decodedPosSide
+
+        let inferredEdge: NotchDockEdge
+        if decodedPosSide < 0 {
+            inferredEdge = .left
+        } else if decodedPosSide > 0 {
+            inferredEdge = .right
+        } else if decodedPosBottom {
+            inferredEdge = .bottom
+        } else {
+            inferredEdge = .top
+        }
+        let resolvedEdge = try c.decodeIfPresent(NotchDockEdge.self, forKey: .dockEdge) ?? inferredEdge
+        self.dockEdge = resolvedEdge
+        let inferredOffset = (resolvedEdge == .left || resolvedEdge == .right) ? decodedPosY : decodedPosX
+        self.dockOffset = try c.decodeIfPresent(Double.self, forKey: .dockOffset) ?? inferredOffset
         self.scale = try c.decodeIfPresent(Double.self, forKey: .scale) ?? d.scale
         self.cardW = try c.decodeIfPresent(Double.self, forKey: .cardW) ?? d.cardW
         self.cardFit = try c.decodeIfPresent(Bool.self, forKey: .cardFit) ?? d.cardFit
@@ -684,11 +767,14 @@ public struct LumiSettings: Codable, Equatable, Sendable {
 
     public func isPageVisible(_ page: LumiPage) -> Bool {
         if page.isAlwaysVisible { return true }
+        if page == .classes || page == .deadlines {
+            return !(hiddenPages.contains(LumiPage.deadlines.rawValue) && hiddenPages.contains(LumiPage.classes.rawValue))
+        }
         return !hiddenPages.contains(page.rawValue)
     }
 
     public func visiblePages(in group: NavGroup) -> [LumiPage] {
-        group.pages.filter { isPageVisible($0) }
+        group.dockPages.filter { isPageVisible($0) }
     }
 
     public var visibleGroups: [NavGroup] {
@@ -696,7 +782,7 @@ public struct LumiSettings: Codable, Equatable, Sendable {
     }
 
     public var allVisiblePages: [LumiPage] {
-        LumiPage.allCases.filter { isPageVisible($0) }
+        NavGroup.allCases.flatMap { visiblePages(in: $0) }
     }
 
     public var isUISceleActive: Bool {
@@ -712,6 +798,45 @@ public struct LumiSettings: Codable, Equatable, Sendable {
             campus: campusProfile,
             uiFacultyMode: campusProfile == .ui ? uiFacultyMode : nil
         )
+    }
+
+    public var resolvedDockEdge: NotchDockEdge {
+        if posSide < 0 { return .left }
+        if posSide > 0 { return .right }
+        if posBottom { return .bottom }
+        return dockEdge
+    }
+
+    public var resolvedDockOffset: Double {
+        if dockOffset != 0 { return dockOffset }
+        return (resolvedDockEdge == .left || resolvedDockEdge == .right) ? posY : posX
+    }
+
+    public mutating func applyDockPosition(edge: NotchDockEdge, offset: Double) {
+        dockEdge = edge
+        dockOffset = offset
+        switch edge {
+        case .top:
+            posX = offset
+            posY = 0
+            posBottom = false
+            posSide = 0
+        case .bottom:
+            posX = offset
+            posY = 0
+            posBottom = true
+            posSide = 0
+        case .left:
+            posX = 0
+            posY = offset
+            posBottom = false
+            posSide = -1
+        case .right:
+            posX = 0
+            posY = offset
+            posBottom = false
+            posSide = 1
+        }
     }
 }
 
@@ -783,6 +908,16 @@ public final class SettingsStore {
 
     public func setPageVisible(_ page: LumiPage, visible: Bool) {
         guard !page.isAlwaysVisible else { return }
+        if page == .classes || page == .deadlines {
+            if visible {
+                settings.hiddenPages.removeAll { $0 == LumiPage.classes.rawValue || $0 == LumiPage.deadlines.rawValue }
+            } else {
+                for key in [LumiPage.deadlines.rawValue, LumiPage.classes.rawValue] where !settings.hiddenPages.contains(key) {
+                    settings.hiddenPages.append(key)
+                }
+            }
+            return
+        }
         if visible {
             settings.hiddenPages.removeAll { $0 == page.rawValue }
         } else if !settings.hiddenPages.contains(page.rawValue) {
@@ -858,14 +993,19 @@ public final class SettingsStore {
     }
 
     public func resetPosition() {
-        settings.posX = 0
-        settings.posY = 0
-        settings.posBottom = false
-        settings.posSide = 0
+        settings.applyDockPosition(edge: .top, offset: 0)
     }
 
     public func resetLumiLook() {
         settings.lumiLook = .classicDefault
+    }
+
+    public func setLiquidGlassTransparency(_ value: Double) {
+        settings.liquidGlassTransparency = LumiSettings.clampedLiquidGlassTransparency(value)
+    }
+
+    public func resetLiquidGlassTransparency() {
+        settings.liquidGlassTransparency = LumiSettings.defaultLiquidGlassTransparency
     }
 
     public func toggleSection(_ name: String) {
@@ -884,5 +1024,143 @@ public final class SettingsStore {
 
     private func persistOpenSections() {
         userDefaults.set(Array(openSections).sorted(), forKey: sectionsKey)
+    }
+}
+
+// MARK: - Expanded Tab Mount & Liquid Glass Surface Specs
+
+public struct ExpandedTabMountState: Equatable, Sendable {
+    public private(set) var isExpanded: Bool
+    public private(set) var isExpandSettled: Bool
+    public private(set) var isTabContentMounted: Bool
+
+    public init(
+        isExpanded: Bool = false,
+        isExpandSettled: Bool = false,
+        isTabContentMounted: Bool = false
+    ) {
+        self.isExpanded = isExpanded
+        self.isExpandSettled = isExpandSettled
+        self.isTabContentMounted = isTabContentMounted
+    }
+
+    public mutating func beginExpand(settled: Bool) {
+        isExpanded = true
+        isExpandSettled = settled
+        if settled {
+            isTabContentMounted = true
+        }
+    }
+
+    public mutating func completeMountDelay() {
+        guard isExpanded else { return }
+        isTabContentMounted = true
+    }
+
+    public mutating func markExpandSettled() {
+        guard isExpanded else { return }
+        isExpandSettled = true
+        isTabContentMounted = true
+    }
+
+    public mutating func handleBodySubtreeDisappear() {
+        // Never unmount active tab content while the panel remains expanded.
+        if !isExpanded {
+            isTabContentMounted = false
+        }
+    }
+
+    public mutating func collapse() {
+        isExpanded = false
+        isExpandSettled = false
+        isTabContentMounted = false
+    }
+}
+
+public struct LiquidGlassSurfaceSpec: Equatable, Sendable {
+    public let usesDarkAppearance: Bool
+    public let nativeGlassStyleRawValue: Int
+    public let clampedTransparency: Double
+    public let nativeTintAlpha: Double
+    public let veilAlpha: Double
+    public let customTintAlpha: Double
+    public let interiorWhiteWashAlpha: Double
+    public let topEdgeGlintAlpha: Double
+    public let rimTopAlpha: Double
+    public let rimMidAlpha: Double
+    public let rimBottomAlpha: Double
+    public let collapsedShadowOpacity: Double
+    public let expandedShadowOpacity: Double
+    public let text2Alpha: Double
+    public let text3Alpha: Double
+    public let fallbackBackdropAlpha: Double
+    public let usesClearFallbackMaterial: Bool
+
+    public static func resolve(
+        isLight: Bool,
+        liquidGlassTransparency: Double = LumiSettings.defaultLiquidGlassTransparency,
+        glassShine: Double,
+        hasCustomTint: Bool,
+        isNativeGlassAvailable: Bool,
+        isExpanded: Bool
+    ) -> LiquidGlassSurfaceSpec {
+        let clampedT = LumiSettings.clampedLiquidGlassTransparency(liquidGlassTransparency)
+        let normalizedT = (clampedT - LumiSettings.minLiquidGlassTransparency)
+            / (LumiSettings.maxLiquidGlassTransparency - LumiSettings.minLiquidGlassTransparency)
+        let density = 1.0 - normalizedT
+        let clampedShine = max(0, min(1.5, glassShine))
+
+        let nativeGlassStyleRawValue = clampedT >= 0.35 ? 1 : 0
+        let nativeTintAlpha = isLight
+            ? (0.06 + density * 0.38)
+            : (0.05 + density * 0.37)
+
+        let veilAlpha: Double = {
+            if isNativeGlassAvailable {
+                return isLight
+                    ? ((isExpanded ? 0.05 : 0.02) + density * 0.22)
+                    : ((isExpanded ? 0.04 : 0.015) + density * 0.22)
+            } else {
+                return isLight
+                    ? ((isExpanded ? 0.06 : 0.03) + density * 0.30)
+                    : ((isExpanded ? 0.06 : 0.03) + density * 0.32)
+            }
+        }()
+
+        let usesClearFallbackMaterial = clampedT >= 0.40
+        let fallbackBackdropAlpha = 0.72 + density * 0.28
+
+        let customTintAlpha = hasCustomTint
+            ? (isNativeGlassAvailable ? (0.05 + density * 0.09) : (0.07 + density * 0.11))
+            : 0.0
+        let topEdgeGlintAlpha = clampedShine > 0.01
+            ? (isLight ? 0.12 : 0.05) * clampedShine
+            : 0.0
+
+        let rimShine = max(0.20, clampedShine)
+        let rimBoost = 1.0 + normalizedT * 0.15
+        let rimTopAlpha = min(0.92, (isLight ? 0.74 : 0.44) * rimShine * rimBoost)
+        let rimMidAlpha = min(0.40, (isLight ? 0.24 : 0.16) * rimShine * rimBoost)
+        let rimBottomAlpha = min(0.24, (isLight ? 0.14 : 0.09) * rimShine * rimBoost)
+
+        return LiquidGlassSurfaceSpec(
+            usesDarkAppearance: !isLight,
+            nativeGlassStyleRawValue: nativeGlassStyleRawValue,
+            clampedTransparency: clampedT,
+            nativeTintAlpha: nativeTintAlpha,
+            veilAlpha: veilAlpha,
+            customTintAlpha: customTintAlpha,
+            interiorWhiteWashAlpha: 0.0,
+            topEdgeGlintAlpha: topEdgeGlintAlpha,
+            rimTopAlpha: rimTopAlpha,
+            rimMidAlpha: rimMidAlpha,
+            rimBottomAlpha: rimBottomAlpha,
+            collapsedShadowOpacity: isLight ? 0.14 : 0.20,
+            expandedShadowOpacity: isLight ? 0.20 : 0.36,
+            text2Alpha: isLight ? (0.80 + normalizedT * 0.08) : (0.84 + normalizedT * 0.08),
+            text3Alpha: isLight ? (0.62 + normalizedT * 0.08) : (0.66 + normalizedT * 0.08),
+            fallbackBackdropAlpha: fallbackBackdropAlpha,
+            usesClearFallbackMaterial: usesClearFallbackMaterial
+        )
     }
 }

@@ -61,7 +61,7 @@ public struct PomodoroTabView: View {
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 6)
                                 .background(Capsule().fill(phaseColor(timer.phase)))
-                                .foregroundStyle(palette.onAccent)
+                                .foregroundStyle(palette.isLight ? .white : palette.onAccent)
                         }
                         .buttonStyle(.plain)
 
@@ -132,9 +132,9 @@ public struct PomodoroTabView: View {
 
     private func phaseColor(_ phase: PomodoroPhase) -> Color {
         switch phase {
-        case .focus: return palette.accent
-        case .shortBreak: return ThemePalette.charge
-        case .longBreak: return ThemePalette.info
+        case .focus: return palette.legibleAccent
+        case .shortBreak: return palette.chargeColor
+        case .longBreak: return palette.infoColor
         }
     }
 }

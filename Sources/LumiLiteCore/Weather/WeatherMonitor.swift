@@ -9,11 +9,18 @@ public final class WeatherMonitor {
     public private(set) var errorMessage: String?
     public var upcomingClassProvider: (() -> (name: String, start: Date)?)?
 
+    public var proactiveAlertsEnabled: Bool = true
+    public var alertLanguage: AppLanguage = .id
+    public private(set) var latestProactiveAlert: ProactiveWeatherAlert?
+    public private(set) var activeProactiveAlerts: [ProactiveWeatherAlert] = []
+    public var onProactiveWeatherAlert: ((ProactiveWeatherAlert) -> Void)?
+
     private let locationProvider: LocationProvider
     private let bmkgClient: BMKGClient
     private let openMeteoClient: OpenMeteoClient
     private var refreshTimer: Timer?
     private var isStarted = false
+    private var deliveredProactiveAlertKeys: Set<String> = []
 
     private let refreshInterval: TimeInterval = 30 * 60 // 30 minutes power-saving interval
     private let cacheWindow: TimeInterval = 20 * 60 // 20 minutes weather cache
@@ -104,7 +111,7 @@ public final class WeatherMonitor {
             )
             : om.dayBoundaries
 
-        snapshot = WeatherSnapshot(
+        let newSnapshot = WeatherSnapshot(
             location: location,
             bmkgAreaName: bmkgPlace?.desa,
             current: om.current,
@@ -119,5 +126,55 @@ public final class WeatherMonitor {
             sourceNames: sources,
             updatedAt: Date()
         )
+        snapshot = newSnapshot
+        _ = evaluateProactiveAlerts(for: newSnapshot)
+    }
+
+    @discardableResult
+    public func evaluateProactiveAlerts(
+        for snapshot: WeatherSnapshot,
+        now: Date = Date()
+    ) -> [ProactiveWeatherAlert] {
+        let triggered = ProactiveWeatherAlertEvaluator.evaluate(
+            snapshot: snapshot,
+            alertsEnabled: proactiveAlertsEnabled,
+            deliveredKeys: deliveredProactiveAlertKeys,
+            now: now,
+            language: alertLanguage
+        )
+        guard !triggered.isEmpty else { return [] }
+
+        for alert in triggered {
+            deliveredProactiveAlertKeys.insert(alert.dedupKey)
+        }
+        activeProactiveAlerts = triggered
+        latestProactiveAlert = triggered.first
+        for alert in triggered {
+            onProactiveWeatherAlert?(alert)
+        }
+        return triggered
+    }
+
+    @discardableResult
+    public func triggerPreviewAlert(
+        _ kind: ProactiveWeatherAlertKind,
+        language: AppLanguage? = nil,
+        now: Date = Date()
+    ) -> ProactiveWeatherAlert {
+        let sample = ProactiveWeatherAlert.previewSample(
+            kind: kind,
+            language: language ?? alertLanguage,
+            now: now,
+            utcOffsetSeconds: snapshot?.utcOffsetSeconds ?? TimeZone.current.secondsFromGMT()
+        )
+        latestProactiveAlert = sample
+        onProactiveWeatherAlert?(sample)
+        return sample
+    }
+
+    public func resetDeliveredProactiveAlerts() {
+        deliveredProactiveAlertKeys.removeAll()
+        activeProactiveAlerts = []
+        latestProactiveAlert = nil
     }
 }

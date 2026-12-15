@@ -7,7 +7,8 @@ public final class NotchWindowController {
     private let viewModel: NotchViewModel
     private let panel: NotchPanel
     private let trackingView: NotchTrackingView
-    private let hostingView: NSHostingView<NotchRootView>
+    private let hostingView: NotchHostingView<NotchRootView>
+    private var snapIndicatorWindow: EdgeSnapIndicatorWindow?
 
     private var currentCanvasSize: CGSize = .zero
     private var currentCanvasAnchor: NotchCanvasVerticalAnchor = .top
@@ -18,6 +19,12 @@ public final class NotchWindowController {
     private var lastAppliedPosY: Double = 0
     private var lastAppliedPosBottom: Bool = false
     private var lastAppliedPosSide: Int = 0
+    private var lastAppliedDockEdge: NotchDockEdge = .top
+    private var lastAppliedDockOffset: Double = 0
+    private var isAnimatingEdgeSnap: Bool = false
+    private var dragStartScreenPoint: CGPoint? = nil
+    private var dragStartPanelOrigin: CGPoint? = nil
+    private var lastDragSnapResult: NotchEdgeSnapResult? = nil
 
     private var hoverStateMachine = NotchHoverStateMachine()
     private var hoverDwellWorkItem: DispatchWorkItem?
@@ -25,6 +32,7 @@ public final class NotchWindowController {
     private var spaceReassertWorkItem: DispatchWorkItem?
     private var screenObserver: NSObjectProtocol?
     private var spaceObserver: NSObjectProtocol?
+    private var wakeObserver: NSObjectProtocol?
     private var appActivateObserver: NSObjectProtocol?
     private var resignKeyObserver: NSObjectProtocol?
     private var outsideClickMonitor: Any?
@@ -64,25 +72,42 @@ public final class NotchWindowController {
 
         self.panel = NotchPanel(contentRect: initialFrame)
         self.trackingView = NotchTrackingView(frame: NSRect(origin: .zero, size: initialFrame.size))
-        self.hostingView = NSHostingView(rootView: NotchRootView(viewModel: viewModel))
+        self.hostingView = NotchHostingView(
+            rootView: NotchRootView(
+                viewModel: viewModel,
+                onDragBegan: nil,
+                onDragChanged: nil,
+                onDragEnded: nil
+            )
+        )
 
         setupHierarchy()
         bindCallbacks()
+        self.hostingView.rootView = NotchRootView(
+            viewModel: viewModel,
+            onDragBegan: { [weak self] pt in self?.beginEdgeDrag(at: pt) },
+            onDragChanged: { [weak self] pt in self?.updateEdgeDrag(at: pt) },
+            onDragEnded: { [weak self] pt in self?.endEdgeDrag(at: pt) }
+        )
         panel.applyFullscreenBehavior(hideInFullscreen: viewModel.settings.hideInFullscreen)
+        updateCursorTrackingState()
         syncHitArea()
     }
 
     public func show() {
+        viewModel.isPanelVisible = true
         clampStoredPositionForCurrentScreen()
         updateFixedCanvasFrame(force: true)
         panel.orderFrontRegardless()
     }
 
     public func close() {
+        viewModel.isPanelVisible = false
         cancelHoverTimers()
         hoverStateMachine.reset()
         spaceReassertWorkItem?.cancel()
         spaceReassertWorkItem = nil
+        snapIndicatorWindow?.hide()
         removeExpandedEventMonitors()
         if let screenObserver {
             NotificationCenter.default.removeObserver(screenObserver)
@@ -91,6 +116,10 @@ public final class NotchWindowController {
         if let spaceObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver)
             self.spaceObserver = nil
+        }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+            self.wakeObserver = nil
         }
         if let appActivateObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(appActivateObserver)
@@ -121,10 +150,15 @@ public final class NotchWindowController {
 
         // Fixed-canvas NSPanel is already sized to hold the expanded card;
         // NEVER call panel.setFrame here so SwiftUI runs 120 FPS ProMotion symmetrically.
-        viewModel.setExpanded(true)
-        syncHitArea(forceTrackingUpdate: true)
+        withAnimation(viewModel.springAnimation) {
+            viewModel.setExpanded(true)
+        }
+        syncHitArea(forceTrackingUpdate: false)
 
-        panel.makeKey()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.viewModel.isExpanded else { return }
+            self.panel.makeKey()
+        }
         installExpandedEventMonitors()
         updateCursorTrackingState()
     }
@@ -139,9 +173,11 @@ public final class NotchWindowController {
         hoverStateMachine.reset()
         viewModel.isHoveringNotch = false
         removeExpandedEventMonitors()
-        viewModel.setExpanded(false)
+        withAnimation(viewModel.springAnimation) {
+            viewModel.setExpanded(false)
+        }
         updateCursorTrackingState()
-        ensurePanelVisible(forceTrackingUpdate: true)
+        ensurePanelVisible(forceTrackingUpdate: false)
     }
 
     // MARK: - Setup & Wiring
@@ -169,9 +205,38 @@ public final class NotchWindowController {
             self?.handleHover(isHovering)
         }
 
+        trackingView.onMouseMovedInside = { [weak self] in
+            self?.handleSelfHealingMouseMoved()
+        }
+
         trackingView.onMouseMovedNormalized = { [weak self] point in
-            guard let self, self.viewModel.shouldTrackLumiCursor else { return }
-            self.viewModel.lumiCursorOffset = point
+            guard let self, self.viewModel.settings.lumi, self.viewModel.settings.lumiLook.follow != .off else { return }
+            if self.viewModel.isExpanded {
+                self.viewModel.lumiCursorOffset = point
+            } else {
+                let bias = LumiCursorDirectionBias.from(normalizedX: point.x).idleGazeOffset
+                self.viewModel.lumiCursorOffset = CGPoint(x: bias.x, y: point.y * 0.35)
+            }
+        }
+
+        trackingView.onDirectClick = { [weak self] in
+            self?.handleDirectCapsuleClick()
+        }
+
+        trackingView.onDragBegan = { [weak self] pt in
+            self?.beginEdgeDrag(at: pt)
+        }
+
+        trackingView.onDragChanged = { [weak self] pt in
+            self?.updateEdgeDrag(at: pt)
+        }
+
+        trackingView.onDragEnded = { [weak self] pt in
+            self?.endEdgeDrag(at: pt)
+        }
+
+        trackingView.onResetPositionRequested = { [weak self] in
+            self?.viewModel.resetPositionToNotch()
         }
 
         // Finder file drag-in immediately forces Expanded panel to File Shelf
@@ -232,7 +297,9 @@ public final class NotchWindowController {
             if !self.viewModel.settings.hoverPeek && self.viewModel.isPeeking {
                 self.cancelHoverTimers()
                 self.hoverStateMachine.cancelPendingTimers()
-                self.viewModel.setPeeking(false)
+                withAnimation(self.viewModel.springAnimation) {
+                    self.viewModel.setPeeking(false)
+                }
             }
             self.syncHitArea()
             if !self.viewModel.isExpanded && !self.panel.isVisible {
@@ -298,6 +365,18 @@ public final class NotchWindowController {
                 }
                 self.spaceReassertWorkItem = reassert
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.20, execute: reassert)
+            }
+        }
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      let screen = NotchHardwareMetrics.preferredScreen(monitorIndex: self.viewModel.settings.monitor) else { return }
+                self.warmUpBackingLayer(for: screen)
             }
         }
 
@@ -374,6 +453,9 @@ public final class NotchWindowController {
             : hoverStateMachine.handleMouseExited(context: context, policy: policy)
 
         viewModel.isHoveringNotch = hoverStateMachine.isHovering
+        if !hoverStateMachine.isHovering && !viewModel.isExpanded {
+            viewModel.lumiCursorOffset = .zero
+        }
         updateCursorTrackingState()
         applyHoverAction(action)
     }
@@ -411,7 +493,9 @@ public final class NotchWindowController {
         case .enterPeek:
             cancelHoverTimers()
             guard !viewModel.isExpanded, !viewModel.isPeeking else { return }
-            viewModel.setPeeking(true)
+            withAnimation(viewModel.springAnimation) {
+                viewModel.setPeeking(true)
+            }
             syncHitArea(forceTrackingUpdate: true)
             updateCursorTrackingState()
 
@@ -444,7 +528,9 @@ public final class NotchWindowController {
             if viewModel.isExpanded {
                 collapseNotch(force: false)
             } else if viewModel.isPeeking {
-                viewModel.setPeeking(false)
+                withAnimation(viewModel.springAnimation) {
+                    viewModel.setPeeking(false)
+                }
                 syncHitArea(forceTrackingUpdate: true)
                 updateCursorTrackingState()
             } else {
@@ -453,10 +539,150 @@ public final class NotchWindowController {
         }
     }
 
+    private func handleSelfHealingMouseMoved() {
+        let action = hoverStateMachine.handleMouseMovedInside(
+            context: currentHoverContext(),
+            policy: currentHoverPolicy
+        )
+        viewModel.isHoveringNotch = hoverStateMachine.isHovering
+        if !hoverStateMachine.isHovering && !viewModel.isExpanded {
+            viewModel.lumiCursorOffset = .zero
+        }
+        updateCursorTrackingState()
+        applyHoverAction(action)
+    }
+
+    private func handleDirectCapsuleClick() {
+        viewModel.soundPlayer.play(.tap, settings: viewModel.settings)
+        if case .nowPlaying = viewModel.activeAlert {
+            expandNotch(toPage: .media)
+        } else if case .pomodoroDone = viewModel.activeAlert {
+            expandNotch(toPage: .timer)
+        } else if case .lumiDeadline = viewModel.activeAlert {
+            expandNotch(toPage: .deadlines)
+        } else if case .weatherProactive = viewModel.activeAlert {
+            expandNotch(toPage: .weather)
+        } else {
+            expandNotch(toPage: nil)
+        }
+    }
+
+    private func beginEdgeDrag(at screenPoint: CGPoint) {
+        cancelHoverTimers()
+        hoverStateMachine.cancelPendingTimers()
+        viewModel.isHoveringNotch = false
+        viewModel.isPeeking = false
+        viewModel.isDraggingPanel = true
+        dragStartScreenPoint = screenPoint
+        dragStartPanelOrigin = panel.frame.origin
+        lastDragSnapResult = nil
+    }
+
+    private func updateEdgeDrag(at screenPoint: CGPoint) {
+        guard let startPt = dragStartScreenPoint,
+              let startOrigin = dragStartPanelOrigin,
+              let screen = NotchHardwareMetrics.preferredScreen(monitorIndex: viewModel.settings.monitor) else {
+            return
+        }
+
+        let dx = screenPoint.x - startPt.x
+        let dy = screenPoint.y - startPt.y
+        panel.setFrameOrigin(NSPoint(x: (startOrigin.x + dx).rounded(), y: (startOrigin.y + dy).rounded()))
+
+        let layout = viewModel.currentLayout
+        let capsuleSize = CGSize(width: layout.capsuleWidth * layout.scale, height: layout.bodyHeight * layout.scale)
+        let localCapsule = NotchGeometryEngine.activeCapsuleRectInCanvas(
+            layout: layout,
+            canvasSize: currentCanvasSize,
+            anchor: currentCanvasAnchor
+        )
+        let screenCapsuleCenter = CGPoint(
+            x: panel.frame.origin.x + localCapsule.midX,
+            y: panel.frame.origin.y + localCapsule.midY
+        )
+
+        let snap = NotchGeometryEngine.snapToNearestEdge(
+            capsuleCenter: screenCapsuleCenter,
+            capsuleSize: capsuleSize,
+            screenFrame: screen.frame,
+            visibleFrame: screen.visibleFrame
+        )
+        lastDragSnapResult = snap
+
+        if snapIndicatorWindow == nil {
+            snapIndicatorWindow = EdgeSnapIndicatorWindow()
+        }
+        snapIndicatorWindow?.show(snapResult: snap, accentColor: NSColor(viewModel.effectiveAccentColor))
+    }
+
+    private func endEdgeDrag(at screenPoint: CGPoint) {
+        updateEdgeDrag(at: screenPoint)
+        snapIndicatorWindow?.hide()
+
+        let screen = NotchHardwareMetrics.preferredScreen(monitorIndex: viewModel.settings.monitor)
+        let snap = lastDragSnapResult ?? NotchEdgeSnapResult(
+            edge: viewModel.settings.resolvedDockEdge,
+            offset: viewModel.settings.resolvedDockOffset,
+            snappedToPhysicalNotch: false,
+            indicatorFrame: .zero
+        )
+
+        dragStartScreenPoint = nil
+        dragStartPanelOrigin = nil
+        lastDragSnapResult = nil
+        viewModel.isDraggingPanel = false
+        isAnimatingEdgeSnap = true
+
+        var updated = viewModel.settings
+        updated.applyDockPosition(edge: snap.edge, offset: snap.offset)
+        viewModel.settings = updated
+
+        if let screen {
+            let metrics = NotchHardwareMetrics.from(screen: screen)
+            let eff = viewModel.effectiveSettingsForGeometry
+            let targetFrame = NotchGeometryEngine.fixedCanvasFrame(
+                metrics: metrics,
+                settings: eff,
+                screenFrame: screen.frame,
+                visibleFrame: screen.visibleFrame
+            )
+            currentCanvasSize = targetFrame.size
+            currentCanvasAnchor = NotchGeometryEngine.canvasVerticalAnchor(for: eff, screenHeight: screen.frame.height)
+            viewModel.canvasVerticalAnchor = currentCanvasAnchor
+
+            lastAppliedScale = eff.scale
+            lastAppliedMonitor = eff.monitor
+            lastAppliedPosX = eff.posX
+            lastAppliedPosY = eff.posY
+            lastAppliedPosBottom = eff.posBottom
+            lastAppliedPosSide = eff.posSide
+            lastAppliedDockEdge = eff.resolvedDockEdge
+            lastAppliedDockOffset = eff.resolvedDockOffset
+
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.28
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                panel.animator().setFrame(targetFrame, display: true)
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isAnimatingEdgeSnap = false
+                    self.syncHitArea(forceTrackingUpdate: true)
+                    if snap.snappedToPhysicalNotch {
+                        self.viewModel.soundPlayer.play(.tap, settings: self.viewModel.settings)
+                    }
+                }
+            })
+        } else {
+            isAnimatingEdgeSnap = false
+            updateFixedCanvasFrame(force: true)
+        }
+    }
+
     private func updateCursorTrackingState() {
-        let enabled = viewModel.shouldTrackLumiCursor
-        trackingView.isCursorEyeTrackingEnabled = enabled
-        panel.acceptsMouseMovedEvents = enabled
+        let eyeEnabled = viewModel.settings.lumi && viewModel.settings.lumiLook.follow != .off
+        trackingView.isCursorEyeTrackingEnabled = eyeEnabled
+        panel.acceptsMouseMovedEvents = viewModel.shouldTrackLumiCursor && viewModel.isExpanded
     }
 
     private func installExpandedEventMonitors() {
@@ -497,23 +723,45 @@ public final class NotchWindowController {
     private func clampStoredPositionForCurrentScreen() {
         guard let screen = NotchHardwareMetrics.preferredScreen(monitorIndex: viewModel.settings.monitor) else { return }
         let s = viewModel.settings
-        guard !s.posBottom && s.posSide == 0 else { return }
         let layout = viewModel.currentLayout
         let capsuleSize = CGSize(width: layout.capsuleWidth * layout.scale, height: layout.bodyHeight * layout.scale)
-        let clamped = NotchGeometryEngine.clampStoredPosition(
-            posX: s.posX,
-            posY: s.posY,
+
+        // Migrate any legacy floating position onto the nearest screen edge
+        if s.resolvedDockEdge == .top && s.posY > 2 {
+            let center = CGPoint(
+                x: screen.frame.midX + CGFloat(s.posX),
+                y: screen.frame.maxY - CGFloat(s.posY) - capsuleSize.height / 2.0
+            )
+            let snap = NotchGeometryEngine.snapToNearestEdge(
+                capsuleCenter: center,
+                capsuleSize: capsuleSize,
+                screenFrame: screen.frame,
+                visibleFrame: screen.visibleFrame
+            )
+            var updated = s
+            updated.applyDockPosition(edge: snap.edge, offset: snap.offset)
+            viewModel.settings = updated
+            return
+        }
+
+        let edge = s.resolvedDockEdge
+        let offset = s.resolvedDockOffset
+        let clampedOffset = NotchGeometryEngine.clampStoredEdgePosition(
+            edge: edge,
+            offset: offset,
             capsuleSize: capsuleSize,
             screenFrame: screen.frame,
             visibleFrame: screen.visibleFrame
         )
-        if abs(clamped.posX - s.posX) > 0.5 || abs(clamped.posY - s.posY) > 0.5 {
-            viewModel.settings.posX = clamped.posX
-            viewModel.settings.posY = clamped.posY
+        if abs(clampedOffset - offset) > 0.5 || s.dockEdge != edge || abs(s.dockOffset - clampedOffset) > 0.5 {
+            var updated = s
+            updated.applyDockPosition(edge: edge, offset: clampedOffset)
+            viewModel.settings = updated
         }
     }
 
     private func updateFixedCanvasFrame(force: Bool) {
+        guard !viewModel.isDraggingPanel, !isAnimatingEdgeSnap else { return }
         guard let screen = NotchHardwareMetrics.preferredScreen(monitorIndex: viewModel.settings.monitor) else { return }
         let metrics = NotchHardwareMetrics.from(screen: screen)
         if viewModel.hardwareMetrics != metrics {
@@ -525,6 +773,8 @@ public final class NotchWindowController {
         let screenID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
             .map { CGDirectDisplayID($0.uint32Value) }
         let eff = viewModel.effectiveSettingsForGeometry
+        let effEdge = eff.resolvedDockEdge
+        let effOffset = eff.resolvedDockOffset
         let screenChanged = (screenID != lastAppliedScreenID) || (eff.monitor != lastAppliedMonitor)
         let needsUpdate = force
             || screenChanged
@@ -533,6 +783,8 @@ public final class NotchWindowController {
             || abs(eff.posY - lastAppliedPosY) > 0.5
             || eff.posBottom != lastAppliedPosBottom
             || eff.posSide != lastAppliedPosSide
+            || effEdge != lastAppliedDockEdge
+            || abs(effOffset - lastAppliedDockOffset) > 0.5
 
         guard needsUpdate else {
             syncHitArea()
@@ -546,6 +798,8 @@ public final class NotchWindowController {
         lastAppliedPosY = eff.posY
         lastAppliedPosBottom = eff.posBottom
         lastAppliedPosSide = eff.posSide
+        lastAppliedDockEdge = effEdge
+        lastAppliedDockOffset = effOffset
 
         let frame = NotchGeometryEngine.fixedCanvasFrame(
             metrics: metrics,
@@ -595,15 +849,20 @@ public final class NotchWindowController {
     }
 
     private func ensurePanelVisible(forceTrackingUpdate: Bool) {
-        panel.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 3)
+        let targetLevel = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 3)
+        if panel.level != targetLevel {
+            panel.level = targetLevel
+        }
         panel.applyFullscreenBehavior(hideInFullscreen: viewModel.settings.hideInFullscreen)
         if currentCanvasSize.width <= 1 || currentCanvasSize.height <= 1 {
             updateFixedCanvasFrame(force: true)
         } else {
             syncHitArea(forceTrackingUpdate: forceTrackingUpdate)
         }
-        hostingView.needsLayout = true
-        panel.orderFrontRegardless()
+        if !panel.isVisible {
+            hostingView.needsLayout = true
+            panel.orderFrontRegardless()
+        }
     }
 
     private func syncHitArea(forceTrackingUpdate: Bool = false) {
@@ -618,6 +877,15 @@ public final class NotchWindowController {
             canvasSize: canvasSize,
             anchor: currentCanvasAnchor
         )
+        let hasInteractiveAlert: Bool = {
+            if case .weatherProactive = viewModel.activeAlert { return true }
+            return false
+        }()
+        trackingView.dockEdge = viewModel.effectiveSettingsForGeometry.resolvedDockEdge
+        trackingView.handlesDirectClickAndDrag = (!viewModel.isExpanded && viewModel.activeBriefing == nil && !hasInteractiveAlert)
+        trackingView.resetPositionMenuTitle = viewModel.settings.language == .id
+            ? "Reset posisi ke Notch"
+            : "Reset position to Notch"
         trackingView.setActiveCapsuleRect(rect, forceTrackingUpdate: forceTrackingUpdate)
     }
 }

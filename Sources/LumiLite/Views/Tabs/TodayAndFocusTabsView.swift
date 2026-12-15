@@ -164,7 +164,7 @@ public struct CalendarTabView: View {
                             Text(day.formatted(.dateTime.day()))
                                 .font(.system(size: 13, weight: .bold))
                                 .monospacedDigit()
-                                .foregroundStyle(isSelected ? palette.onAccent : (isToday ? palette.accent : palette.foreground))
+                                .foregroundStyle(isSelected ? palette.onAccent : (isToday ? palette.legibleAccent : palette.foreground))
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 7)
@@ -184,7 +184,7 @@ public struct CalendarTabView: View {
                             HStack(spacing: 8) {
                                 Text(session.formattedTimeRange)
                                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(palette.accent)
+                                    .foregroundStyle(palette.legibleAccent)
                                     .frame(width: 78, alignment: .leading)
                                 VStack(alignment: .leading, spacing: 1) {
                                     Text(session.courseName)
@@ -292,7 +292,7 @@ public struct TodoTabView: View {
                                 } label: {
                                     Image(systemName: item.isDone ? "checkmark.circle.fill" : "circle")
                                         .font(.system(size: 14))
-                                        .foregroundStyle(item.isDone ? palette.accent : palette.text3)
+                                        .foregroundStyle(item.isDone ? palette.legibleAccent : palette.text3)
                                 }
                                 .buttonStyle(.plain)
 
@@ -385,7 +385,7 @@ public struct StudyTabView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(palette.accent)
+                .foregroundStyle(palette.legibleAccent)
             }
             Spacer(minLength: 0)
         }

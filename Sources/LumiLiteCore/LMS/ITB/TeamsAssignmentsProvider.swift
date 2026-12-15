@@ -81,6 +81,12 @@ public final class TeamsAssignmentsProvider: LMSProvider {
                 #"\/education\/classes\/[^/]+\/assignments"#,
                 #"assignments\.onenote\.com.*\/assignments"#,
                 #"\/assignments(?:\?|$)"#
+            ],
+            allowedHosts: [
+                "teams.microsoft.com",
+                "teams.cloud.microsoft",
+                "assignments.onenote.com",
+                "substrate.office.com"
             ]
         )
         return EphemeralWebSyncRequest(
@@ -161,25 +167,33 @@ public final class TeamsAssignmentsProvider: LMSProvider {
             }
 
             let now = Date()
-            let accountLabel = "Teams INA"
-            deadlines = sorted
-            lastSyncedAt = now
-            connectionState = .connected(accountLabel: accountLabel)
-            cache.save(
-                ITBLMSCachePayload(
-                    sourceID: Self.cacheSourceID,
-                    accountLabel: accountLabel,
-                    fullName: nil,
-                    deadlines: sorted,
-                    syncedAt: now
-                )
-            )
+            applySyncedDeadlines(sorted, syncedAt: now)
             return sorted
         } catch {
             lastError = error.localizedDescription
             connectionState = deadlines.isEmpty ? .error(error.localizedDescription) : .connected(accountLabel: "Teams (Cached)")
             throw error
         }
+    }
+
+    public func applySyncedDeadlines(
+        _ sorted: [AcademicDeadline],
+        accountLabel: String = "Teams INA",
+        syncedAt: Date = Date()
+    ) {
+        deadlines = sorted
+        lastSyncedAt = syncedAt
+        lastError = nil
+        connectionState = .connected(accountLabel: accountLabel)
+        cache.save(
+            ITBLMSCachePayload(
+                sourceID: Self.cacheSourceID,
+                accountLabel: accountLabel,
+                fullName: nil,
+                deadlines: sorted,
+                syncedAt: syncedAt
+            )
+        )
     }
 
     // MARK: - Pure Parser (Unit-Testable)

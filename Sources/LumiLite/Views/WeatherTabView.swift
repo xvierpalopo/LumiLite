@@ -11,12 +11,14 @@ public struct WeatherTabView: View {
     let lumiLook: LumiLook
     let lumiCalm: Bool
     let weatherAlertsEnabled: Binding<Bool>?
+    let onPreviewWeatherAlert: ((ProactiveWeatherAlert) -> Void)?
 
     @State private var hourlyScrollX: CGFloat = 0
     @State private var hourlyViewportWidth: CGFloat = 420
     @State private var dragStartScrollX: CGFloat? = nil
     @State private var isHoveringHourlyChart: Bool = false
     @State private var hasInitializedHourlyScroll: Bool = false
+    @State private var lastPreviewedAlert: ProactiveWeatherAlert? = nil
 
     private static let slotWidth: CGFloat = 50
     private static let splineHeight: CGFloat = 68
@@ -30,7 +32,8 @@ public struct WeatherTabView: View {
         lumiEnabled: Bool = true,
         lumiLook: LumiLook = .classicDefault,
         lumiCalm: Bool = false,
-        weatherAlertsEnabled: Binding<Bool>? = nil
+        weatherAlertsEnabled: Binding<Bool>? = nil,
+        onPreviewWeatherAlert: ((ProactiveWeatherAlert) -> Void)? = nil
     ) {
         self.monitor = monitor
         self.palette = palette
@@ -40,6 +43,7 @@ public struct WeatherTabView: View {
         self.lumiLook = lumiLook
         self.lumiCalm = lumiCalm
         self.weatherAlertsEnabled = weatherAlertsEnabled
+        self.onPreviewWeatherAlert = onPreviewWeatherAlert
     }
 
     private var isID: Bool { language == .id }
@@ -75,6 +79,8 @@ public struct WeatherTabView: View {
                         if let binding = weatherAlertsEnabled {
                             weatherAlertsRow(isOn: binding)
                         }
+
+                        proactiveAlertPreviewSection()
                     }
                     .padding(.bottom, 16)
                 }
@@ -357,7 +363,7 @@ public struct WeatherTabView: View {
                     } label: {
                         Image(systemName: "chevron.left")
                             .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(canScrollLeft ? palette.foreground : palette.text3.opacity(0.45))
+                            .foregroundStyle(canScrollLeft ? palette.foreground : palette.text3.opacity(palette.isLight ? 0.55 : 0.45))
                             .frame(width: 20, height: 20)
                             .background(Circle().fill(palette.raised))
                     }
@@ -370,7 +376,7 @@ public struct WeatherTabView: View {
                     } label: {
                         Image(systemName: "chevron.right")
                             .font(.system(size: 9.5, weight: .bold))
-                            .foregroundStyle(canScrollRight ? palette.foreground : palette.text3.opacity(0.45))
+                            .foregroundStyle(canScrollRight ? palette.foreground : palette.text3.opacity(palette.isLight ? 0.55 : 0.45))
                             .frame(width: 20, height: 20)
                             .background(Circle().fill(palette.raised))
                     }
@@ -461,7 +467,7 @@ public struct WeatherTabView: View {
                                 Text(timeText)
                                     .font(.system(size: 9.5, weight: (isNow || isDayStart) ? .semibold : .regular, design: .monospaced))
                                     .foregroundStyle(
-                                        isNow ? palette.accent : (pt.isRainy ? ThemePalette.info : (isDayStart ? palette.foreground : palette.text3))
+                                        isNow ? palette.legibleAccent : (pt.isRainy ? palette.infoColor : (isDayStart ? palette.foreground : palette.text3))
                                     )
                                     .lineLimit(1)
                                     .minimumScaleFactor(0.75)
@@ -837,6 +843,103 @@ public struct WeatherTabView: View {
             RoundedRectangle(cornerRadius: 11, style: .continuous)
                 .fill(palette.raised)
         )
+    }
+
+    private func proactiveAlertPreviewSection() -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(isID ? "Uji Alert Proaktif" : "Test Proactive Alerts")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(palette.text3)
+
+                Spacer(minLength: 4)
+
+                Button("Preview Rainy") {
+                    triggerAlertPreview(.rainyToday)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(ThemePalette.info)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3.5)
+                .background(Capsule().fill(ThemePalette.info.opacity(0.14)))
+
+                Button("Preview Hot") {
+                    triggerAlertPreview(.hotToday)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(ThemePalette.warn)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3.5)
+                .background(Capsule().fill(ThemePalette.warn.opacity(0.14)))
+
+                Button("Preview High UV") {
+                    triggerAlertPreview(.highUVToday)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(ThemePalette.danger)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3.5)
+                .background(Capsule().fill(ThemePalette.danger.opacity(0.14)))
+            }
+
+            if let preview = lastPreviewedAlert {
+                let toneColor: Color = {
+                    switch preview.accentTone {
+                    case .info: return ThemePalette.info
+                    case .warn: return ThemePalette.warn
+                    case .danger: return ThemePalette.danger
+                    }
+                }()
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text(preview.title)
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(palette.foreground)
+                        Text(preview.subtitle)
+                            .font(.system(size: 10))
+                            .foregroundStyle(palette.text2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 4)
+                    Button {
+                        lastPreviewedAlert = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .foregroundStyle(palette.text3)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(toneColor.opacity(0.12))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .stroke(toneColor.opacity(0.28), lineWidth: 0.7)
+                        )
+                )
+            }
+        }
+    }
+
+    private func triggerAlertPreview(_ kind: ProactiveWeatherAlertKind) {
+        if let onPreviewWeatherAlert {
+            let sample = ProactiveWeatherAlert.previewSample(
+                kind: kind,
+                language: language,
+                utcOffsetSeconds: monitor.snapshot?.utcOffsetSeconds ?? TimeZone.current.secondsFromGMT()
+            )
+            lastPreviewedAlert = sample
+            onPreviewWeatherAlert(sample)
+        } else {
+            let sample = monitor.triggerPreviewAlert(kind, language: language)
+            lastPreviewedAlert = sample
+        }
     }
 
     // MARK: - Spline Drawing

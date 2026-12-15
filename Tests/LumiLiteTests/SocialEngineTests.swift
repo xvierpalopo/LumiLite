@@ -37,19 +37,23 @@ private final class MockSocialTransport: SocialHTTPTransport, @unchecked Sendabl
 
 private final class MockOAuthProvider: OAuthCallbackProvider, @unchecked Sendable {
     let redirectURL: URL
-    let codeToReturn: String
+    let payloadToReturn: OAuthCallbackPayload
 
-    init(redirectURL: URL = URL(string: "http://127.0.0.1:43210")!, codeToReturn: String = "pkce_code_xyz") {
+    init(
+        redirectURL: URL = URL(string: "http://127.0.0.1:53682")!,
+        payloadToReturn: OAuthCallbackPayload = .pkceCode("pkce_code_xyz")
+    ) {
         self.redirectURL = redirectURL
-        self.codeToReturn = codeToReturn
+        self.payloadToReturn = payloadToReturn
     }
 
-    func awaitAuthorizationCode(
+    func awaitCallback(
+        expectedState: String,
         timeout: TimeInterval,
         onListening: @Sendable @escaping (URL) -> Void
-    ) async throws -> String {
+    ) async throws -> OAuthCallbackPayload {
         onListening(redirectURL)
-        return codeToReturn
+        return payloadToReturn
     }
 }
 
@@ -118,13 +122,19 @@ struct SocialEngineTests {
         #expect(!pkce.codeVerifier.contains("="))
         #expect(!pkce.codeVerifier.contains("+"))
         #expect(!pkce.codeVerifier.contains("/"))
-        #expect(pkce.codeChallengeMethod == "S256")
+        #expect(pkce.codeChallengeMethod == "s256")
         #expect(pkce.codeChallenge == PKCEParameters.challenge(for: pkce.codeVerifier))
         #expect(!pkce.codeChallenge.contains("="))
 
-        // Verify loopback HTTP parser extracts authorization code cleanly
-        let parsed = LoopbackOAuthCallbackServer.parseCallbackRequest("GET /?code=abc_123&state=ok HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-        #expect(try parsed.get() == "abc_123")
+        // Verify default publishable key is populated
+        #expect(SeeLumiAPIConfig().publishableKey.hasPrefix("sb_publishable_"))
+
+        // Verify loopback HTTP parser extracts authorization code cleanly with matching state
+        let parsed = LoopbackOAuthCallbackServer.parseCallbackRequest(
+            "GET /?code=abc_123&state=ok HTTP/1.1\r\nHost: 127.0.0.1:53682\r\n\r\n",
+            expectedState: "ok"
+        )
+        #expect(parsed == .finish(.success(.pkceCode("abc_123"))))
 
         let config = SeeLumiAPIConfig(publishableKey: "sb_publishable_test")
         let transport = MockSocialTransport { req in
@@ -151,7 +161,7 @@ struct SocialEngineTests {
             config: config,
             sessionStore: store,
             transport: transport,
-            oauthProvider: MockOAuthProvider(codeToReturn: "google_code_99"),
+            oauthProvider: MockOAuthProvider(payloadToReturn: .pkceCode("google_code_99")),
             openExternalURL: { url in openedBox.set(url) }
         )
 
@@ -164,8 +174,8 @@ struct SocialEngineTests {
         let authorizeStr = authorizeURL.absoluteString
         #expect(authorizeStr.contains("/auth/v1/authorize"))
         #expect(authorizeStr.contains("provider=google"))
-        #expect(authorizeStr.contains("redirect_to=http://127.0.0.1:43210"))
-        #expect(authorizeStr.contains("code_challenge_method=S256"))
+        #expect(authorizeStr.contains("redirect_to=http://127.0.0.1:53682"))
+        #expect(authorizeStr.contains("code_challenge_method=s256"))
 
         let tokenReq = try #require(transport.requests.first)
         #expect(tokenReq.value(forHTTPHeaderField: "apikey") == "sb_publishable_test")
@@ -501,6 +511,61 @@ struct SocialEngineTests {
         #expect(decodedProfile.id == "p1")
         #expect(decodedProfile.presence == .offline)
         #expect(decodedProfile.effectiveDisplayName == "aria")
+    }
+
+    @Test("Loopback OAuth anti-CSRF state, Host header, implicit bridge nonce, error classification, and study boundary grace")
+    func loopbackSecurityAndStudyBoundaryGrace() async throws {
+        // 1. State mismatch rejected
+        let badState = LoopbackOAuthCallbackServer.parseCallbackRequest(
+            "GET /?code=abc&state=wrong HTTP/1.1\r\nHost: 127.0.0.1:53682\r\n\r\n",
+            expectedState: "expected_state"
+        )
+        if case .finish(.failure) = badState {} else {
+            Issue.record("Expected state mismatch to fail.")
+        }
+
+        // 2. Favicon ignored
+        #expect(LoopbackOAuthCallbackServer.parseCallbackRequest("GET /favicon.ico HTTP/1.1\r\n\r\n") == .ignore(statusCode: 204))
+
+        // 3. Disallowed Host header rejected (DNS rebinding guard)
+        #expect(LoopbackOAuthCallbackServer.isAllowedLoopbackHostHeader("GET / HTTP/1.1\r\nHost: evil.example.com:53682\r\n\r\n", expectedPort: 53682) == false)
+        #expect(LoopbackOAuthCallbackServer.isAllowedLoopbackHostHeader("GET / HTTP/1.1\r\nHost: 127.0.0.1:53682\r\n\r\n", expectedPort: 53682) == true)
+
+        // 4. Implicit bridge POST requires valid bridgeNonce + state
+        let validPost = LoopbackOAuthCallbackServer.parseCallbackRequest(
+            "POST /callback HTTP/1.1\r\nHost: 127.0.0.1:53682\r\nX-Lumi-Bridge-Nonce: nonce_1\r\n\r\naccess_token=tok_1&refresh_token=ref_1&expires_in=3600&state=st_1",
+            expectedState: "st_1",
+            expectedBridgeNonce: "nonce_1"
+        )
+        #expect(validPost == .finish(.success(.implicitTokens(accessToken: "tok_1", refreshToken: "ref_1", expiresIn: 3600))))
+
+        let badNoncePost = LoopbackOAuthCallbackServer.parseCallbackRequest(
+            "POST /callback HTTP/1.1\r\nHost: 127.0.0.1:53682\r\nX-Lumi-Bridge-Nonce: wrong\r\n\r\naccess_token=tok_1&refresh_token=ref_1&state=st_1",
+            expectedState: "st_1",
+            expectedBridgeNonce: "nonce_1"
+        )
+        if case .finish(.failure) = badNoncePost {} else {
+            Issue.record("Expected invalid bridge nonce to fail.")
+        }
+
+        // 5. HTML escaping & error sanitization
+        #expect(SeeLumiAuthClient.htmlEscape("<script>\"x\"</script>") == "&lt;script&gt;&quot;x&quot;&lt;/script&gt;")
+        let sanitized = SeeLumiAuthClient.sanitizeErrorMessage("bad eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig access_token=secret123")
+        #expect(!sanitized.contains("eyJhbGci"))
+        #expect(!sanitized.contains("secret123"))
+
+        // 6. LocalStudyTrackerStore boundary grace (59.95s -> 1m, 1499.95s -> 25m) and startSession flush
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("lumilite-grace-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let tracker = LocalStudyTrackerStore(directoryURL: tempDir)
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+        tracker.startSession(mode: .pomodoro, label: "Focus 1", now: t0)
+        let rec1 = tracker.finishSession(now: t0.addingTimeInterval(59.95))
+        #expect(rec1?.minutes == 1)
+
+        tracker.startSession(mode: .pomodoro, label: "Focus 2", now: t0.addingTimeInterval(100))
+        let rec2 = tracker.finishSession(now: t0.addingTimeInterval(100 + 1499.95))
+        #expect(rec2?.minutes == 25)
     }
 }
 

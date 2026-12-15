@@ -9,6 +9,7 @@ public struct FriendsTabView: View {
     let language: AppLanguage
 
     @State private var searchQuery: String = ""
+    @State private var hasSearched: Bool = false
     @State private var selectedChatPeerId: String? = nil
     @State private var draftMessage: String = ""
     @State private var displayNow: Date = Date()
@@ -33,6 +34,10 @@ public struct FriendsTabView: View {
 
     private var incomingRequests: [FriendEntry] {
         coordinator.friends.filter { $0.isIncomingRequest(for: currentUserId) }
+    }
+
+    private var outgoingRequests: [FriendEntry] {
+        coordinator.friends.filter { $0.status == .pending && $0.requesterId == currentUserId }
     }
 
     private var acceptedFriends: [FriendEntry] {
@@ -103,7 +108,12 @@ public struct FriendsTabView: View {
 
             ScrollView(.vertical, showsIndicators: false) {
                 LazyVStack(alignment: .leading, spacing: 6) {
-                    if !coordinator.searchResults.isEmpty {
+                    if hasSearched && coordinator.searchResults.isEmpty {
+                        Text(isID ? "Pengguna tidak ditemukan." : "No users found.")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(palette.text3)
+                            .padding(.vertical, 4)
+                    } else if !coordinator.searchResults.isEmpty {
                         sectionHeader(isID ? "Hasil Pencarian" : "Search Results")
                         ForEach(coordinator.searchResults) { profile in
                             HStack(spacing: 8) {
@@ -154,6 +164,45 @@ public struct FriendsTabView: View {
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 4)
                                 .background(Capsule().fill(ThemePalette.charge))
+
+                                Button(isID ? "Tolak" : "Decline") {
+                                    let peerId = request.peerId(for: currentUserId)
+                                    Task { await coordinator.declineOrRemoveFriendship(peerId: peerId) }
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(palette.text2)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(palette.pressed))
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5.5)
+                            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(palette.raised))
+                        }
+                    }
+
+                    if !outgoingRequests.isEmpty {
+                        sectionHeader(isID ? "Permintaan Terkirim" : "Sent Requests")
+                        ForEach(outgoingRequests) { request in
+                            let peerId = request.peerId(for: currentUserId)
+                            let name = request.peerProfile?.effectiveDisplayName ?? peerId
+                            HStack(spacing: 8) {
+                                avatarBadge(emoji: request.peerProfile?.avatarEmoji, fallback: name)
+                                Text(name)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(palette.foreground)
+                                    .lineLimit(1)
+                                Spacer()
+                                Button(isID ? "Batal" : "Cancel") {
+                                    Task { await coordinator.declineOrRemoveFriendship(peerId: peerId) }
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(palette.text2)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(palette.pressed))
                             }
                             .padding(.horizontal, 8)
                             .padding(.vertical, 5.5)
@@ -280,6 +329,20 @@ public struct FriendsTabView: View {
                     .foregroundStyle(palette.foreground)
                     .lineLimit(1)
                 Spacer()
+
+                Button {
+                    selectedChatPeerId = nil
+                    draftMessage = ""
+                    Task { await coordinator.declineOrRemoveFriendship(peerId: peerId) }
+                } label: {
+                    Image(systemName: "person.badge.minus")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(ThemePalette.danger)
+                        .frame(width: 22, height: 22)
+                        .background(Circle().fill(ThemePalette.danger.opacity(0.12)))
+                }
+                .buttonStyle(.plain)
+                .help(isID ? "Hapus teman" : "Remove friend")
             }
 
             ScrollView(.vertical, showsIndicators: false) {
@@ -357,7 +420,11 @@ public struct FriendsTabView: View {
 
     private func runSearch() {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard q.count >= 2 else { return }
+        guard q.count >= 2 else {
+            hasSearched = false
+            return
+        }
+        hasSearched = true
         Task { await coordinator.searchUsers(query: q) }
     }
 

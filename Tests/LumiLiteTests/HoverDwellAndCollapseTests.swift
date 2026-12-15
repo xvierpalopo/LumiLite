@@ -5,15 +5,19 @@ import Testing
 @Suite("HoverDwellAndCollapse")
 @MainActor
 struct HoverDwellAndCollapseTests {
-    @Test("Default hoverDwellDelay is 1.0s and decodes backward-compatibly when omitted from JSON")
+    @Test("Default hoverDwellDelay is 0.45s, migrates legacy 1.0s default, and preserves custom values")
     func defaultHoverDwellDelayAndBackwardCompatibleDecode() throws {
         let defaults = LumiSettings()
-        #expect(abs(defaults.hoverDwellDelay - 1.0) < 0.001)
+        #expect(abs(defaults.hoverDwellDelay - 0.45) < 0.001)
 
-        let legacyJSON = Data("{\"hoverPeek\":true}".utf8)
-        let decoded = try JSONDecoder().decode(LumiSettings.self, from: legacyJSON)
-        #expect(decoded.hoverPeek == true)
-        #expect(abs(decoded.hoverDwellDelay - 1.0) < 0.001)
+        let legacyOmittedJSON = Data("{\"hoverPeek\":true}".utf8)
+        let decodedOmitted = try JSONDecoder().decode(LumiSettings.self, from: legacyOmittedJSON)
+        #expect(decodedOmitted.hoverPeek == true)
+        #expect(abs(decodedOmitted.hoverDwellDelay - 0.45) < 0.001)
+
+        let legacyDefaultJSON = Data("{\"hoverPeek\":true,\"hoverDwellDelay\":1.0}".utf8)
+        let decodedLegacyDefault = try JSONDecoder().decode(LumiSettings.self, from: legacyDefaultJSON)
+        #expect(abs(decodedLegacyDefault.hoverDwellDelay - 0.45) < 0.001)
 
         let customJSON = Data("{\"hoverPeek\":true,\"hoverDwellDelay\":1.35}".utf8)
         let customDecoded = try JSONDecoder().decode(LumiSettings.self, from: customJSON)
@@ -188,5 +192,53 @@ struct HoverDwellAndCollapseTests {
         // 4. Pinned expanded stays open
         let pinned = NotchHoverContext(isExpanded: true, isPinnedOpen: true)
         #expect(machine.handleExternalDeactivation(context: pinned) == .cancelPendingTimers)
+    }
+
+    @Test("Self-healing mouseMoved schedules dwell when idle without pending timer and avoids duplicates")
+    func selfHealingMouseMovedSchedulesDwell() {
+        var machine = NotchHoverStateMachine()
+        let policy = NotchHoverPolicy()
+        #expect(abs(policy.dwellDelay - 0.45) < 0.001)
+
+        let idle = NotchHoverContext(hoverPeekEnabled: true, isExpanded: false, isPeeking: false)
+        let firstMove = machine.handleMouseMovedInside(context: idle, policy: policy)
+        guard case .scheduleDwell(let delay, let token) = firstMove else {
+            Issue.record("Expected scheduleDwell from handleMouseMovedInside, got \(firstMove)")
+            return
+        }
+        #expect(abs(delay - 0.45) < 0.001)
+        #expect(machine.isHovering == true)
+
+        // Subsequent mouseMoved while dwell is already pending must NOT reset/duplicate timer
+        let secondMove = machine.handleMouseMovedInside(context: idle, policy: policy)
+        #expect(secondMove == .none)
+        #expect(machine.pendingDwellToken == token)
+
+        // When hoverPeek is disabled or already expanded, mouseMoved does not schedule dwell
+        let disabled = NotchHoverContext(hoverPeekEnabled: false, isExpanded: false, isPeeking: false)
+        machine.reset()
+        #expect(machine.handleMouseMovedInside(context: disabled, policy: policy) == .none)
+    }
+
+    @Test("Inclusive hitbox check succeeds at exact screen edges (y == maxY, minY, x == minX, maxX) and rejects outside")
+    func inclusiveHitboxAtScreenEdges() {
+        let rect = CGRect(x: 100, y: 200, width: 200, height: 34)
+
+        // Top edge (y == maxY and +2pt tolerance)
+        #expect(NotchGeometryEngine.isPointInsideHitbox(CGPoint(x: 200, y: rect.maxY), rect: rect, dockEdge: .top))
+        #expect(NotchGeometryEngine.isPointInsideHitbox(CGPoint(x: 200, y: rect.maxY + 2.0), rect: rect, dockEdge: .top))
+        #expect(!NotchGeometryEngine.isPointInsideHitbox(CGPoint(x: 200, y: rect.maxY + 3.0), rect: rect, dockEdge: .top))
+
+        // Bottom edge (y == minY and -2pt tolerance)
+        #expect(NotchGeometryEngine.isPointInsideHitbox(CGPoint(x: 200, y: rect.minY), rect: rect, dockEdge: .bottom))
+        #expect(NotchGeometryEngine.isPointInsideHitbox(CGPoint(x: 200, y: rect.minY - 2.0), rect: rect, dockEdge: .bottom))
+
+        // Left edge (x == minX and -2pt tolerance)
+        #expect(NotchGeometryEngine.isPointInsideHitbox(CGPoint(x: rect.minX, y: 217), rect: rect, dockEdge: .left))
+        #expect(NotchGeometryEngine.isPointInsideHitbox(CGPoint(x: rect.minX - 2.0, y: 217), rect: rect, dockEdge: .left))
+
+        // Right edge (x == maxX and +2pt tolerance)
+        #expect(NotchGeometryEngine.isPointInsideHitbox(CGPoint(x: rect.maxX, y: 217), rect: rect, dockEdge: .right))
+        #expect(NotchGeometryEngine.isPointInsideHitbox(CGPoint(x: rect.maxX + 2.0, y: 217), rect: rect, dockEdge: .right))
     }
 }

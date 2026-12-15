@@ -135,4 +135,72 @@ struct LumiMascotTests {
         #expect(decoded.theme == .dark)
         #expect(decoded.accentHex == "#4ade80")
     }
+
+    @Test("Light mode pill mascot eyes render high-contrast dark pixels instead of white")
+    func lightModePillMascotEyesRenderHighContrastDarkPixels() throws {
+        let controller = LumiMascotPlaybackController()
+
+        func opaquePixelLuminances(of cgImage: CGImage) -> [Double] {
+            guard let data = cgImage.dataProvider?.data, let ptr = CFDataGetBytePtr(data) else {
+                return []
+            }
+            let total = cgImage.width * cgImage.height
+            var result: [Double] = []
+            for i in 0..<total {
+                let a = ptr[i * 4 + 3]
+                if a == 255 {
+                    let r = Double(ptr[i * 4]) / 255.0
+                    let g = Double(ptr[i * 4 + 1]) / 255.0
+                    let b = Double(ptr[i * 4 + 2]) / 255.0
+                    result.append(RGBColorComponents(r: r, g: g, b: b).luminance)
+                }
+            }
+            return result
+        }
+
+        // 1. Classic default (#ffffff) on Light mode -> dark charcoal (#17171c), zero white halo
+        let lightInput = controller.renderInput(look: .classicDefault, body: false, isLightSurface: true)
+        #expect(lightInput.inkHex == LumiPixelRenderer.lightSurfaceEyeInkHex)
+        #expect(lightInput.halo == 0.0)
+        let lightImg = try #require(LumiPixelRenderer.renderCGImage(state: lightInput))
+        let lightLums = opaquePixelLuminances(of: lightImg)
+        #expect(!lightLums.isEmpty)
+        #expect(lightLums.allSatisfy { $0 < 0.25 })
+
+        // 2. Liquid Glass Light (#0d0f14 fallback) -> dark ink, zero white pixels
+        let glassLightInput = controller.renderInput(
+            look: .classicDefault,
+            body: false,
+            isLightSurface: true,
+            lightSurfaceInkHex: "#0d0f14"
+        )
+        #expect(glassLightInput.inkHex == "#0d0f14")
+        let glassLightImg = try #require(LumiPixelRenderer.renderCGImage(state: glassLightInput))
+        let glassLightLums = opaquePixelLuminances(of: glassLightImg)
+        #expect(!glassLightLums.isEmpty)
+        #expect(glassLightLums.allSatisfy { $0 < 0.20 })
+
+        // 3. Bright pastel eye swatches on Light mode -> deepened to high-contrast shades (luminance <= 0.38)
+        for hex in ["#ffe08a", "#9ad7ff", "#ffb3d1", "#b8f5c8"] {
+            var pastelLook = LumiLook.classicDefault
+            pastelLook.colorHex = hex
+            let pastelInput = controller.renderInput(look: pastelLook, body: false, isLightSurface: true)
+            let pastelImg = try #require(LumiPixelRenderer.renderCGImage(state: pastelInput))
+            let pastelLums = opaquePixelLuminances(of: pastelImg)
+            #expect(!pastelLums.isEmpty)
+            #expect(pastelLums.allSatisfy { $0 <= 0.38 })
+        }
+
+        // 4. Dark mode preserves #ffffff white eyes
+        let darkInput = controller.renderInput(look: .classicDefault, body: false, isLightSurface: false)
+        #expect(darkInput.inkHex == "#ffffff")
+        let darkImg = try #require(LumiPixelRenderer.renderCGImage(state: darkInput))
+        let darkLums = opaquePixelLuminances(of: darkImg)
+        #expect(!darkLums.isEmpty)
+        #expect(darkLums.allSatisfy { $0 > 0.95 })
+
+        // 5. Full-body mode on Light surface keeps #ffffff eyes inside the dark orb body
+        let bodyLightInput = controller.renderInput(look: .classicDefault, body: true, isLightSurface: true)
+        #expect(bodyLightInput.inkHex == "#ffffff")
+    }
 }

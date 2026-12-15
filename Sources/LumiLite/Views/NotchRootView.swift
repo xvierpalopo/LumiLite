@@ -8,8 +8,20 @@ public struct NotchRootView: View {
     @State private var isExpandSettled: Bool = false
     @State private var expandSettleWorkItem: DispatchWorkItem?
 
-    public init(viewModel: NotchViewModel) {
+    private let onDragBegan: ((CGPoint) -> Void)?
+    private let onDragChanged: ((CGPoint) -> Void)?
+    private let onDragEnded: ((CGPoint) -> Void)?
+
+    public init(
+        viewModel: NotchViewModel,
+        onDragBegan: ((CGPoint) -> Void)? = nil,
+        onDragChanged: ((CGPoint) -> Void)? = nil,
+        onDragEnded: ((CGPoint) -> Void)? = nil
+    ) {
         self.viewModel = viewModel
+        self.onDragBegan = onDragBegan
+        self.onDragChanged = onDragChanged
+        self.onDragEnded = onDragEnded
     }
 
     public var body: some View {
@@ -34,12 +46,22 @@ public struct NotchRootView: View {
             && !viewModel.isDraggingPanel
 
         let (frameAlignment, scaleAnchor) = canvasAlignment(for: layout.dockMode, verticalAnchor: viewModel.canvasVerticalAnchor)
+        let expandDir = NotchGeometryEngine.expandDirection(for: layout.dockMode)
+        let expandTransitionAnchor: UnitPoint = {
+            switch expandDir {
+            case .down: return .top
+            case .up: return .bottom
+            case .right: return .leading
+            case .left: return .trailing
+            }
+        }()
         let capsuleW = max(1, layout.capsuleWidth)
         let capsuleH = max(1, layout.bodyHeight)
         let bodyW = max(1, layout.bodyWidth)
+        let isGlassTheme = (viewModel.settings.theme == .glass)
 
         ZStack(alignment: frameAlignment) {
-            ZStack(alignment: .top) {
+            ZStack(alignment: frameAlignment) {
                 // ExpandedNotchView is locked to its target expanded dimensions inside the clipping
                 // NotchCapsuleShape so spring expand/collapse never reflows tab interiors per frame.
                 if viewModel.isExpanded {
@@ -47,10 +69,18 @@ public struct NotchRootView: View {
                         viewModel: viewModel,
                         palette: palette,
                         contentTop: expandedLayout.contentTop,
-                        isExpandSettled: isExpandSettled
+                        isExpandSettled: isExpandSettled,
+                        onDragBegan: onDragBegan,
+                        onDragChanged: onDragChanged,
+                        onDragEnded: onDragEnded
                     )
-                    .frame(width: expandedLayout.bodyWidth, height: expandedLayout.bodyHeight, alignment: .top)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
+                    .frame(width: expandedLayout.bodyWidth, height: expandedLayout.bodyHeight, alignment: frameAlignment)
+                    .transition(
+                        .asymmetric(
+                            insertion: .opacity.combined(with: .scale(scale: 0.98, anchor: expandTransitionAnchor)),
+                            removal: .opacity.animation(.easeOut(duration: 0.10))
+                        )
+                    )
                 } else if let briefing = viewModel.activeBriefing {
                     BriefingCardView(
                         state: briefing,
@@ -70,44 +100,66 @@ public struct NotchRootView: View {
                             viewModel.dismissBriefing()
                         }
                     )
-                    .frame(width: bodyW, height: capsuleH, alignment: .top)
+                    .frame(width: bodyW, height: capsuleH, alignment: frameAlignment)
                     .padding(.horizontal, layout.earHorizontalOverhang)
-                    .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .top)))
+                    .transition(.opacity)
                 } else {
                     CollapsedNotchView(viewModel: viewModel, palette: palette, layout: layout)
-                        .frame(width: bodyW, height: capsuleH, alignment: .top)
+                        .frame(width: bodyW, height: capsuleH, alignment: frameAlignment)
                         .padding(.horizontal, layout.earHorizontalOverhang)
+                        .transition(.opacity)
                 }
             }
-            .frame(width: capsuleW, height: capsuleH, alignment: .top)
-            .background(
+            .frame(width: capsuleW, height: capsuleH, alignment: frameAlignment)
+            .background {
                 NotchSurfaceBackground(
                     settings: viewModel.settings,
                     palette: palette,
-                    isExpanded: viewModel.isExpanded
+                    isExpanded: viewModel.isExpanded,
+                    cornerRadius: layout.cornerRadius,
+                    dockMode: layout.dockMode
                 )
-            )
+                .allowsHitTesting(false)
+            }
             .clipShape(shape)
-            .overlay(
-                shape
-                    .stroke(palette.rim, lineWidth: viewModel.isExpanded ? 1.0 : 0.75)
+            .overlay {
+                if isGlassTheme {
+                    LiquidGlassRimOverlay(
+                        shape: shape,
+                        isLight: palette.isLight,
+                        shine: viewModel.settings.glassShine,
+                        isExpanded: viewModel.isExpanded,
+                        transparency: viewModel.settings.liquidGlassTransparency
+                    )
+                } else {
+                    shape
+                        .stroke(palette.rim, lineWidth: viewModel.isExpanded ? 1.0 : 0.75)
+                        .allowsHitTesting(false)
+                }
+            }
+            .background {
+                if !isGlassTheme {
+                    NotchStaticShadowView(
+                        cornerRadius: layout.cornerRadius,
+                        concaveRadius: layout.concaveRadius,
+                        dockMode: layout.dockMode,
+                        shadowColor: .black,
+                        shadowOpacity: viewModel.isExpanded
+                            ? (palette.isLight ? 0.22 : 0.48)
+                            : (palette.isLight ? 0.12 : 0.0),
+                        shadowRadius: viewModel.isExpanded ? 14 : 6,
+                        shadowOffset: CGSize(width: 0, height: viewModel.isExpanded ? -6 : -2)
+                    )
                     .allowsHitTesting(false)
-            )
-            .shadow(
-                color: viewModel.isExpanded
-                    ? Color.black.opacity(palette.isLight ? 0.20 : 0.48)
-                    : (layout.dockMode == .floating
-                        ? Color.black.opacity(palette.isLight ? 0.16 : 0.36)
-                        : (palette.isLight ? Color.black.opacity(0.12) : .clear)),
-                radius: viewModel.isExpanded ? 14 : (layout.dockMode == .floating ? 10 : 6),
-                y: viewModel.isExpanded ? 6 : (layout.dockMode == .floating ? 4 : 2)
-            )
+                }
+            }
             .scaleEffect(layout.scale, anchor: scaleAnchor)
             .opacity(isTucked ? 0.01 : 1.0)
-            .animation(viewModel.isDraggingPanel ? nil : viewModel.springAnimation, value: layout)
             .animation(.easeInOut(duration: 0.2), value: isTucked)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: frameAlignment)
+        .animation(viewModel.isDraggingPanel ? nil : viewModel.springAnimation, value: layout)
+        .environment(\.colorScheme, palette.isLight ? .light : .dark)
         .ignoresSafeArea()
         .onChange(of: layout) { _, _ in
             viewModel.onCapsuleGeometryChanged?()

@@ -733,3 +733,264 @@ public struct WeatherSnapshot: Equatable, Sendable {
         self.updatedAt = updatedAt
     }
 }
+
+// MARK: - Proactive Weather Alerts (Rainy Today, Hot Today, High UV Today)
+
+public enum ProactiveWeatherAlertKind: String, CaseIterable, Codable, Equatable, Hashable, Sendable, Identifiable {
+    case rainyToday
+    case hotToday
+    case highUVToday
+
+    public var id: String { rawValue }
+}
+
+public enum ProactiveWeatherAlertTone: String, Codable, Equatable, Sendable {
+    case info
+    case warn
+    case danger
+}
+
+public struct ProactiveWeatherAlert: Equatable, Sendable, Identifiable {
+    public let id: String
+    public let kind: ProactiveWeatherAlertKind
+    public let title: String
+    public let subtitle: String
+    public let accentTone: ProactiveWeatherAlertTone
+    public let dateKey: String
+    public let triggeredAt: Date
+    public let isPreview: Bool
+
+    public init(
+        id: String,
+        kind: ProactiveWeatherAlertKind,
+        title: String,
+        subtitle: String,
+        accentTone: ProactiveWeatherAlertTone,
+        dateKey: String,
+        triggeredAt: Date,
+        isPreview: Bool = false
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.subtitle = subtitle
+        self.accentTone = accentTone
+        self.dateKey = dateKey
+        self.triggeredAt = triggeredAt
+        self.isPreview = isPreview
+    }
+
+    public var dedupKey: String {
+        ProactiveWeatherAlertEvaluator.dedupKey(kind: kind, dateKey: dateKey)
+    }
+
+    public static func previewSample(
+        kind: ProactiveWeatherAlertKind,
+        language: AppLanguage = .id,
+        now: Date = Date(),
+        utcOffsetSeconds: Int = TimeZone.current.secondsFromGMT()
+    ) -> ProactiveWeatherAlert {
+        ProactiveWeatherAlertEvaluator.previewSample(
+            kind: kind,
+            language: language,
+            now: now,
+            utcOffsetSeconds: utcOffsetSeconds
+        )
+    }
+}
+
+public struct ProactiveWeatherAlertThresholds: Equatable, Sendable {
+    public let rainChance: Double
+    public let rainPrecipitationMM: Double
+    public let hotTemperatureC: Double
+    public let highUVIndex: Double
+
+    public static let `default` = ProactiveWeatherAlertThresholds()
+
+    public init(
+        rainChance: Double = 0.60,
+        rainPrecipitationMM: Double = 1.0,
+        hotTemperatureC: Double = 34.0,
+        highUVIndex: Double = 8.0
+    ) {
+        self.rainChance = rainChance
+        self.rainPrecipitationMM = rainPrecipitationMM
+        self.hotTemperatureC = hotTemperatureC
+        self.highUVIndex = highUVIndex
+    }
+}
+
+public enum ProactiveWeatherAlertEvaluator {
+    public static func dedupKey(kind: ProactiveWeatherAlertKind, dateKey: String) -> String {
+        "\(kind.rawValue)|\(dateKey)"
+    }
+
+    public static func dateKey(for date: Date, utcOffsetSeconds: Int = TimeZone.current.secondsFromGMT()) -> String {
+        let tz = TimeZone(secondsFromGMT: utcOffsetSeconds) ?? .current
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = tz
+        fmt.dateFormat = "yyyy-MM-dd"
+        return fmt.string(from: date)
+    }
+
+    public static func evaluate(
+        snapshot: WeatherSnapshot,
+        alertsEnabled: Bool,
+        deliveredKeys: Set<String> = [],
+        now: Date = Date(),
+        language: AppLanguage = .id,
+        thresholds: ProactiveWeatherAlertThresholds = .default
+    ) -> [ProactiveWeatherAlert] {
+        guard alertsEnabled else { return [] }
+
+        let tz = TimeZone(secondsFromGMT: snapshot.utcOffsetSeconds) ?? .current
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = tz
+        let todayStart = cal.startOfDay(for: now)
+        let tomorrowStart = cal.date(byAdding: .day, value: 1, to: todayStart) ?? todayStart.addingTimeInterval(86_400)
+        let key = dateKey(for: now, utcOffsetSeconds: snapshot.utcOffsetSeconds)
+        let isID = language == .id
+
+        let remainingTodayHours = snapshot.hourly.filter { pt in
+            pt.date >= now.addingTimeInterval(-3600) && pt.date < tomorrowStart
+        }
+        let todayDaily = snapshot.daily.first
+
+        var alerts: [ProactiveWeatherAlert] = []
+
+        // 1. Rainy Today
+        let hasRainWindowToday = snapshot.rainWindows.contains { window in
+            window.end >= now && window.start < tomorrowStart &&
+            (window.maxChance >= thresholds.rainChance || window.peakRateMMPerHour >= thresholds.rainPrecipitationMM)
+        }
+        let hasRainHourToday = remainingTodayHours.contains { pt in
+            let chance = pt.rainChance ?? (Double(pt.precipitationProbability ?? 0) / 100.0)
+            return chance >= thresholds.rainChance || pt.precipitationMM >= thresholds.rainPrecipitationMM
+        }
+        let hasRainDailyToday = (todayDaily?.precipitationSumMM ?? 0) >= 2.5
+            && (todayDaily?.precipitationProbabilityMax ?? 0) >= Int((thresholds.rainChance * 100).rounded())
+
+        if (hasRainWindowToday || hasRainHourToday || hasRainDailyToday),
+           !deliveredKeys.contains(dedupKey(kind: .rainyToday, dateKey: key)) {
+            alerts.append(
+                ProactiveWeatherAlert(
+                    id: "proactive-rain-\(key)",
+                    kind: .rainyToday,
+                    title: isID ? "Hujan Terpantau Hari Ini" : "Rainy Today",
+                    subtitle: isID
+                        ? "Peluang hujan tinggi pada jam-jam tersisa hari ini. Siapkan payung."
+                        : "High chance of rain later today. Pack an umbrella before heading out.",
+                    accentTone: .info,
+                    dateKey: key,
+                    triggeredAt: now
+                )
+            )
+        }
+
+        // 2. Hot Today
+        let tempCandidates: [Double] = [
+            snapshot.current?.temperatureC,
+            snapshot.current?.apparentTemperatureC,
+            snapshot.current?.dailyHighC,
+            todayDaily?.tempMaxC
+        ].compactMap { $0 } + remainingTodayHours.flatMap { [$0.temperatureC, $0.apparentTemperatureC].compactMap { $0 } }
+
+        if let maxTemp = tempCandidates.max(),
+           maxTemp >= thresholds.hotTemperatureC,
+           !deliveredKeys.contains(dedupKey(kind: .hotToday, dateKey: key)) {
+            let roundedTemp = Int(maxTemp.rounded())
+            alerts.append(
+                ProactiveWeatherAlert(
+                    id: "proactive-hot-\(key)",
+                    kind: .hotToday,
+                    title: isID ? "Cuaca Panas Hari Ini (\(roundedTemp)°C)" : "Hot Today (\(roundedTemp)°C)",
+                    subtitle: isID
+                        ? "Suhu puncak mencapai \(roundedTemp)°C. Jaga hidrasi dan pilih jalur teduh."
+                        : "Peak temperature reaches \(roundedTemp)°C. Stay hydrated and stick to shade.",
+                    accentTone: .warn,
+                    dateKey: key,
+                    triggeredAt: now
+                )
+            )
+        }
+
+        // 3. High UV Today
+        let uvCandidates: [Double] = [
+            todayDaily?.uvIndexMax,
+            snapshot.current?.uvIndex
+        ].compactMap { $0 }
+
+        if let maxUV = uvCandidates.max(),
+           maxUV >= thresholds.highUVIndex,
+           !deliveredKeys.contains(dedupKey(kind: .highUVToday, dateKey: key)) {
+            let roundedUV = Int(maxUV.rounded())
+            alerts.append(
+                ProactiveWeatherAlert(
+                    id: "proactive-uv-\(key)",
+                    kind: .highUVToday,
+                    title: isID ? "Indeks UV Sangat Tinggi (\(roundedUV))" : "High UV Today (UV \(roundedUV))",
+                    subtitle: isID
+                        ? "Gunakan sunscreen atau topi saat beraktivitas di luar ruangan."
+                        : "Wear sunscreen or a hat if spending time outdoors today.",
+                    accentTone: .danger,
+                    dateKey: key,
+                    triggeredAt: now
+                )
+            )
+        }
+
+        return alerts
+    }
+
+    public static func previewSample(
+        kind: ProactiveWeatherAlertKind,
+        language: AppLanguage = .id,
+        now: Date = Date(),
+        utcOffsetSeconds: Int = TimeZone.current.secondsFromGMT()
+    ) -> ProactiveWeatherAlert {
+        let key = dateKey(for: now, utcOffsetSeconds: utcOffsetSeconds)
+        let isID = language == .id
+        switch kind {
+        case .rainyToday:
+            return ProactiveWeatherAlert(
+                id: "preview-rain-\(key)",
+                kind: .rainyToday,
+                title: isID ? "Hujan Terpantau Hari Ini" : "Rainy Today",
+                subtitle: isID
+                    ? "Preview: Peluang hujan 80% sore ini. Siapkan payung sebelum berangkat."
+                    : "Preview: 80% chance of rain this afternoon. Pack an umbrella.",
+                accentTone: .info,
+                dateKey: key,
+                triggeredAt: now,
+                isPreview: true
+            )
+        case .hotToday:
+            return ProactiveWeatherAlert(
+                id: "preview-hot-\(key)",
+                kind: .hotToday,
+                title: isID ? "Cuaca Panas Hari Ini (35°C)" : "Hot Today (35°C)",
+                subtitle: isID
+                    ? "Preview: Terasa 35°C siang ini. Jaga hidrasi saat berpindah gedung."
+                    : "Preview: Feels like 35°C midday. Stay hydrated between classes.",
+                accentTone: .warn,
+                dateKey: key,
+                triggeredAt: now,
+                isPreview: true
+            )
+        case .highUVToday:
+            return ProactiveWeatherAlert(
+                id: "preview-uv-\(key)",
+                kind: .highUVToday,
+                title: isID ? "Indeks UV Sangat Tinggi (9)" : "High UV Today (UV 9)",
+                subtitle: isID
+                    ? "Preview: Indeks UV mencapai 9. Gunakan sunscreen saat keluar ruangan."
+                    : "Preview: UV index reaches 9. Wear sunscreen if heading outdoors.",
+                accentTone: .danger,
+                dateKey: key,
+                triggeredAt: now,
+                isPreview: true
+            )
+        }
+    }
+}

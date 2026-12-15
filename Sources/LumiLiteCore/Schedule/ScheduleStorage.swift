@@ -221,6 +221,145 @@ public final class InMemoryScheduleCredentialStore: ScheduleCredentialStore, @un
     }
 }
 
+// MARK: - Schedule Diagnostics & Weekly Display State
+
+public struct ScheduleParseDiagnostics: Codable, Equatable, Sendable {
+    public let tableCount: Int
+    public let rowCount: Int
+    public let parsedSessionCount: Int
+    public let semesterLabel: String?
+    public let usedContentEndpoint: Bool
+
+    public init(
+        tableCount: Int,
+        rowCount: Int,
+        parsedSessionCount: Int,
+        semesterLabel: String? = nil,
+        usedContentEndpoint: Bool = true
+    ) {
+        self.tableCount = max(0, tableCount)
+        self.rowCount = max(0, rowCount)
+        self.parsedSessionCount = max(0, parsedSessionCount)
+        self.semesterLabel = Self.sanitizeSemesterLabel(semesterLabel)
+        self.usedContentEndpoint = usedContentEndpoint
+    }
+
+    public static func sanitizeSemesterLabel(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let collapsed = raw
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else { return nil }
+        let lower = collapsed.lowercased()
+        if lower.contains("pilih") || lower == "-" || lower == "--" {
+            return nil
+        }
+        // Strip long digit sequences (e.g. NIM/student ID) and emails
+        let noLongDigits = collapsed.replacingOccurrences(
+            of: #"\b\d{6,}\b"#,
+            with: "",
+            options: .regularExpression
+        )
+        let noEmail = noLongDigits.replacingOccurrences(
+            of: #"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#,
+            with: "",
+            options: .regularExpression
+        )
+        let cleaned = noEmail
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        return String(cleaned.prefix(48))
+    }
+}
+
+public enum ScheduleViewScope: String, CaseIterable, Equatable, Sendable {
+    case today
+    case week
+}
+
+public struct WeeklyScheduleDisplayState: Equatable, Sendable {
+    public var scope: ScheduleViewScope
+    public var selectedWeekday: Int?
+    public let todayWeekday: Int
+    public let sessions: [ClassSession]
+    public let isSynced: Bool
+    public let lastSyncedAt: Date?
+    public let campusName: String
+    public let providerName: String
+    public let semesterLabel: String?
+    public let diagnostics: ScheduleParseDiagnostics?
+
+    public init(
+        scope: ScheduleViewScope = .today,
+        selectedWeekday: Int? = nil,
+        todayWeekday: Int = Calendar.current.component(.weekday, from: Date()),
+        sessions: [ClassSession],
+        isSynced: Bool,
+        lastSyncedAt: Date? = nil,
+        campusName: String,
+        providerName: String,
+        semesterLabel: String? = nil,
+        diagnostics: ScheduleParseDiagnostics? = nil
+    ) {
+        self.scope = scope
+        self.selectedWeekday = selectedWeekday ?? (scope == .today ? todayWeekday : nil)
+        self.todayWeekday = todayWeekday
+        self.sessions = sessions
+        self.isSynced = isSynced
+        self.lastSyncedAt = lastSyncedAt
+        self.campusName = campusName
+        self.providerName = providerName
+        self.semesterLabel = ScheduleParseDiagnostics.sanitizeSemesterLabel(semesterLabel ?? diagnostics?.semesterLabel)
+        self.diagnostics = diagnostics
+    }
+
+    public var showsWeeklySwitcher: Bool { true }
+    public var showsSyncNowAction: Bool { true }
+    public var availableWeekdays: [Int] { [2, 3, 4, 5, 6, 7] }
+
+    public var filteredSessions: [ClassSession] {
+        if scope == .week && selectedWeekday == nil {
+            return sessions
+        }
+        let target = selectedWeekday ?? todayWeekday
+        return sessions.filter { $0.weekday == target }
+    }
+
+    public mutating func selectScope(_ newScope: ScheduleViewScope) {
+        scope = newScope
+        switch newScope {
+        case .today:
+            selectedWeekday = todayWeekday
+        case .week:
+            selectedWeekday = nil
+        }
+    }
+
+    public mutating func selectWeekday(_ weekday: Int?) {
+        selectedWeekday = weekday
+        scope = (weekday == nil) ? .week : .today
+    }
+
+    public func statusSummaryText(isID: Bool) -> String {
+        var parts = [campusName, providerName]
+        if let semesterLabel, !semesterLabel.isEmpty {
+            parts.append(semesterLabel)
+        } else if !isSynced {
+            parts.append(isID ? "Belum sinkron" : "Not synced")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    public func diagnosticsSummaryText(isID: Bool) -> String? {
+        guard let diagnostics else { return nil }
+        if isID {
+            return "\(diagnostics.tableCount) tabel · \(diagnostics.rowCount) baris"
+        }
+        return "\(diagnostics.tableCount) \(diagnostics.tableCount == 1 ? "table" : "tables") · \(diagnostics.rowCount) \(diagnostics.rowCount == 1 ? "row" : "rows")"
+    }
+}
+
 // MARK: - Schedule Offline JSON Cache
 
 public struct ScheduleCachePayload: Codable, Equatable, Sendable {
@@ -229,19 +368,41 @@ public struct ScheduleCachePayload: Codable, Equatable, Sendable {
     public let accountLabel: String
     public let sessions: [ClassSession]
     public let syncedAt: Date
+    public let diagnostics: ScheduleParseDiagnostics?
+
+    enum CodingKeys: String, CodingKey {
+        case campusID
+        case providerName
+        case accountLabel
+        case sessions
+        case syncedAt
+        case diagnostics
+    }
 
     public init(
         campusID: String,
         providerName: String,
         accountLabel: String,
         sessions: [ClassSession],
-        syncedAt: Date
+        syncedAt: Date,
+        diagnostics: ScheduleParseDiagnostics? = nil
     ) {
         self.campusID = campusID
         self.providerName = providerName
         self.accountLabel = accountLabel
         self.sessions = sessions
         self.syncedAt = syncedAt
+        self.diagnostics = diagnostics
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.campusID = try c.decode(String.self, forKey: .campusID)
+        self.providerName = try c.decode(String.self, forKey: .providerName)
+        self.accountLabel = try c.decode(String.self, forKey: .accountLabel)
+        self.sessions = try c.decode([ClassSession].self, forKey: .sessions)
+        self.syncedAt = try c.decode(Date.self, forKey: .syncedAt)
+        self.diagnostics = try c.decodeIfPresent(ScheduleParseDiagnostics.self, forKey: .diagnostics)
     }
 }
 
@@ -267,12 +428,16 @@ public final class ScheduleOfflineCache: Sendable {
     public func save(_ payload: ScheduleCachePayload) {
         let fm = FileManager.default
         if !fm.fileExists(atPath: directoryURL.path) {
-            try? fm.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: directoryURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } else {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directoryURL.path)
         }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         guard let data = try? encoder.encode(payload) else { return }
-        try? data.write(to: fileURL(for: payload.campusID), options: [.atomic])
+        let target = fileURL(for: payload.campusID)
+        try? data.write(to: target, options: [.atomic])
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
     }
 
     public func load(for campusID: String) -> ScheduleCachePayload? {

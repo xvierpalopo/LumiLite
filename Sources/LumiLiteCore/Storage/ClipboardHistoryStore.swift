@@ -29,7 +29,7 @@ public final class ClipboardHistoryStore {
     ]
 
     private static let secretPrefixes: [String] = [
-        "sk-", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxa-", "xoxp-", "AKIA", "eyJ", "AIza"
+        "sk-", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxa-", "xoxp-", "AKIA", "eyJ", "AIza", "sb_secret_", "sbp_"
     ]
 
     public private(set) var entries: [ClipboardEntry] = []

@@ -60,7 +60,7 @@ public struct SettingsTabView: View {
                         }
                     }
 
-                    if matches("appearance theme dark light glass gradient auto accent colour color music shine grain tampilan tema warna") {
+                    if matches("appearance theme dark light glass gradient auto accent colour color music shine grain transparency opacity transparansi bening kejernihan tampilan tema warna") {
                         accordionSection("Appearance", subtitle: "Theme and accent colour") {
                             appearanceContent
                         }
@@ -72,7 +72,7 @@ public struct SettingsTabView: View {
                         }
                     }
 
-                    if matches("resting pill idle clock lyrics weather deadline equalizer bars wave pulse text size lyric timing offset position reset pil lirik hover peek marquee scroll notch") {
+                    if matches("resting pill idle clock lyrics weather deadline equalizer bars wave pulse text size lyric timing offset position reset pil lirik hover peek marquee scroll notch dwell delay") {
                         accordionSection("Resting pill", subtitle: "What it shows, its equalizer and where it sits") {
                             restingPillContent
                         }
@@ -138,10 +138,10 @@ public struct SettingsTabView: View {
                             Text(viewModel.settings.language == .id ? "Keluar dari Lumi" : "Leave Lumi")
                         }
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(ThemePalette.danger)
+                        .foregroundStyle(palette.dangerColor)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
-                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(ThemePalette.danger.opacity(0.12)))
+                        .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.dangerColor.opacity(0.12)))
                     }
                     .buttonStyle(.plain)
                 }
@@ -183,10 +183,10 @@ public struct SettingsTabView: View {
                             if campus.isBeta {
                                 Text("Beta")
                                     .font(.system(size: 8.5, weight: .bold))
-                                    .foregroundStyle(ThemePalette.warn)
+                                    .foregroundStyle(palette.warnColor)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1.5)
-                                    .background(Capsule().fill(ThemePalette.warn.opacity(0.18)))
+                                    .background(Capsule().fill(palette.warnColor.opacity(0.18)))
                             }
                         }
 
@@ -310,7 +310,7 @@ public struct SettingsTabView: View {
                 HStack(spacing: 7) {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 11.5))
-                        .foregroundStyle(ThemePalette.charge)
+                        .foregroundStyle(palette.chargeColor)
                     Text(notice)
                         .font(.system(size: 10.5, weight: .medium))
                         .foregroundStyle(palette.foreground)
@@ -376,10 +376,10 @@ public struct SettingsTabView: View {
                                             if targetCampus.isBeta {
                                                 Text("Beta")
                                                     .font(.system(size: 8, weight: .bold))
-                                                    .foregroundStyle(ThemePalette.warn)
+                                                    .foregroundStyle(palette.warnColor)
                                                     .padding(.horizontal, 4)
                                                     .padding(.vertical, 1)
-                                                    .background(Capsule().fill(ThemePalette.warn.opacity(0.18)))
+                                                    .background(Capsule().fill(palette.warnColor.opacity(0.18)))
                                             }
                                         }
                                         Text(targetCampus == .ui
@@ -462,15 +462,54 @@ public struct SettingsTabView: View {
             }
 
             if viewModel.settings.theme == .glass {
-                segmentedRow("Glass style", items: GlassTint.allCases, selected: viewModel.settings.glassTint, label: \.label) {
+                segmentedRow(
+                    viewModel.settings.language == .id ? "Gaya Liquid Glass" : "Liquid Glass style",
+                    items: GlassTint.allCases,
+                    selected: viewModel.settings.glassTint,
+                    label: \.label
+                ) {
                     viewModel.settings.glassTint = $0
                 }
-                // Displayed inverted 0%..100% transparency (0.80 => 60% transparency) per §2.1
-                let transparencyPct = Int((((0.95 - viewModel.settings.glassOpacity) / 0.25) * 100).rounded())
-                sliderRow("Transparency", value: Binding(
-                    get: { viewModel.settings.glassOpacity },
-                    set: { viewModel.settings.glassOpacity = $0 }
-                ), range: 0.70...0.95, step: 0.01, trailing: "\(max(0, min(100, transparencyPct)))%")
+                let clampedTransparency = LumiSettings.clampedLiquidGlassTransparency(viewModel.settings.liquidGlassTransparency)
+                let transparencyPct = Int((clampedTransparency * 100).rounded())
+                sliderRow(
+                    viewModel.settings.language == .id ? "Transparansi" : "Transparency",
+                    value: Binding(
+                        get: { LumiSettings.clampedLiquidGlassTransparency(viewModel.settings.liquidGlassTransparency) },
+                        set: { viewModel.settings.liquidGlassTransparency = LumiSettings.clampedLiquidGlassTransparency($0) }
+                    ),
+                    range: LumiSettings.minLiquidGlassTransparency...LumiSettings.maxLiquidGlassTransparency,
+                    step: 0.01,
+                    trailing: "\(transparencyPct)%"
+                )
+
+                HStack(spacing: 4) {
+                    Text(viewModel.settings.language == .id ? "Kejernihan" : "Clarity")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(palette.text2)
+                    Spacer()
+                    let isID = viewModel.settings.language == .id
+                    pillChoice(isID ? "Buram" : "Frosted", selected: abs(clampedTransparency - 0.25) < 0.02) {
+                        viewModel.settingsStore.setLiquidGlassTransparency(0.25)
+                    }
+                    pillChoice(isID ? "Bening" : "Clear", selected: abs(clampedTransparency - LumiSettings.defaultLiquidGlassTransparency) < 0.02) {
+                        viewModel.settingsStore.setLiquidGlassTransparency(LumiSettings.defaultLiquidGlassTransparency)
+                    }
+                    pillChoice(isID ? "Kristal" : "Crystal", selected: abs(clampedTransparency - 0.82) < 0.02) {
+                        viewModel.settingsStore.setLiquidGlassTransparency(0.82)
+                    }
+                    if abs(clampedTransparency - LumiSettings.defaultLiquidGlassTransparency) >= 0.02 {
+                        Button("Reset") {
+                            viewModel.settingsStore.resetLiquidGlassTransparency()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(palette.text2)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(palette.raised))
+                    }
+                }
 
                 segmentedRow("Glass colour", items: GlassColorMode.allCases, selected: viewModel.settings.glassColor, label: \.label) {
                     viewModel.settings.glassColor = $0
@@ -586,6 +625,19 @@ public struct SettingsTabView: View {
                 )
             )
 
+            if viewModel.settings.hoverPeek {
+                sliderRow(
+                    viewModel.settings.language == .id ? "Jeda hover" : "Hover dwell delay",
+                    value: Binding(
+                        get: { viewModel.settings.hoverDwellDelay },
+                        set: { viewModel.settings.hoverDwellDelay = $0 }
+                    ),
+                    range: NotchHoverPolicy.minDwellDelay...NotchHoverPolicy.maxDwellDelay,
+                    step: 0.05,
+                    trailing: String(format: "%.2fs", viewModel.settings.hoverDwellDelay)
+                )
+            }
+
             toggleRow(
                 viewModel.settings.language == .id ? "Geser lirik panjang (Marquee)" : "Scroll long lyrics (Marquee)",
                 isOn: Binding(
@@ -598,6 +650,12 @@ public struct SettingsTabView: View {
                 Text(viewModel.settings.language == .id ? "Posisi" : "Position")
                     .font(.system(size: 11.5))
                     .foregroundStyle(palette.text2)
+                Text(dockEdgeLabel(viewModel.settings.resolvedDockEdge, isID: viewModel.settings.language == .id))
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(palette.text3)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(palette.raised))
                 Spacer()
                 Button(viewModel.settings.language == .id ? "Reset posisi ke Notch" : "Reset to Notch") {
                     viewModel.resetPositionToNotch()
@@ -744,13 +802,17 @@ public struct SettingsTabView: View {
                         .foregroundStyle(palette.text3)
 
                     LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 4) {
-                        ForEach(group.pages) { page in
+                        ForEach(group.dockPages) { page in
                             let visible = viewModel.settings.isPageVisible(page)
+                            let label: String = (group == .campus)
+                                ? (viewModel.settings.language == .id ? "Akademik (Jadwal & Tugas)" : "Academic (Schedule & Tasks)")
+                                : page.title(language: viewModel.settings.language)
+                            let symbol = (group == .campus) ? group.symbolName : page.symbolName
                             HStack(spacing: 5) {
-                                Image(systemName: page.symbolName)
+                                Image(systemName: symbol)
                                     .font(.system(size: 10.5))
                                     .foregroundStyle(visible ? palette.accent : palette.text3)
-                                Text(page.title(language: viewModel.settings.language))
+                                Text(label)
                                     .font(.system(size: 11.5))
                                     .foregroundStyle(palette.foreground)
                                 Spacer()
@@ -1071,6 +1133,15 @@ public struct SettingsTabView: View {
             .controlSize(.small)
             .fixedSize()
             .padding(.leading, 2)
+        }
+    }
+
+    private func dockEdgeLabel(_ edge: NotchDockEdge, isID: Bool) -> String {
+        switch edge {
+        case .top: return isID ? "Atas" : "Top"
+        case .bottom: return isID ? "Bawah" : "Bottom"
+        case .left: return isID ? "Kiri" : "Left"
+        case .right: return isID ? "Kanan" : "Right"
         }
     }
 

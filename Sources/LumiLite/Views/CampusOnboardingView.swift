@@ -111,10 +111,10 @@ public struct CampusOnboardingView: View {
                     if campus.isBeta {
                         Text("Beta")
                             .font(.system(size: 8.5, weight: .bold))
-                            .foregroundStyle(ThemePalette.warn)
+                            .foregroundStyle(palette.warnColor)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1.5)
-                            .background(Capsule().fill(ThemePalette.warn.opacity(0.18)))
+                            .background(Capsule().fill(palette.warnColor.opacity(0.18)))
                     }
 
                     Spacer(minLength: 0)

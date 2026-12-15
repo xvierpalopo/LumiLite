@@ -148,6 +148,33 @@ public final class SixITBScheduleProvider: ScheduleProvider, CampusIdentifiable 
         }
     }
 
+    public func applyCapturedSessionCookie(_ cookieValue: String) async throws -> [ClassSession] {
+        guard Self.isValidCookieValue(cookieValue) else {
+            throw SixScheduleError.missingSessionCookie
+        }
+        isSyncing = true
+        connectionState = .connecting
+        lastError = nil
+        defer { isSyncing = false }
+
+        do {
+            let stored = SixStoredSession(
+                khongguanCookie: cookieValue,
+                nim: nil,
+                accountLabel: "SIX ITB",
+                savedAt: referenceDateProvider()
+            )
+            if let encoded = try? JSONEncoder().encode(stored) {
+                try credentialStore.save(encoded, service: Self.keychainService, account: Self.keychainAccount)
+            }
+            return try await fetchScheduleWithCookie(cookieValue)
+        } catch {
+            lastError = error.localizedDescription
+            connectionState = .error(error.localizedDescription)
+            throw error
+        }
+    }
+
     public func disconnect() async {
         syncEngine.cancel()
         try? credentialStore.delete(service: Self.keychainService, account: Self.keychainAccount)

@@ -56,12 +56,15 @@ public final class Emas3OfflineCache: Sendable {
     public func save(_ payload: Emas3CachePayload) {
         let fm = FileManager.default
         if !fm.fileExists(atPath: directoryURL.path) {
-            try? fm.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: directoryURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } else {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directoryURL.path)
         }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         guard let data = try? encoder.encode(payload) else { return }
         try? data.write(to: fileURL, options: [.atomic])
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
     }
 
     public func load() -> Emas3CachePayload? {
@@ -156,13 +159,18 @@ public final class Emas3UIProvider: LMSProvider {
             allowedHosts.insert(customHost)
         }
 
+        let targetHost = baseURL.host?.lowercased() ?? "emas3.ui.ac.id"
         let ajaxInterceptor = EphemeralWebSyncEngine.fetchXHRInterceptorScript(
             urlPatterns: [
                 #"lib\/ajax\/service\.php.*core_calendar_get_action_events"#,
                 #"lib\/ajax\/service\.php"#
-            ]
+            ],
+            allowedHosts: [targetHost]
         )
-        let domReporter = EphemeralWebSyncEngine.domHTMLReporterScript(urlPathContains: "/my")
+        let domReporter = EphemeralWebSyncEngine.domHTMLReporterScript(
+            urlPathContains: "/my",
+            allowedHosts: [targetHost]
+        )
 
         return EphemeralWebSyncRequest(
             title: "Sign in to EMAS 3 UI (SSO UI)",
@@ -300,6 +308,35 @@ public final class Emas3UIProvider: LMSProvider {
             connectionState = .error(error.localizedDescription)
             throw error
         }
+    }
+
+    public func applyEphemeralSSOSync(
+        deadlines parsed: [AcademicDeadline],
+        accountLabel: String,
+        fullName: String? = nil,
+        syncedAt: Date = Date()
+    ) {
+        let namespaced = Self.namespaceDeadlines(parsed)
+        deadlines = namespaced
+        accountFullName = fullName ?? accountFullName
+        lastSyncedAt = syncedAt
+        lastError = nil
+        lastErrorSuggestsSecurityKey = false
+        lastErrorSuggestsWebSyncFallback = false
+        activeAuthMode = .ephemeralWebView
+        connectionState = .connected(accountLabel: accountLabel)
+
+        cache.save(
+            Emas3CachePayload(
+                sourceID: Self.keychainNamespace,
+                accountLabel: accountLabel,
+                fullName: fullName,
+                authMode: .ephemeralWebView,
+                deadlines: namespaced,
+                syncedAt: syncedAt
+            )
+        )
+        onDeadlinesUpdated?(namespaced)
     }
 
     public func disconnect() async {

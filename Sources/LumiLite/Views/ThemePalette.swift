@@ -36,11 +36,42 @@ public struct ThemePalette: Equatable {
     public let rim: Color
     public let accent: Color
     public let onAccent: Color
+    public let mascotEyeInkHex: String
 
     public static let charge = Color(hex: "#4ade80")
     public static let warn = Color(hex: "#fbbf24")
     public static let danger = Color(hex: "#f87171")
     public static let info = Color(hex: "#60a5fa")
+
+    public var chargeColor: Color { isLight ? Color(hex: "#15803d") : Self.charge }
+    public var warnColor: Color { isLight ? Color(hex: "#b45309") : Self.warn }
+    public var dangerColor: Color { isLight ? Color(hex: "#dc2626") : Self.danger }
+    public var infoColor: Color { isLight ? Color(hex: "#1d4ed8") : Self.info }
+    public var legibleAccent: Color { legibleColor(accent) }
+
+    /// Ensures accent/equalizer colors remain crisp and legible on Light & Liquid Glass Light surfaces.
+    public func legibleColor(_ color: Color) -> Color {
+        guard isLight else { return color }
+        guard let ns = NSColor(color).usingColorSpace(.sRGB) else { return color }
+        let rgb = RGBColorComponents(r: Double(ns.redComponent), g: Double(ns.greenComponent), b: Double(ns.blueComponent))
+        if rgb.luminance <= 0.42 { return color }
+        let maxC = max(rgb.r, rgb.g, rgb.b)
+        let minC = min(rgb.r, rgb.g, rgb.b)
+        if (maxC - minC) < 0.14 {
+            return foreground
+        }
+        let sub = 0.75 * minC
+        let dr = max(0.0, rgb.r - sub)
+        let dg = max(0.0, rgb.g - sub)
+        let db = max(0.0, rgb.b - sub)
+        let deepLum = RGBColorComponents(r: dr, g: dg, b: db).luminance
+        let scale = min(1.0, 0.34 / max(deepLum, 0.01))
+        return Color(
+            red: min(max(dr * scale, 0), 1),
+            green: min(max(dg * scale, 0), 1),
+            blue: min(max(db * scale, 0), 1)
+        )
+    }
 
     public static func resolve(
         settings: LumiSettings,
@@ -67,17 +98,59 @@ public struct ThemePalette: Equatable {
             isLightInk = baseLum > 0.42
         }
 
+        let accentLum = RGBColorComponents.fromHex(accent.hexString).luminance
+        let onAccentColor: Color = accentLum > 0.50 ? .black : .white
+
+        if settings.theme == .glass {
+            let spec = LiquidGlassSurfaceSpec.resolve(
+                isLight: isLightInk,
+                liquidGlassTransparency: settings.liquidGlassTransparency,
+                glassShine: settings.glassShine,
+                hasCustomTint: settings.glassColor != .none,
+                isNativeGlassAvailable: LiquidGlassBackdropView.isNativeLiquidGlassAvailable,
+                isExpanded: false
+            )
+            if isLightInk {
+                return ThemePalette(
+                    isLight: true,
+                    foreground: Color(hex: "#0d0f14"),
+                    text2: Color(hex: "#1f2937"),
+                    text3: Color(hex: "#374151"),
+                    raised: Color.white.opacity(0.46),
+                    pressed: Color(hex: "#111318").opacity(0.14),
+                    rim: Color(hex: "#111318").opacity(0.20),
+                    accent: accent,
+                    onAccent: onAccentColor,
+                    mascotEyeInkHex: "#0d0f14"
+                )
+            } else {
+                return ThemePalette(
+                    isLight: false,
+                    foreground: .white,
+                    text2: Color.white.opacity(spec.text2Alpha),
+                    text3: Color.white.opacity(spec.text3Alpha),
+                    raised: Color.white.opacity(0.11),
+                    pressed: Color.white.opacity(0.18),
+                    rim: Color.white.opacity(0.20),
+                    accent: accent,
+                    onAccent: onAccentColor,
+                    mascotEyeInkHex: "#ffffff"
+                )
+            }
+        }
+
         if isLightInk {
             return ThemePalette(
                 isLight: true,
-                foreground: Color(hex: "#17171c"),
-                text2: Color(hex: "#17171c").opacity(0.64),
-                text3: Color(hex: "#17171c").opacity(0.42),
-                raised: Color.black.opacity(0.06),
-                pressed: Color.black.opacity(0.11),
-                rim: Color.black.opacity(0.10),
+                foreground: Color(hex: "#111318"),
+                text2: Color(hex: "#374151"),
+                text3: Color(hex: "#4b5563"),
+                raised: Color.black.opacity(0.065),
+                pressed: Color.black.opacity(0.13),
+                rim: Color.black.opacity(0.18),
                 accent: accent,
-                onAccent: .black
+                onAccent: onAccentColor,
+                mascotEyeInkHex: "#111318"
             )
         } else {
             return ThemePalette(
@@ -89,7 +162,8 @@ public struct ThemePalette: Equatable {
                 pressed: Color.white.opacity(0.12),
                 rim: Color.white.opacity(0.13),
                 accent: accent,
-                onAccent: .black
+                onAccent: onAccentColor,
+                mascotEyeInkHex: "#ffffff"
             )
         }
     }
@@ -112,6 +186,8 @@ public struct NotchSurfaceBackground: View {
     let settings: LumiSettings
     let palette: ThemePalette
     let isExpanded: Bool
+    var cornerRadius: CGFloat = 13
+    var dockMode: NotchDockMode = .topDocked
 
     public var body: some View {
         ZStack {
@@ -149,31 +225,57 @@ public struct NotchSurfaceBackground: View {
     }
 
     private var glassSurface: some View {
-        let baseTint: Color = palette.isLight ? Color(hex: "#f8f8fc") : Color(hex: "#1c1e26")
-        let tintOverlay: Color = {
+        let tintColor: Color? = {
             switch settings.glassColor {
-            case .none: return .clear
-            case .accent: return palette.accent.opacity(0.28)
-            case .custom: return Color(hex: settings.glassCustomHex).opacity(0.28)
+            case .none: return nil
+            case .accent: return palette.accent
+            case .custom: return Color(hex: settings.glassCustomHex)
             }
         }()
 
+        let spec = LiquidGlassSurfaceSpec.resolve(
+            isLight: palette.isLight,
+            liquidGlassTransparency: settings.liquidGlassTransparency,
+            glassShine: settings.glassShine,
+            hasCustomTint: tintColor != nil,
+            isNativeGlassAvailable: false,
+            isExpanded: isExpanded
+        )
+
+        let baseVeil = palette.isLight
+            ? Color(red: 0.96, green: 0.97, blue: 0.995)
+            : Color(red: 0.03, green: 0.04, blue: 0.07)
+
+        let normalizedT = (spec.clampedTransparency - LumiSettings.minLiquidGlassTransparency)
+            / (LumiSettings.maxLiquidGlassTransparency - LumiSettings.minLiquidGlassTransparency)
+        let lightFrostedScrimAlpha = (isExpanded ? 0.52 : 0.46) + (1.0 - normalizedT) * 0.20
+        let effectiveVeilAlpha = palette.isLight ? max(spec.veilAlpha, lightFrostedScrimAlpha) : spec.veilAlpha
+
         return ZStack {
-            VisualEffectBackground(material: .hudWindow, blendingMode: .behindWindow)
-            baseTint.opacity(min(max(settings.glassOpacity, 0.70), 0.95))
-            tintOverlay
-            if settings.glassShine > 0.01 {
+            LiquidGlassBackdropView(
+                isLight: palette.isLight,
+                usesClearFallbackMaterial: spec.usesClearFallbackMaterial,
+                fallbackBackdropAlpha: CGFloat(spec.fallbackBackdropAlpha)
+            )
+
+            baseVeil.opacity(effectiveVeilAlpha)
+
+            (tintColor ?? .clear).opacity(tintColor != nil ? spec.customTintAlpha : 0)
+
+            VStack(spacing: 0) {
                 LinearGradient(
                     colors: [
-                        Color.white.opacity(0.22 * settings.glassShine),
-                        Color.white.opacity(0.03 * settings.glassShine),
+                        Color.white,
                         .clear
                     ],
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                .allowsHitTesting(false)
+                .frame(height: 16)
+                Spacer(minLength: 0)
             }
+            .opacity(spec.topEdgeGlintAlpha)
+            .allowsHitTesting(false)
         }
     }
 
@@ -214,5 +316,63 @@ public struct NotchSurfaceBackground: View {
                 .blendMode(.overlay)
             }
         }
+    }
+}
+
+
+/// 1 pt directional specular rim light for Liquid Glass (bright at top-leading, soft at bottom-trailing).
+public struct LiquidGlassRimOverlay: View {
+    public let shape: NotchCapsuleShape
+    public let isLight: Bool
+    public let shine: Double
+    public let isExpanded: Bool
+    public let transparency: Double
+
+    public init(
+        shape: NotchCapsuleShape,
+        isLight: Bool,
+        shine: Double,
+        isExpanded: Bool,
+        transparency: Double = LumiSettings.defaultLiquidGlassTransparency
+    ) {
+        self.shape = shape
+        self.isLight = isLight
+        self.shine = shine
+        self.isExpanded = isExpanded
+        self.transparency = transparency
+    }
+
+    public var body: some View {
+        let spec = LiquidGlassSurfaceSpec.resolve(
+            isLight: isLight,
+            liquidGlassTransparency: transparency,
+            glassShine: shine,
+            hasCustomTint: false,
+            isNativeGlassAvailable: true,
+            isExpanded: isExpanded
+        )
+
+        let stops: [Gradient.Stop] = isLight
+            ? [
+                .init(color: Color.white.opacity(spec.rimTopAlpha), location: 0.0),
+                .init(color: Color(hex: "#111318").opacity(0.14), location: 0.45),
+                .init(color: Color(hex: "#111318").opacity(0.22), location: 1.0)
+            ]
+            : [
+                .init(color: Color.white.opacity(spec.rimTopAlpha), location: 0.0),
+                .init(color: Color.white.opacity(spec.rimMidAlpha), location: 0.45),
+                .init(color: Color.white.opacity(spec.rimBottomAlpha), location: 1.0)
+            ]
+
+        shape
+            .stroke(
+                LinearGradient(
+                    stops: stops,
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                lineWidth: isExpanded ? 1.0 : 0.85
+            )
+            .allowsHitTesting(false)
     }
 }

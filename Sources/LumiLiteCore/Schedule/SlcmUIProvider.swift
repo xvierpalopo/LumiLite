@@ -62,7 +62,8 @@ public final class SlcmUIProvider: ScheduleProvider, CampusIdentifiable {
             urlPatterns: [
                 #"\/course-plan\/me\/schedule(?:[?#]|$)"#,
                 #"\/course-plan\/me\/classes(?:[?#]|$)"#
-            ]
+            ],
+            allowedHosts: ["slcm.ui.ac.id"]
         )
         return EphemeralWebSyncRequest(
             title: "Sync SLCM Schedule (SSO UI)",
@@ -142,6 +143,34 @@ public final class SlcmUIProvider: ScheduleProvider, CampusIdentifiable {
             connectionState = cachedSessions.isEmpty ? .error(error.localizedDescription) : .connected(accountLabel: "SSO UI (Offline)")
             throw error
         }
+    }
+
+    public func applySyncedSessions(
+        _ sessions: [ClassSession],
+        cookies: [CapturedCookie] = [],
+        accountLabel: String = "SSO UI",
+        syncedAt: Date = Date()
+    ) {
+        if !cookies.isEmpty,
+           let encoded = try? JSONEncoder().encode(
+               SlcmStoredSession(accountLabel: accountLabel, cookies: cookies, savedAt: syncedAt)
+           ) {
+            try? credentialStore.save(encoded, service: Self.keychainService, account: Self.keychainAccount)
+        }
+
+        cachedSessions = sessions
+        lastSyncedAt = syncedAt
+        lastError = nil
+        connectionState = .connected(accountLabel: accountLabel)
+        cache.save(
+            ScheduleCachePayload(
+                campusID: campusID,
+                providerName: providerName,
+                accountLabel: accountLabel,
+                sessions: sessions,
+                syncedAt: syncedAt
+            )
+        )
     }
 
     // MARK: - Pure Parser (Unit-Testable)

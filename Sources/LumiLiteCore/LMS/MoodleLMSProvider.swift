@@ -58,6 +58,11 @@ public enum LMSDeadlineAlertEvaluator {
     }
 }
 
+public enum MoodleSessionAuthMode: String, Codable, Equatable, Sendable {
+    case restToken
+    case ephemeralWebView
+}
+
 @MainActor
 @Observable
 open class MoodleLMSProvider: LMSProvider {
@@ -73,12 +78,14 @@ open class MoodleLMSProvider: LMSProvider {
     public private(set) var isSyncing: Bool = false
     public private(set) var lastError: String? = nil
     public private(set) var lastErrorSuggestsSecurityKey: Bool = false
+    public private(set) var activeAuthMode: MoodleSessionAuthMode? = nil
 
     public var onDeadlinesUpdated: (([AcademicDeadline]) -> Void)?
 
     private let client: MoodleRESTClient
     private let tokenStore: any LMSTokenStore
     private let cache: LMSOfflineCache
+    private let syncEngine: (any EphemeralWebSyncRunning)?
 
     private var syncTimer: Timer?
     private var sleepObserver: NSObjectProtocol?
@@ -94,13 +101,15 @@ open class MoodleLMSProvider: LMSProvider {
         baseURL: URL,
         tokenStore: any LMSTokenStore = KeychainLMSTokenStore(),
         cache: LMSOfflineCache = LMSOfflineCache(),
-        transport: any URLDataTransport = URLSession.shared
+        transport: any URLDataTransport = URLSession.shared,
+        syncEngine: (any EphemeralWebSyncRunning)? = nil
     ) {
         self.campus = campus
         self.baseURL = baseURL
         self.tokenStore = tokenStore
         self.cache = cache
         self.client = MoodleRESTClient(baseURL: baseURL, campus: campus, transport: transport)
+        self.syncEngine = syncEngine
 
         restoreOfflineState()
     }
@@ -171,8 +180,83 @@ open class MoodleLMSProvider: LMSProvider {
         }
     }
 
+    public func connectWithSSOWebSync(now: Date = Date()) async throws {
+        connectionState = .connecting
+        isSyncing = true
+        lastError = nil
+        lastErrorSuggestsSecurityKey = false
+        defer { isSyncing = false }
+
+        do {
+            let engine = syncEngine ?? EphemeralWebSyncEngine()
+            let source: MoodleDashboardAJAXSource = (campus == .ugm) ? .elokUGM : .sceleUI
+            let script = MoodleDashboardAJAXHelper.makeDashboardAJAXScript(allowedHosts: [baseURL.host ?? source.host])
+            let request = EphemeralWebSyncRequest(
+                title: "Sign in to \(source.displayName)",
+                startURL: baseURL.appendingPathComponent("my/"),
+                allowedHosts: source.ssoAllowedHosts,
+                userScripts: [
+                    EphemeralUserScript(source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
+                ],
+                cookiesTargetURL: baseURL,
+                completionHostSuffixes: [baseURL.host ?? source.host],
+                requiredPayloadKeys: [MoodleDashboardAJAXHelper.ajaxPayloadKey],
+                capturePageHTMLOnCompletion: true,
+                timeout: 300
+            )
+            let result = try await engine.run(request: request)
+            let parsed = try MoodleDashboardAJAXHelper.parseDashboardCapture(
+                ajaxPayloads: Array(result.interceptedPayloads.values),
+                fallbackHTML: result.pageHTML,
+                campus: campus,
+                baseURL: baseURL,
+                idPrefix: source.deadlineIDPrefix,
+                now: now
+            )
+            let displayName = MoodleDashboardAJAXHelper.extractDisplayName(from: result.pageHTML)
+            let label = displayName ?? (campus == .ugm ? "SSO UGM" : "SSO UI")
+            applyEphemeralSSOSync(
+                deadlines: parsed.deadlines,
+                accountLabel: label,
+                fullName: displayName,
+                syncedAt: now
+            )
+        } catch {
+            lastError = error.localizedDescription
+            connectionState = .error(error.localizedDescription)
+            throw error
+        }
+    }
+
+    public func applyEphemeralSSOSync(
+        deadlines: [AcademicDeadline],
+        accountLabel: String,
+        fullName: String? = nil,
+        syncedAt: Date = Date()
+    ) {
+        self.deadlines = deadlines
+        self.accountFullName = fullName ?? self.accountFullName
+        self.lastSyncedAt = syncedAt
+        self.lastError = nil
+        self.lastErrorSuggestsSecurityKey = false
+        self.activeAuthMode = .ephemeralWebView
+        self.connectionState = .connected(accountLabel: accountLabel)
+        cache.save(
+            LMSCachePayload(
+                campus: campus,
+                accountLabel: accountLabel,
+                fullName: fullName,
+                deadlines: deadlines,
+                syncedAt: syncedAt,
+                isEphemeralSSOSync: true
+            )
+        )
+        onDeadlinesUpdated?(deadlines)
+    }
+
     public func disconnect() async {
         stopBackgroundSync()
+        syncEngine?.cancel()
         try? tokenStore.delete(for: campus)
         cache.clear(for: campus)
         deadlines = []
@@ -180,6 +264,7 @@ open class MoodleLMSProvider: LMSProvider {
         lastSyncedAt = nil
         lastError = nil
         lastErrorSuggestsSecurityKey = false
+        activeAuthMode = nil
         connectionState = .disconnected
         onDeadlinesUpdated?([])
     }
@@ -246,7 +331,7 @@ open class MoodleLMSProvider: LMSProvider {
     }
 
     public func syncIfConnected(force: Bool = false) async {
-        guard isConnected, !isSyncing else { return }
+        guard isConnected, activeAuthMode != .ephemeralWebView, !isSyncing else { return }
         if !force, let lastSyncedAt, Date().timeIntervalSince(lastSyncedAt) < minAutoSyncAge {
             return
         }
@@ -318,12 +403,14 @@ open class MoodleLMSProvider: LMSProvider {
         )
         try tokenStore.save(creds, for: campus)
         self.accountFullName = info.fullName
+        self.activeAuthMode = .restToken
         self.connectionState = .connected(accountLabel: label)
         _ = try await fetchDeadlines()
     }
 
     private func restoreOfflineState() {
-        if let cached = cache.load(for: campus) {
+        let cached = cache.load(for: campus)
+        if let cached {
             self.deadlines = cached.deadlines
             self.lastSyncedAt = cached.syncedAt
             self.accountFullName = cached.fullName
@@ -331,8 +418,13 @@ open class MoodleLMSProvider: LMSProvider {
 
         if let stored = try? tokenStore.load(for: campus), !stored.token.isEmpty {
             self.accountFullName = stored.fullName ?? self.accountFullName
+            self.activeAuthMode = .restToken
             self.connectionState = .connected(accountLabel: stored.accountLabel)
+        } else if let cached, cached.isEphemeralSSOSync {
+            self.activeAuthMode = .ephemeralWebView
+            self.connectionState = .connected(accountLabel: cached.accountLabel)
         } else {
+            self.activeAuthMode = nil
             self.connectionState = .disconnected
         }
     }
@@ -361,14 +453,16 @@ public final class SceleUIProvider: MoodleLMSProvider {
     public init(
         tokenStore: any LMSTokenStore = KeychainLMSTokenStore(),
         cache: LMSOfflineCache = LMSOfflineCache(),
-        transport: any URLDataTransport = URLSession.shared
+        transport: any URLDataTransport = URLSession.shared,
+        syncEngine: (any EphemeralWebSyncRunning)? = nil
     ) {
         super.init(
             campus: .ui,
             baseURL: Self.defaultBaseURL,
             tokenStore: tokenStore,
             cache: cache,
-            transport: transport
+            transport: transport,
+            syncEngine: syncEngine
         )
     }
 }
@@ -379,14 +473,16 @@ public final class ElokUGMProvider: MoodleLMSProvider {
     public init(
         tokenStore: any LMSTokenStore = KeychainLMSTokenStore(),
         cache: LMSOfflineCache = LMSOfflineCache(),
-        transport: any URLDataTransport = URLSession.shared
+        transport: any URLDataTransport = URLSession.shared,
+        syncEngine: (any EphemeralWebSyncRunning)? = nil
     ) {
         super.init(
             campus: .ugm,
             baseURL: Self.defaultBaseURL,
             tokenStore: tokenStore,
             cache: cache,
-            transport: transport
+            transport: transport,
+            syncEngine: syncEngine
         )
     }
 }

@@ -43,9 +43,16 @@ public struct LumiPixelMascotView: View {
     public let cursorOffset: CGPoint
     public let isCalm: Bool
     public let autoResetAfter: TimeInterval?
+    public let enableIdleMicroAnimation: Bool
+    public let isCursorHovering: Bool
+    public let showPillHalo: Bool
+    public let isLightSurface: Bool?
+    public let lightSurfaceInkHex: String
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var localController: LumiMascotPlaybackController
     private let externalController: LumiMascotPlaybackController?
+    private let externalIdleMicroAnimator: LumiIdleEyeMicroAnimator?
 
     public init(
         look: LumiLook,
@@ -57,7 +64,13 @@ public struct LumiPixelMascotView: View {
         cursorOffset: CGPoint = .zero,
         isCalm: Bool = false,
         autoResetAfter: TimeInterval? = nil,
-        controller: LumiMascotPlaybackController? = nil
+        controller: LumiMascotPlaybackController? = nil,
+        enableIdleMicroAnimation: Bool = false,
+        isCursorHovering: Bool = false,
+        idleMicroAnimator: LumiIdleEyeMicroAnimator? = nil,
+        showPillHalo: Bool = true,
+        isLightSurface: Bool? = nil,
+        lightSurfaceInkHex: String = LumiPixelRenderer.lightSurfaceEyeInkHex
     ) {
         self.look = look
         self.height = height
@@ -69,6 +82,12 @@ public struct LumiPixelMascotView: View {
         self.isCalm = isCalm
         self.autoResetAfter = autoResetAfter
         self.externalController = controller
+        self.enableIdleMicroAnimation = enableIdleMicroAnimation
+        self.isCursorHovering = isCursorHovering
+        self.externalIdleMicroAnimator = idleMicroAnimator
+        self.showPillHalo = showPillHalo
+        self.isLightSurface = isLightSurface
+        self.lightSurfaceInkHex = lightSurfaceInkHex
         self._localController = State(initialValue: LumiMascotPlaybackController(isCalm: isCalm))
     }
 
@@ -79,58 +98,83 @@ public struct LumiPixelMascotView: View {
     public var body: some View {
         let controller = activeController
         let _ = controller.frameVersion
+        let _ = externalIdleMicroAnimator?.frameVersion
+        let rawMicroOverride = externalIdleMicroAnimator?.currentOverride ?? .none
         let viewCells: CGFloat = bodyMode ? LumiPixelRenderer.bodyViewCells : LumiPixelRenderer.pillViewCells
         let aspect: CGFloat = bodyMode ? LumiPixelRenderer.bodyAspect : LumiPixelRenderer.pillAspect
         let anchorX: CGFloat = bodyMode ? (centerBody ? 0.5 : 0.419) : 0.5
         let anchorY: CGFloat = bodyMode ? (centerBody ? 0.44 : 0.456) : 0.5
-        let containerW = height * aspect
+        let horizontalMargin: CGFloat = bodyMode ? 0 : LumiPixelRenderer.pillHorizontalGlanceMargin
+        let containerW = (height * aspect) + (horizontalMargin * 2)
         let cellSize = height / viewCells
         let canvasW = CGFloat(LumiPixelRenderer.gridWidth) * cellSize
         let canvasH = CGFloat(LumiPixelRenderer.gridHeight) * cellSize
         let offsetX = (anchorX * containerW) - (20.0 * cellSize)
         let offsetY = (anchorY * height) - (((bodyMode ? 8.0 : 7.5) - CGFloat(LumiPixelRenderer.gridOriginY)) * cellSize)
 
-        let input = controller.renderInput(look: look, body: bodyMode, cursorOffset: cursorOffset)
-        let cgImage = LumiPixelRenderer.renderCGImage(state: input)
+        let microOverride: IdleEyeOverride = (enableIdleMicroAnimation && !bodyMode && mood == .idle && act == nil && !isCursorHovering)
+            ? rawMicroOverride
+            : .none
+        let microOffsetX: CGFloat = bodyMode
+            ? 0
+            : LumiPixelRenderer.pillMicroOffsetX(for: microOverride, containerHeight: height)
+        let resolvedLightSurface = isLightSurface ?? (colorScheme == .light)
+        let cgImage: CGImage? = {
+            var input = controller.renderInput(
+                look: look,
+                body: bodyMode,
+                cursorOffset: cursorOffset,
+                idleEyeOverride: microOverride,
+                isLightSurface: resolvedLightSurface,
+                lightSurfaceInkHex: lightSurfaceInkHex
+            )
+            if !bodyMode && !showPillHalo {
+                input.halo = 0
+            }
+            return LumiPixelRenderer.renderCGImage(state: input)
+        }()
 
         Color.clear
             .frame(width: containerW, height: height)
             .overlay(alignment: .topLeading) {
-                if let cgImage {
-                    Image(decorative: cgImage, scale: 1.0)
-                        .interpolation(.none)
-                        .resizable()
-                        .frame(width: canvasW, height: canvasH)
-                        .offset(x: offsetX, y: offsetY)
+                Canvas { ctx, size in
+                    guard let cgImage else { return }
+                    ctx.draw(
+                        Image(decorative: cgImage, scale: 1.0).interpolation(.none),
+                        in: CGRect(origin: .zero, size: size)
+                    )
                 }
+                .frame(width: canvasW, height: canvasH)
+                .offset(x: offsetX + microOffsetX, y: offsetY)
+                .allowsHitTesting(false)
             }
             .onAppear {
-            if externalController == nil {
-                localController.isCalm = isCalm
-                localController.setVisible(true)
-                syncLocalPlayback()
+                if externalController == nil {
+                    localController.isCalm = isCalm
+                    localController.setVisible(true)
+                    syncLocalPlayback()
+                }
             }
-        }
-        .onDisappear {
-            if externalController == nil {
-                localController.setVisible(false)
+            .onDisappear {
+                if externalController == nil {
+                    localController.setVisible(false)
+                }
             }
-        }
-        .onChange(of: mood) { _, _ in
-            if externalController == nil {
-                syncLocalPlayback()
+            .onChange(of: mood) { _, _ in
+                if externalController == nil {
+                    syncLocalPlayback()
+                }
             }
-        }
-        .onChange(of: act) { _, _ in
-            if externalController == nil {
-                syncLocalPlayback()
+            .onChange(of: act) { _, _ in
+                if externalController == nil {
+                    syncLocalPlayback()
+                }
             }
-        }
-        .onChange(of: isCalm) { _, newVal in
-            if externalController == nil {
-                localController.isCalm = newVal
+            .onChange(of: isCalm) { _, newVal in
+                if externalController == nil {
+                    localController.isCalm = newVal
+                }
             }
-        }
     }
 
     private func syncLocalPlayback() {
@@ -151,19 +195,37 @@ public struct LumiEyesView: View {
     public let mood: LumiMood
     public let cursorOffset: CGPoint
     public let isCalm: Bool
+    public let enableIdleMicroAnimation: Bool
+    public let isCursorHovering: Bool
+    public let showHalo: Bool
+    public let isLightSurface: Bool?
+    public let lightSurfaceInkHex: String
+    private let idleMicroAnimator: LumiIdleEyeMicroAnimator?
 
     public init(
         look: LumiLook,
-        height: CGFloat = 24,
+        height: CGFloat = 17,
         mood: LumiMood = .idle,
         cursorOffset: CGPoint = .zero,
-        isCalm: Bool = false
+        isCalm: Bool = false,
+        enableIdleMicroAnimation: Bool = false,
+        isCursorHovering: Bool = false,
+        idleMicroAnimator: LumiIdleEyeMicroAnimator? = nil,
+        showHalo: Bool = true,
+        isLightSurface: Bool? = nil,
+        lightSurfaceInkHex: String = LumiPixelRenderer.lightSurfaceEyeInkHex
     ) {
         self.look = look
         self.height = height
         self.mood = mood
         self.cursorOffset = cursorOffset
         self.isCalm = isCalm
+        self.enableIdleMicroAnimation = enableIdleMicroAnimation
+        self.isCursorHovering = isCursorHovering
+        self.idleMicroAnimator = idleMicroAnimator
+        self.showHalo = showHalo
+        self.isLightSurface = isLightSurface
+        self.lightSurfaceInkHex = lightSurfaceInkHex
     }
 
     public var body: some View {
@@ -174,7 +236,13 @@ public struct LumiEyesView: View {
             mood: mood.mascotMood,
             cursorOffset: cursorOffset,
             isCalm: isCalm,
-            autoResetAfter: mood == .idle ? nil : mood.mascotMood.defaultDurationSeconds
+            autoResetAfter: mood == .idle ? nil : mood.mascotMood.defaultDurationSeconds,
+            enableIdleMicroAnimation: enableIdleMicroAnimation,
+            isCursorHovering: isCursorHovering,
+            idleMicroAnimator: idleMicroAnimator,
+            showPillHalo: showHalo,
+            isLightSurface: isLightSurface,
+            lightSurfaceInkHex: lightSurfaceInkHex
         )
     }
 }

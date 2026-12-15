@@ -23,6 +23,8 @@ public final class NotchViewModel {
     public let deadlineStore: DeadlineStore
     public let soundPlayer: SoundEffectPlayer
     public let socialCoordinator: SocialCoordinator
+    public let unifiedSSOSyncService: UnifiedCampusSSOSyncService
+    public let idleEyeMicroAnimator: LumiIdleEyeMicroAnimator
     public var studyTracker: LocalStudyTrackerStore { socialCoordinator.studyTracker }
     public var socialAuthClient: SeeLumiAuthClient { socialCoordinator.authClient }
     public var socialClient: SeeLumiSocialClient { socialCoordinator.socialClient }
@@ -59,14 +61,53 @@ public final class NotchViewModel {
         }
         return cachedClassSessions
     }
+    public var isScheduleSynced: Bool {
+        if case .connected = scheduleProvider.connectionState {
+            return true
+        }
+        if let identifiable = scheduleProvider as? any CampusIdentifiable, identifiable.lastSyncedAt != nil {
+            return true
+        }
+        return !activeClassSessions.isEmpty
+    }
+    public var scheduleSyncError: String? {
+        if let identifiable = scheduleProvider as? any CampusIdentifiable,
+           let err = identifiable.lastError,
+           !err.isEmpty {
+            return err
+        }
+        if case .error(let msg) = scheduleProvider.connectionState, !msg.isEmpty {
+            return msg
+        }
+        return nil
+    }
+    public var scheduleLastSyncedAt: Date? {
+        (scheduleProvider as? any CampusIdentifiable)?.lastSyncedAt
+    }
+    public var scheduleProviderName: String {
+        scheduleProvider.providerName
+    }
+    public var scheduleParseDiagnostics: ScheduleParseDiagnostics? {
+        (scheduleProvider as? SimasterUGMProvider)?.lastParseDiagnostics
+    }
 
     // MARK: - Presentation & UI State
-    public var isExpanded: Bool = false
-    public var isPeeking: Bool = false
-    public var isHoveringNotch: Bool = false
+    public var isExpanded: Bool = false {
+        didSet { syncIdleEyeMicroAnimator() }
+    }
+    public var isPeeking: Bool = false {
+        didSet { syncIdleEyeMicroAnimator() }
+    }
+    public var isHoveringNotch: Bool = false {
+        didSet { syncIdleEyeMicroAnimator() }
+    }
     public var isFileDropOverlayVisible: Bool = false
-    public var activeAlert: NotchAlertKind? = nil
-    public var activeBriefing: BriefingCardState? = nil
+    public var activeAlert: NotchAlertKind? = nil {
+        didSet { syncIdleEyeMicroAnimator() }
+    }
+    public var activeBriefing: BriefingCardState? = nil {
+        didSet { syncIdleEyeMicroAnimator() }
+    }
     public var selectedPage: LumiPage = .media
     public var navigationDirection: Int = 1
     public var lastPageByGroup: [NavGroup: LumiPage] = [
@@ -86,7 +127,13 @@ public final class NotchViewModel {
     public var currentScreenWidth: CGFloat = NotchHardwareMetrics.preferredScreen()?.frame.width ?? 1512
     public var currentScreenHeight: CGFloat = NotchHardwareMetrics.preferredScreen()?.frame.height ?? 982
     public var canvasVerticalAnchor: NotchCanvasVerticalAnchor = .top
-    public var isDraggingPanel: Bool = false
+    public var isDraggingPanel: Bool = false {
+        didSet { syncIdleEyeMicroAnimator() }
+    }
+    public var isPanelVisible: Bool = true {
+        didSet { syncIdleEyeMicroAnimator() }
+    }
+    public var selectedAcademicSubTab: AcademicHubSubTab = .tasks
     public var dragPreviewPosition: (posX: Double, posY: Double)? = nil
     public var simulatedDeadlineState: DeadlineAlertState? = nil
     public private(set) var liveDeadlineAlertState: DeadlineAlertState? = nil
@@ -96,6 +143,45 @@ public final class NotchViewModel {
         if let simulatedDeadlineState { return simulatedDeadlineState }
         if isLMSConnected { return liveDeadlineAlertState }
         return nil
+    }
+
+    public var shouldRunIdleMascotMicroAnimation: Bool {
+        let isSmartModeTucked = settings.smartMode
+            && !isExpanded
+            && !isPeeking
+            && activeAlert == nil
+            && activeBriefing == nil
+            && !isHoveringNotch
+            && !isDraggingPanel
+        return isPanelVisible
+            && settings.lumi
+            && !isExpanded
+            && !isPeeking
+            && activeAlert == nil
+            && activeBriefing == nil
+            && !isHoveringNotch
+            && !isDraggingPanel
+            && !settings.lumiCalm
+            && !isSmartModeTucked
+    }
+
+    public func syncIdleEyeMicroAnimator() {
+        let isSideDocked: Bool = {
+            if case .sideDocked = currentLayout.dockMode { return true }
+            return false
+        }()
+        let isShowingIdleEyes = settings.lumi && (isSideDocked || !hasActiveLiveStrip)
+        let isIdleState = !isExpanded
+            && !isPeeking
+            && activeAlert == nil
+            && activeBriefing == nil
+            && !isDraggingPanel
+        idleEyeMicroAnimator.updateState(
+            isVisible: shouldRunIdleMascotMicroAnimation && isShowingIdleEyes,
+            isIdle: isIdleState,
+            isCalm: settings.lumiCalm,
+            isCursorHovering: isHoveringNotch
+        )
     }
 
     // MARK: - Window Coordinator Hooks
@@ -144,7 +230,8 @@ public final class NotchViewModel {
         notesStore: NotesStore? = nil,
         deadlineStore: DeadlineStore? = nil,
         soundPlayer: SoundEffectPlayer? = nil,
-        socialCoordinator: SocialCoordinator? = nil
+        socialCoordinator: SocialCoordinator? = nil,
+        unifiedSSOSyncService: UnifiedCampusSSOSyncService? = nil
     ) {
         let store = settingsStore ?? SettingsStore()
         self.settingsStore = store
@@ -164,6 +251,8 @@ public final class NotchViewModel {
         self.deadlineStore = deadlineStore ?? DeadlineStore()
         self.soundPlayer = soundPlayer ?? SoundEffectPlayer()
         self.socialCoordinator = socialCoordinator ?? SocialCoordinator()
+        self.unifiedSSOSyncService = unifiedSSOSyncService ?? UnifiedCampusSSOSyncService()
+        self.idleEyeMicroAnimator = LumiIdleEyeMicroAnimator()
 
         let initialCampus = store.settings.campusProfile
         switch initialCampus {
@@ -187,6 +276,7 @@ public final class NotchViewModel {
         bindMonitorEvents()
         bindActiveLMSProvider()
         applySettingsToSubsystems(store.settings)
+        syncIdleEyeMicroAnimator()
     }
 
     private static func makeScheduleProvider(for campus: CampusProfile) -> any ScheduleProvider {
@@ -211,6 +301,7 @@ public final class NotchViewModel {
         scheduleMinuteClockTimer()
         installReturnBriefingObservers()
         evaluateLaunchBriefingIfNeeded()
+        syncIdleEyeMicroAnimator()
     }
 
     public func stopMonitors() {
@@ -242,6 +333,7 @@ public final class NotchViewModel {
         socialCoordinator.realtimeClient.disconnect()
         pomodoroTimer.stop()
         clipboardStore.stop()
+        idleEyeMicroAnimator.stopAndCancelAll()
     }
 
     // MARK: - Derived Presentation State & Layout
@@ -428,14 +520,37 @@ public final class NotchViewModel {
     }
 
     public func selectPage(_ page: LumiPage, playSound: Bool = true) {
+        if let subTab = page.resolvedAcademicSubTab {
+            selectedAcademicSubTab = subTab
+        }
+        let target = page.canonicalDockPage
         let allPages = LumiPage.allCases
         if let oldIdx = allPages.firstIndex(of: selectedPage),
-           let newIdx = allPages.firstIndex(of: page),
+           let newIdx = allPages.firstIndex(of: target),
            oldIdx != newIdx {
             navigationDirection = newIdx > oldIdx ? 1 : -1
         }
-        selectedPage = page
-        lastPageByGroup[page.group] = page
+        selectedPage = target
+        lastPageByGroup[target.group] = target
+        if playSound {
+            soundPlayer.play(.tap, settings: settings)
+        }
+        reconcileLyricsSyncPolicy()
+    }
+
+    public func selectAcademicHub(subTab: AcademicHubSubTab? = nil, playSound: Bool = true) {
+        if let subTab {
+            selectedAcademicSubTab = subTab
+        }
+        let target: LumiPage = .deadlines
+        let allPages = LumiPage.allCases
+        if let oldIdx = allPages.firstIndex(of: selectedPage),
+           let newIdx = allPages.firstIndex(of: target),
+           oldIdx != newIdx {
+            navigationDirection = newIdx > oldIdx ? 1 : -1
+        }
+        selectedPage = target
+        lastPageByGroup[.campus] = target
         if playSound {
             soundPlayer.play(.tap, settings: settings)
         }
@@ -445,6 +560,10 @@ public final class NotchViewModel {
     public func selectGroup(_ group: NavGroup) {
         let visible = settings.visiblePages(in: group)
         guard !visible.isEmpty else { return }
+        if group == .campus, visible.contains(.deadlines) {
+            selectAcademicHub(subTab: nil)
+            return
+        }
         if let remembered = lastPageByGroup[group], visible.contains(remembered) {
             selectPage(remembered)
         } else {
@@ -534,9 +653,74 @@ public final class NotchViewModel {
                 : "Switched to \(profileTitle). LMS account is connected."
         } else {
             lastProfileSwitchNotice = isID
-                ? "Beralih ke \(profileTitle). Hubungkan akun baru di tab LMS atau Jadwal."
-                : "Switched to \(profileTitle). Connect your account in the LMS or Schedule tab."
+                ? "Beralih ke \(profileTitle). Hubungkan akun baru di tab Akademik."
+                : "Switched to \(profileTitle). Connect your account in the Academic tab."
         }
+    }
+
+    public func currentUnifiedSyncOptions() -> UnifiedCampusSyncOptions {
+        let campus = settings.campusProfile
+        return UnifiedCampusSyncOptions(
+            campus: campus,
+            uiFacultyMode: settings.uiFacultyMode,
+            includeUIEmas3: campus == .ui && (settings.uiFacultyMode == .nonFasilkom || settings.uiEmas3Enabled),
+            includeITBTeams: campus == .itb && (itbLMSProvider?.isTeamsEnabled ?? false)
+        )
+    }
+
+    public func triggerUnifiedCampusSSOSync() {
+        Task {
+            _ = try? await syncCampusViaUnifiedSSO()
+        }
+    }
+
+    @discardableResult
+    public func syncCampusViaUnifiedSSO() async throws -> UnifiedCampusSyncReport {
+        let options = currentUnifiedSyncOptions()
+        let report = try await unifiedSSOSyncService.sync(
+            options: options,
+            scheduleProvider: scheduleProvider,
+            uiLMSProvider: uiLMSProvider,
+            moodleLMSProvider: moodleLMSProvider,
+            itbLMSProvider: itbLMSProvider
+        )
+        applyPostUnifiedSyncUpdates(report: report)
+        return report
+    }
+
+    public func applyPostUnifiedSyncUpdates(report: UnifiedCampusSyncReport) {
+        if !report.syncedSessions.isEmpty {
+            cachedClassSessions = report.syncedSessions
+        } else if let identifiable = scheduleProvider as? any CampusIdentifiable {
+            cachedClassSessions = identifiable.cachedSessions
+        }
+
+        handleLMSDeadlinesUpdated(activeLMSDeadlines, notifyUrgent: false)
+
+        if let existingBriefing = activeBriefing {
+            activeBriefing = BriefingBuilder.build(
+                kind: existingBriefing.kind,
+                lastActiveAt: existingBriefing.lastActiveAt,
+                now: Date(),
+                callMe: settings.callMe,
+                lmsFullName: activeLMSAccountFullName,
+                lmsDeadlines: isLMSConnected ? activeLMSDeadlines : [],
+                localDeadlines: deadlineStore.items,
+                classSessions: activeClassSessions,
+                uiFacultyMode: settings.uiFacultyMode,
+                clock24: settings.clock24,
+                language: settings.language
+            )
+        }
+
+        Task {
+            await self.weatherMonitor.refresh(force: true)
+        }
+
+        if !report.completedStepIDs.isEmpty {
+            soundPlayer.play(.tap, settings: settings)
+        }
+        onCapsuleGeometryChanged?()
     }
 
     public func skipCampusOnboarding() {
@@ -615,9 +799,12 @@ public final class NotchViewModel {
         let layout = currentLayout
         let capsuleSize = CGSize(width: layout.capsuleWidth * layout.scale, height: layout.bodyHeight * layout.scale)
 
-        let result = NotchGeometryEngine.reposition(
-            rawPosX: rawX,
-            rawPosY: rawY,
+        let capsuleCenter = CGPoint(
+            x: screenFrame.midX + rawX,
+            y: screenFrame.maxY - rawY - capsuleSize.height / 2.0
+        )
+        let snap = NotchGeometryEngine.snapToNearestEdge(
+            capsuleCenter: capsuleCenter,
             capsuleSize: capsuleSize,
             screenFrame: screenFrame,
             visibleFrame: visibleFrame
@@ -627,12 +814,11 @@ public final class NotchViewModel {
         dragPreviewPosition = nil
         isDraggingPanel = false
 
-        settings.posX = result.posX
-        settings.posY = result.posY
-        settings.posBottom = false
-        settings.posSide = 0
+        var updated = settings
+        updated.applyDockPosition(edge: snap.edge, offset: snap.offset)
+        settings = updated
 
-        if result.snappedToNotch {
+        if snap.snappedToPhysicalNotch {
             soundPlayer.play(.tap, settings: settings)
         }
         onPanelOriginChanged?()
@@ -716,6 +902,43 @@ public final class NotchViewModel {
         onCursorTrackingPolicyChanged?(shouldTrackLumiCursor)
         onCapsuleGeometryChanged?()
         onAlertDismissed?()
+    }
+
+    public func presentProactiveWeatherAlert(_ alert: ProactiveWeatherAlert, isPreview: Bool = false) {
+        if !isPreview && !settings.weatherAlerts {
+            return
+        }
+        let duration: TimeInterval = 6.5
+        if isPreview {
+            pendingAlertWorkItem?.cancel()
+            pendingAlertWorkItem = nil
+            if isExpanded {
+                onRequestCollapse?()
+                let pending = DispatchWorkItem { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, !self.isExpanded else { return }
+                        self.pendingAlertWorkItem = nil
+                        self.showAlert(.weatherProactive(alert), duration: duration, bypassFocusMute: true)
+                    }
+                }
+                pendingAlertWorkItem = pending
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: pending)
+            } else {
+                showAlert(.weatherProactive(alert), duration: duration, bypassFocusMute: true)
+            }
+        } else {
+            guard !isExpanded && activeBriefing == nil else { return }
+            showAlert(.weatherProactive(alert), duration: duration, bypassFocusMute: false)
+        }
+    }
+
+    public func openWeatherFromAlert() {
+        pendingAlertWorkItem?.cancel()
+        pendingAlertWorkItem = nil
+        alertDismissWorkItem?.cancel()
+        alertDismissWorkItem = nil
+        activeAlert = nil
+        onRequestExpand?(.weather)
     }
 
     // MARK: - Daily Return / Morning Briefing Card
@@ -965,11 +1188,18 @@ public final class NotchViewModel {
                 .sorted { $0.1 < $1.1 }
             return candidates.first
         }
+
+        weatherMonitor.onProactiveWeatherAlert = { [weak self] alert in
+            guard let self else { return }
+            self.presentProactiveWeatherAlert(alert, isPreview: alert.isPreview)
+        }
     }
 
     private func applySettingsToSubsystems(_ s: LumiSettings) {
         nowPlayingMonitor.lyricOffsetSeconds = s.lyricOffset
         reconcileLyricsSyncPolicy()
+        weatherMonitor.proactiveAlertsEnabled = s.weatherAlerts
+        weatherMonitor.alertLanguage = s.language
 
         let clipboardVisible = s.isPageVisible(.clipboard)
         clipboardStore.configure(
@@ -1024,6 +1254,7 @@ public final class NotchViewModel {
 
         onFullscreenPolicyChanged?(s.hideInFullscreen)
         onCursorTrackingPolicyChanged?(shouldTrackLumiCursor)
+        syncIdleEyeMicroAnimator()
     }
 
     private func startActiveLMSBackgroundSync() {

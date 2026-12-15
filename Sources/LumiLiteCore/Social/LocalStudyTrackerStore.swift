@@ -152,6 +152,9 @@ public final class LocalStudyTrackerStore {
         userId: String = "local",
         now: Date = Date()
     ) {
+        if activeSession != nil {
+            _ = finishSession(userId: userId, now: now)
+        }
         let cleanedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanedSubject = subject?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedSubject = (cleanedSubject?.isEmpty == false) ? cleanedSubject : nil
@@ -223,7 +226,7 @@ public final class LocalStudyTrackerStore {
             current.activeSegmentStartedAt = nil
         }
 
-        let totalMinutes = Int((current.accumulatedSeconds / 60.0).rounded(.down))
+        let totalMinutes = Int(((current.accumulatedSeconds + 1.0) / 60.0).rounded(.down))
         let remainingDelta = max(0, totalMinutes - current.flushedMinutesToDay)
         if remainingDelta > 0 {
             addMinutesInternal(remainingDelta, subject: current.subject, on: now, userId: userId)
@@ -413,7 +416,9 @@ public final class LocalStudyTrackerStore {
         let dir = fileURL.deletingLastPathComponent()
         let fm = FileManager.default
         if !fm.fileExists(atPath: dir.path) {
-            try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } else {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
         }
         let snapshot = LocalStudyTrackerSnapshot(
             privacy: privacy,
@@ -426,5 +431,6 @@ public final class LocalStudyTrackerStore {
         encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(snapshot) else { return }
         try? data.write(to: fileURL, options: [.atomic])
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
     }
 }

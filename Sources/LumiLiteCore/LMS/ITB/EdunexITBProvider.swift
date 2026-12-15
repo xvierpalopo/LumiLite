@@ -117,12 +117,16 @@ public final class ITBLMSOfflineCache: Sendable {
     public func save(_ payload: ITBLMSCachePayload) {
         let fm = FileManager.default
         if !fm.fileExists(atPath: directoryURL.path) {
-            try? fm.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+            try? fm.createDirectory(at: directoryURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } else {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directoryURL.path)
         }
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         guard let data = try? encoder.encode(payload) else { return }
-        try? data.write(to: fileURL(for: payload.sourceID), options: [.atomic])
+        let target = fileURL(for: payload.sourceID)
+        try? data.write(to: target, options: [.atomic])
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
     }
 
     public func load(for sourceID: String) -> ITBLMSCachePayload? {

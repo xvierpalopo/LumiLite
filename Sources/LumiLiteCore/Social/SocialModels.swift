@@ -96,6 +96,7 @@ public enum SocialJSONValue: Codable, Equatable, Sendable {
 
 public struct SeeLumiAPIConfig: Equatable, Sendable {
     public static let defaultBaseURL = URL(string: "https://api.seelumi.dev")!
+    public static let defaultPublishableKey = "sb_publishable_ZCTax-CfakEhYc6lRBjs1w_T0p6EkFM"
 
     public let baseURL: URL
     public let publishableKey: String
@@ -108,7 +109,8 @@ public struct SeeLumiAPIConfig: Equatable, Sendable {
         if let publishableKey {
             self.publishableKey = publishableKey
         } else {
-            self.publishableKey = ProcessInfo.processInfo.environment["SEELUMI_PUBLISHABLE_KEY"] ?? ""
+            let envKey = ProcessInfo.processInfo.environment["SEELUMI_PUBLISHABLE_KEY"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.publishableKey = (envKey?.isEmpty == false) ? envKey! : Self.defaultPublishableKey
         }
     }
 

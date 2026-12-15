@@ -11,6 +11,7 @@ public struct ScheduleTabContentView: View {
     private let language: AppLanguage
     private let onOpenCampusSettings: (() -> Void)?
 
+    @State private var scheduleScope: ScheduleViewScope = .today
     @State private var selectedWeekday: Int? = Calendar.current.component(.weekday, from: Date())
     @State private var localSessions: [ClassSession] = []
     @State private var localSyncing: Bool = false
@@ -72,7 +73,14 @@ public struct ScheduleTabContentView: View {
         return !sessions.isEmpty
     }
 
+    private var simasterProvider: SimasterUGMProvider? {
+        provider as? SimasterUGMProvider
+    }
+
     private var filteredSessions: [ClassSession] {
+        if scheduleScope == .week && selectedWeekday == nil {
+            return sessions
+        }
         guard let selectedWeekday else { return sessions }
         return sessions.filter { $0.weekday == selectedWeekday }
     }
@@ -91,6 +99,7 @@ public struct ScheduleTabContentView: View {
             if sessions.isEmpty {
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 8) {
+                        syncSummaryCard(isID: isID)
                         emptyState(isID: isID)
                         SecurityTrustBannerView(
                             campus: provider.campus,
@@ -215,9 +224,9 @@ public struct ScheduleTabContentView: View {
                 } label: {
                     Image(systemName: "trash")
                         .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(ThemePalette.danger)
+                        .foregroundStyle(palette.dangerColor)
                         .frame(width: 24, height: 24)
-                        .background(Circle().fill(ThemePalette.danger.opacity(0.14)))
+                        .background(Circle().fill(palette.dangerColor.opacity(0.14)))
                 }
                 .buttonStyle(.plain)
                 .help(isID ? "Hapus sesi & cache jadwal" : "Clear session & schedule cache")
@@ -229,11 +238,11 @@ public struct ScheduleTabContentView: View {
         let (dotColor, text): (Color, String) = {
             switch provider.connectionState {
             case .connected(let label):
-                return (ThemePalette.charge, label)
+                return (palette.chargeColor, label)
             case .connecting:
-                return (ThemePalette.warn, isID ? "Sinkronisasi..." : "Syncing...")
+                return (palette.warnColor, isID ? "Sinkronisasi..." : "Syncing...")
             case .error:
-                return (ThemePalette.danger, isID ? "Perlu sync ulang" : "Reconnect")
+                return (palette.dangerColor, isID ? "Perlu sync ulang" : "Reconnect")
             case .disconnected:
                 return (palette.text3, isID ? "Belum tersinkron" : "Not synced")
             }
@@ -256,13 +265,26 @@ public struct ScheduleTabContentView: View {
     private func weekdayFilterRow(isID: Bool) -> some View {
         let today = Calendar.current.component(.weekday, from: Date())
         return HStack(spacing: 4) {
-            dayChip(
-                label: isID ? "Semua" : "All",
-                isSelected: selectedWeekday == nil,
-                isToday: false
+            scopeChip(
+                label: isID ? "Hari Ini" : "Today",
+                isSelected: scheduleScope == .today
             ) {
+                scheduleScope = .today
+                selectedWeekday = today
+            }
+
+            scopeChip(
+                label: isID ? "Mingguan" : "Week",
+                isSelected: scheduleScope == .week && selectedWeekday == nil
+            ) {
+                scheduleScope = .week
                 selectedWeekday = nil
             }
+
+            Divider()
+                .frame(height: 12)
+                .overlay(palette.rim)
+                .padding(.horizontal, 2)
 
             ForEach(Self.orderedWeekdays, id: \.id) { day in
                 dayChip(
@@ -270,6 +292,7 @@ public struct ScheduleTabContentView: View {
                     isSelected: selectedWeekday == day.id,
                     isToday: today == day.id
                 ) {
+                    scheduleScope = .today
                     selectedWeekday = day.id
                 }
             }
@@ -277,11 +300,96 @@ public struct ScheduleTabContentView: View {
         }
     }
 
+    private func scopeChip(label: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(label)
+                .font(.system(size: 10.5, weight: isSelected ? .bold : .medium))
+                .foregroundStyle(isSelected ? palette.onAccent : palette.text2)
+                .padding(.horizontal, 7.5)
+                .padding(.vertical, 3.5)
+                .background(
+                    Capsule()
+                        .fill(isSelected ? palette.accent : palette.raised)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func syncSummaryCard(isID: Bool) -> some View {
+        let state = WeeklyScheduleDisplayState(
+            scope: scheduleScope,
+            selectedWeekday: selectedWeekday,
+            sessions: sessions,
+            isSynced: isConnected,
+            lastSyncedAt: lastSyncedAt,
+            campusName: provider.campus.shortName,
+            providerName: provider.providerName,
+            semesterLabel: simasterProvider?.activeSemesterLabel,
+            diagnostics: simasterProvider?.lastParseDiagnostics
+        )
+
+        return HStack(spacing: 8) {
+            Circle()
+                .fill(isConnected ? palette.chargeColor : palette.text3)
+                .frame(width: 6, height: 6)
+
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(state.statusSummaryText(isID: isID))
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(palette.foreground)
+                    .lineLimit(1)
+
+                HStack(spacing: 4) {
+                    if let synced = lastSyncedAt {
+                        Text(formattedSyncTimestamp(synced, isID: isID))
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(palette.text2)
+                    } else {
+                        Text(isID ? "Belum pernah sinkron" : "Not synced yet")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(palette.text3)
+                    }
+                    if let diagText = state.diagnosticsSummaryText(isID: isID) {
+                        Text("· \(diagText)")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(palette.text3)
+                    }
+                }
+                .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                triggerSync()
+            } label: {
+                Text(isID ? "Sync Now" : "Sync Now")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(palette.onAccent)
+                    .padding(.horizontal, 8.5)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(palette.accent))
+            }
+            .buttonStyle(.plain)
+            .disabled(isSyncing)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(palette.raised)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(palette.rim, lineWidth: 0.6)
+                )
+        )
+    }
+
     private func dayChip(label: String, isSelected: Bool, isToday: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(label)
                 .font(.system(size: 10.5, weight: isSelected ? .bold : .medium))
-                .foregroundStyle(isSelected ? palette.onAccent : (isToday ? palette.accent : palette.text2))
+                .foregroundStyle(isSelected ? palette.onAccent : (isToday ? palette.legibleAccent : palette.text2))
                 .padding(.horizontal, 7.5)
                 .padding(.vertical, 3.5)
                 .background(
@@ -299,7 +407,7 @@ public struct ScheduleTabContentView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(session.formattedTimeRange)
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(palette.accent)
+                    .foregroundStyle(palette.legibleAccent)
                 if showDayTag {
                     Text(dayName(for: session.weekday, isID: isID))
                         .font(.system(size: 9.5, weight: .medium))
@@ -358,15 +466,19 @@ public struct ScheduleTabContentView: View {
 
     private func emptyState(isID: Bool) -> some View {
         VStack(alignment: .center, spacing: 7) {
-            Image(systemName: "calendar.badge.clock")
+            Image(systemName: isConnected ? "checkmark.circle" : "calendar.badge.clock")
                 .font(.system(size: 22))
-                .foregroundStyle(palette.text3)
-            Text(isID ? "Jadwal \(provider.providerName) belum tersimpan" : "\(provider.providerName) schedule not synced yet")
+                .foregroundStyle(isConnected ? palette.chargeColor : palette.text3)
+            Text(isConnected
+                 ? (isID ? "Tersinkronisasi (0 kelas di semester aktif)" : "Synced (0 classes in active semester)")
+                 : (isID ? "Jadwal \(provider.providerName) belum tersimpan" : "\(provider.providerName) schedule not synced yet"))
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(palette.foreground)
-            Text(isID
-                 ? "Klik Sync WebView untuk masuk sekali saja. WebView langsung dihancurkan setelah jadwal tersimpan offline."
-                 : "Click Sync WebView for a one-time login. The WebView is destroyed immediately after caching offline.")
+            Text(isConnected
+                 ? (isID ? "Tidak ada jadwal kuliah aktif yang ditemukan pada semester ini." : "No active class sessions were found for this semester.")
+                 : (isID
+                    ? "Klik Sync WebView untuk masuk sekali saja. WebView langsung dihancurkan setelah jadwal tersimpan offline."
+                    : "Click Sync WebView for a one-time login. The WebView is destroyed immediately after caching offline."))
                 .font(.system(size: 10.5))
                 .foregroundStyle(palette.text2)
                 .multilineTextAlignment(.center)
@@ -392,7 +504,7 @@ public struct ScheduleTabContentView: View {
         HStack(spacing: 6) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 10.5))
-                .foregroundStyle(ThemePalette.danger)
+                .foregroundStyle(palette.dangerColor)
             Text(message)
                 .font(.system(size: 10.5))
                 .foregroundStyle(palette.foreground)
@@ -403,7 +515,7 @@ public struct ScheduleTabContentView: View {
         .padding(.vertical, 6)
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(ThemePalette.danger.opacity(0.14))
+                .fill(palette.dangerColor.opacity(0.14))
         )
     }
 
@@ -430,7 +542,7 @@ public struct ScheduleTabContentView: View {
                 } label: {
                     Image(systemName: "checkmark.shield.fill")
                         .font(.system(size: 10.5))
-                        .foregroundStyle(showSecurityInfo ? ThemePalette.charge : palette.text3)
+                        .foregroundStyle(showSecurityInfo ? palette.chargeColor : palette.text3)
                 }
                 .buttonStyle(.plain)
                 .help(isID ? "Info keamanan & domain resmi" : "Security & official domains")

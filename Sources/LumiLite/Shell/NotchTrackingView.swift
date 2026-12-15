@@ -1,4 +1,5 @@
 import AppKit
+import LumiLiteCore
 
 /// Event-driven NSTrackingArea + NSDraggingDestination + click-through hitTest container.
 /// Strictly zero cursor polling:
@@ -10,11 +11,26 @@ import AppKit
 public final class NotchTrackingView: NSView {
     public var onHoverChanged: ((Bool) -> Void)?
     public var onMouseMovedNormalized: ((CGPoint) -> Void)?
+    public var onMouseMovedInside: (() -> Void)?
+    public var onDirectClick: (() -> Void)?
+    public var onDragBegan: ((CGPoint) -> Void)?
+    public var onDragChanged: ((CGPoint) -> Void)?
+    public var onDragEnded: ((CGPoint) -> Void)?
+    public var onResetPositionRequested: (() -> Void)?
+    public var resetPositionMenuTitle: String = "Reset position to Notch"
     public var onFileDragEntered: (() -> Void)?
     public var onFileDragExited: (() -> Void)?
     public var onFilesDropped: (([URL]) -> Bool)?
 
     public var isCursorEyeTrackingEnabled: Bool = false
+    public var handlesDirectClickAndDrag: Bool = true
+    public var dockEdge: NotchDockEdge = .top {
+        didSet {
+            if dockEdge != oldValue {
+                updateTrackingAreas()
+            }
+        }
+    }
 
     public var activeCapsuleRect: CGRect = .zero {
         didSet {
@@ -49,6 +65,7 @@ public final class NotchTrackingView: NSView {
     private var trackingArea: NSTrackingArea?
     private var isPointerInside = false
     private var isDraggingFiles = false
+    private var pointerTracker = NotchPointerInteractionTracker()
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -64,15 +81,78 @@ public final class NotchTrackingView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    // MARK: - Click-Through Outside Active Capsule
+    // MARK: - First Click & Click-Through Outside Active Capsule
+
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
 
     public override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
         let targetRect = activeCapsuleRect.isEmpty ? bounds : activeCapsuleRect
-        guard targetRect.contains(local) else {
+        guard NotchGeometryEngine.isPointInsideHitbox(local, rect: targetRect, dockEdge: dockEdge) else {
             return nil
         }
+        if handlesDirectClickAndDrag {
+            return self
+        }
         return super.hitTest(point)
+    }
+
+    public override func menu(for event: NSEvent) -> NSMenu? {
+        guard handlesDirectClickAndDrag else { return super.menu(for: event) }
+        let menu = NSMenu()
+        let item = NSMenuItem(
+            title: resetPositionMenuTitle,
+            action: #selector(handleResetPositionMenuItem),
+            keyEquivalent: ""
+        )
+        item.target = self
+        menu.addItem(item)
+        return menu
+    }
+
+    @objc private func handleResetPositionMenuItem() {
+        onResetPositionRequested?()
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        guard handlesDirectClickAndDrag else {
+            super.mouseDown(with: event)
+            return
+        }
+        _ = pointerTracker.handleMouseDown(at: NSEvent.mouseLocation)
+    }
+
+    public override func mouseDragged(with event: NSEvent) {
+        guard handlesDirectClickAndDrag else {
+            super.mouseDragged(with: event)
+            return
+        }
+        switch pointerTracker.handleMouseDragged(to: NSEvent.mouseLocation) {
+        case .beginDrag(let start, let current):
+            onDragBegan?(start)
+            onDragChanged?(current)
+        case .updateDrag(let current):
+            onDragChanged?(current)
+        case .none, .endDrag, .directExpandClick:
+            break
+        }
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        guard handlesDirectClickAndDrag else {
+            super.mouseUp(with: event)
+            return
+        }
+        switch pointerTracker.handleMouseUp(at: NSEvent.mouseLocation) {
+        case .directExpandClick:
+            onDirectClick?()
+        case .endDrag(let end):
+            onDragEnded?(end)
+        case .none, .beginDrag, .updateDrag:
+            break
+        }
     }
 
     // MARK: - Scoped NSTrackingArea & Point-in-Time Hitbox Check
@@ -86,7 +166,7 @@ public final class NotchTrackingView: NSView {
         guard let window, window.isVisible, !rect.isEmpty else { return false }
         let windowPoint = window.convertPoint(fromScreen: NSEvent.mouseLocation)
         let localPoint = convert(windowPoint, from: nil)
-        return rect.contains(localPoint)
+        return NotchGeometryEngine.isPointInsideHitbox(localPoint, rect: rect, dockEdge: dockEdge)
     }
 
     public override func viewDidMoveToWindow() {
@@ -142,6 +222,7 @@ public final class NotchTrackingView: NSView {
         super.mouseEntered(with: event)
         isPointerInside = true
         onHoverChanged?(true)
+        emitNormalizedCursor(from: event)
     }
 
     public override func mouseExited(with event: NSEvent) {
@@ -153,6 +234,16 @@ public final class NotchTrackingView: NSView {
 
     public override func mouseMoved(with event: NSEvent) {
         super.mouseMoved(with: event)
+        let targetRect = activeCapsuleRect.isEmpty ? bounds : activeCapsuleRect
+        let local = convert(event.locationInWindow, from: nil)
+        guard NotchGeometryEngine.isPointInsideHitbox(local, rect: targetRect, dockEdge: dockEdge) else { return }
+
+        isPointerInside = true
+        onMouseMovedInside?()
+        emitNormalizedCursor(from: event)
+    }
+
+    private func emitNormalizedCursor(from event: NSEvent) {
         let targetRect = activeCapsuleRect.isEmpty ? bounds : activeCapsuleRect
         guard isCursorEyeTrackingEnabled, targetRect.width > 1, targetRect.height > 1 else { return }
         let local = convert(event.locationInWindow, from: nil)

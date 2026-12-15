@@ -9,6 +9,9 @@ public struct StudyStatsView: View {
 
     @State private var selectedMode: StudyTimerMode = .pomodoro
     @State private var subjectInput: String = ""
+    @State private var displayNow: Date = Date()
+    @State private var isVisible: Bool = false
+    @State private var elapsedTimer: Timer? = nil
 
     public init(
         coordinator: SocialCoordinator,
@@ -23,8 +26,14 @@ public struct StudyStatsView: View {
     private var isID: Bool { language == .id }
 
     public var body: some View {
-        let stats = coordinator.studyTracker.computeStats()
+        let stats = coordinator.studyTracker.computeStats(now: displayNow)
         let active = coordinator.studyTracker.activeSession
+        let unflushedMinutes: Int = {
+            guard let active else { return 0 }
+            let elapsedMinutes = Int(active.totalElapsedSeconds(at: displayNow) / 60.0)
+            return max(0, elapsedMinutes - active.flushedMinutesToDay)
+        }()
+        let liveTodayMinutes = stats.todayMinutes + unflushedMinutes
 
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 8) {
@@ -39,7 +48,7 @@ public struct StudyStatsView: View {
                     )
                     metricCard(
                         title: isID ? "Hari Ini" : "Today",
-                        value: StudyStreakStats.formatMinutes(stats.todayMinutes),
+                        value: StudyStreakStats.formatMinutes(liveTodayMinutes),
                         subtitle: coordinator.shareStudyEnabled
                             ? (isID ? "Sinkron aktif" : "Sync on")
                             : (isID ? "Lokal" : "Local"),
@@ -56,6 +65,23 @@ public struct StudyStatsView: View {
                 sevenDayChartCard(points: stats.last7Days)
             }
             .padding(.bottom, 8)
+        }
+        .onAppear {
+            isVisible = true
+            displayNow = Date()
+            reconcileElapsedTimer()
+        }
+        .onDisappear {
+            isVisible = false
+            invalidateElapsedTimer()
+        }
+        .onChange(of: active?.id) { _, _ in
+            displayNow = Date()
+            reconcileElapsedTimer()
+        }
+        .onChange(of: active?.isPaused) { _, _ in
+            displayNow = Date()
+            reconcileElapsedTimer()
         }
     }
 
@@ -83,6 +109,9 @@ public struct StudyStatsView: View {
                 Spacer()
 
                 if let active {
+                    Text(formatElapsed(active.totalElapsedSeconds(at: displayNow)))
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(palette.text2)
                     Text(active.isPaused
                          ? (isID ? "Dijeda" : "Paused")
                          : (isID ? "Berjalan" : "Active"))
@@ -224,5 +253,35 @@ public struct StudyStatsView: View {
             userId: uid
         )
         subjectInput = ""
+    }
+
+    private func formatElapsed(_ seconds: TimeInterval) -> String {
+        let clamped = max(0, Int(seconds))
+        let mins = clamped / 60
+        let secs = clamped % 60
+        return String(format: "%02d:%02d", mins, secs)
+    }
+
+    private func reconcileElapsedTimer() {
+        let active = coordinator.studyTracker.activeSession
+        let shouldRun = isVisible && active != nil && active?.isPaused == false
+        guard shouldRun else {
+            invalidateElapsedTimer()
+            return
+        }
+        guard elapsedTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0, repeats: true) { _ in
+            Task { @MainActor in
+                displayNow = Date()
+            }
+        }
+        timer.tolerance = 0.2
+        RunLoop.main.add(timer, forMode: .common)
+        elapsedTimer = timer
+    }
+
+    private func invalidateElapsedTimer() {
+        elapsedTimer?.invalidate()
+        elapsedTimer = nil
     }
 }

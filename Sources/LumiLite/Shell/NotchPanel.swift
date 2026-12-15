@@ -1,4 +1,5 @@
 import AppKit
+import SwiftUI
 
 public final class NotchPanel: NSPanel {
     public var onEscapePressed: (() -> Void)?
@@ -23,14 +24,20 @@ public final class NotchPanel: NSPanel {
         isMovableByWindowBackground = false
         hidesOnDeactivate = false
         canHide = false
+        animationBehavior = .none
         becomesKeyOnlyIfNeeded = true
         acceptsMouseMovedEvents = false
+        isReleasedWhenClosed = false
+        displaysWhenScreenProfileChanges = true
     }
 
     public func applyFullscreenBehavior(hideInFullscreen: Bool) {
         // Always include .fullScreenAuxiliary alongside .canJoinAllSpaces so Space and Split-View
         // transitions never drop the collapsed resting pill.
-        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        let desired: NSWindow.CollectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        if collectionBehavior != desired {
+            collectionBehavior = desired
+        }
     }
 
     public override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
@@ -64,5 +71,11 @@ public final class NotchPanel: NSPanel {
             }
         }
         super.keyDown(with: event)
+    }
+}
+
+public final class NotchHostingView<Content: View>: NSHostingView<Content> {
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
     }
 }

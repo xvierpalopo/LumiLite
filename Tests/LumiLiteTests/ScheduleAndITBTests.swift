@@ -233,6 +233,58 @@ struct ScheduleAndITBTests {
         #expect(provider.elearningDeadlines[1].submissionStatus == .notSubmitted)
     }
 
+    @Test("SIMASTER UGM parses real 8-column table with <br/>-separated meetings and empty schedule")
+    func simasterUGMParsesRealEightColumnScheduleHTML() {
+        let realSimasterHTML = """
+        <table class="table table-striped table-bordered table-hover">
+          <thead>
+            <tr>
+              <th>No</th><th>Kode MK</th><th>Nama Mata Kuliah</th><th>SKS</th>
+              <th>Kelas</th><th>Pengambilan Ke</th><th>Dosen</th><th>Jadwal Kuliah</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td class="text-center">1</td>
+              <td>MMM1102</td>
+              <td>KALKULUS II</td>
+              <td class="text-center">3</td>
+              <td nowrap>KAL-I</td>
+              <td class="text-center">1</td>
+              <td nowrap>Dr. Nanang Susyanto</td>
+              <td nowrap>Senin, 07:30-09:10 Ruang S1.204<br/>Rabu, 09:30-10:20 Ruang S1.204</td>
+            </tr>
+            <tr>
+              <td class="text-center">2</td>
+              <td>UNU1010</td>
+              <td>PANCASILA</td>
+              <td class="text-center">2</td>
+              <td nowrap>ILKOM</td>
+              <td class="text-center">1</td>
+              <td nowrap></td>
+              <td nowrap></td>
+            </tr>
+          </tbody>
+        </table>
+        """
+
+        let parsed = SimasterUGMProvider.parseScheduleHTML(realSimasterHTML)
+        #expect(parsed.count == 2)
+        #expect(parsed[0].weekday == 2) // Senin
+        #expect(parsed[0].courseCode == "MMM1102")
+        #expect(parsed[0].courseName == "KALKULUS II (KAL-I)")
+        #expect(parsed[0].formattedTimeRange == "07:30 - 09:10")
+        #expect(parsed[0].location == "S1.204")
+        #expect(parsed[0].lecturer == "Dr. Nanang Susyanto")
+
+        #expect(parsed[1].weekday == 4) // Rabu
+        #expect(parsed[1].courseCode == "MMM1102")
+        #expect(parsed[1].formattedTimeRange == "09:30 - 10:20")
+        #expect(parsed[1].location == "S1.204")
+
+        #expect(SimasterUGMProvider.parseScheduleHTML("<table><tbody></tbody></table>").isEmpty)
+    }
+
     // MARK: - 3. SIX ITB Read-Only Schedule Tests
 
     @Test("SIX ITB parses /home, /statusmhs, monthly timetable grid, rejects lecturer & datainduk redirects")
@@ -649,5 +701,93 @@ struct ScheduleAndITBTests {
 
         #expect(resolver.resolveURL(for: "unknown-campus") == nil)
         #expect(resolver.image(for: "unknown-campus") == nil)
+    }
+
+    // MARK: - 8. SIMASTER Diagnostics, Generalized Table Parsing & Weekly Empty State
+
+    @Test("SIMASTER parseScheduleHTMLWithDiagnostics handles 8-col dot index, 6-col packed cells, and safe diagnostics")
+    func simasterDiagnosticsAndGeneralizedParsing() {
+        let html = """
+        <meta name="lumi-semester" content="Gasal 2026/2027 - 2249123456">
+        <table class="table">
+          <tbody>
+            <tr>
+              <td>1.</td>
+              <td>MII-2101</td>
+              <td>Algoritma</td>
+              <td>3</td>
+              <td>A</td>
+              <td>1</td>
+              <td>Dr. Ani</td>
+              <td>Senin, 07:30 - 09:10 Ruang S2.104<br/>Kamis, 13:00 - 14:40 Ruang S2.201</td>
+            </tr>
+            <tr>
+              <td>2</td>
+              <td>MII-2102 Strukdat</td>
+              <td>Dr. Budi</td>
+              <td><ul><li>Selasa, 10:00 - 11:40 Ruang Lab 1</li></ul></td>
+            </tr>
+          </tbody>
+        </table>
+        """
+
+        let parsed = SimasterUGMProvider.parseScheduleHTMLWithDiagnostics(html, usedContentEndpoint: true)
+        #expect(parsed.sessions.count == 3)
+        #expect(parsed.diagnostics.tableCount == 1)
+        #expect(parsed.diagnostics.rowCount == 2)
+        #expect(parsed.diagnostics.parsedSessionCount == 3)
+        #expect(parsed.diagnostics.usedContentEndpoint == true)
+        #expect(parsed.diagnostics.semesterLabel == "Gasal 2026/2027 -")
+
+        let emptyHTML = """
+        <table class="table">
+          <tbody><tr><td colspan="8" class="dataTables_empty">Tidak ada jadwal kuliah.</td></tr></tbody>
+        </table>
+        """
+        let emptyParsed = SimasterUGMProvider.parseScheduleHTMLWithDiagnostics(emptyHTML, usedContentEndpoint: true)
+        #expect(emptyParsed.sessions.isEmpty)
+        #expect(emptyParsed.diagnostics.tableCount == 1)
+        #expect(emptyParsed.diagnostics.rowCount == 1)
+        #expect(emptyParsed.diagnostics.parsedSessionCount == 0)
+
+        let script = SimasterUGMProvider.navigationAndRecoveryScript()
+        #expect(script.contains("hasValidScheduleRows(detail)"))
+        #expect(script.contains("dataTables_empty"))
+    }
+
+    @Test("WeeklyScheduleDisplayState keeps weekly switcher and sync action accessible when 0 classes")
+    func weeklyScheduleDisplayStateAtZeroClasses() {
+        let diag = ScheduleParseDiagnostics(
+            tableCount: 1,
+            rowCount: 1,
+            parsedSessionCount: 0,
+            semesterLabel: "Gasal 2026/2027",
+            usedContentEndpoint: true
+        )
+        var state = WeeklyScheduleDisplayState(
+            scope: .today,
+            todayWeekday: 3,
+            sessions: [],
+            isSynced: true,
+            lastSyncedAt: Date(),
+            campusName: "UGM",
+            providerName: "SIMASTER",
+            diagnostics: diag
+        )
+
+        #expect(state.showsWeeklySwitcher == true)
+        #expect(state.showsSyncNowAction == true)
+        #expect(state.availableWeekdays == [2, 3, 4, 5, 6, 7])
+        #expect(state.filteredSessions.isEmpty)
+        #expect(state.statusSummaryText(isID: true) == "UGM · SIMASTER · Gasal 2026/2027")
+        #expect(state.diagnosticsSummaryText(isID: true) == "1 tabel · 1 baris")
+
+        state.selectScope(.week)
+        #expect(state.scope == .week)
+        #expect(state.selectedWeekday == nil)
+
+        state.selectWeekday(5)
+        #expect(state.scope == .today)
+        #expect(state.selectedWeekday == 5)
     }
 }

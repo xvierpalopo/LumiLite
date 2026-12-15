@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Observation
@@ -500,9 +501,28 @@ public enum LumiPixelRenderer {
 
     // Viewport ratios (YH for pill eyes, XH for full-body)
     public static let pillAspect: CGFloat = 120.0 / 64.0
-    public static let pillViewCells: CGFloat = 16.0
+    public static let pillViewCells: CGFloat = 8.5
+    public static let pillDefaultEyeCellHeight: Int = 3
+    public static let pillHorizontalGlanceMargin: CGFloat = 4.0
     public static let bodyAspect: CGFloat = 124.0 / 90.0
     public static let bodyViewCells: CGFloat = 22.5
+
+    public static func renderedPillEyeMetrics(
+        containerHeight: CGFloat
+    ) -> (cellSize: CGFloat, eyeHeightPoints: CGFloat, eyePairWidthPoints: CGFloat, containerWidthPoints: CGFloat) {
+        let cellSize = containerHeight / pillViewCells
+        return (
+            cellSize: cellSize,
+            eyeHeightPoints: CGFloat(pillDefaultEyeCellHeight) * cellSize,
+            eyePairWidthPoints: 12.0 * cellSize,
+            containerWidthPoints: (containerHeight * pillAspect) + (pillHorizontalGlanceMargin * 2.0)
+        )
+    }
+
+    public static func pillMicroOffsetX(for override: IdleEyeOverride, containerHeight: CGFloat) -> CGFloat {
+        let scale = min(1.0, max(0.65, containerHeight / 17.0))
+        return CGFloat(override.gazeOffsetX) * scale
+    }
 
     private static let deviceRGBColorSpace = CGColorSpaceCreateDeviceRGB()
     private static let cacheLock = NSLock()
@@ -515,10 +535,46 @@ public enum LumiPixelRenderer {
         cacheLock.unlock()
     }
 
+    public static let lightSurfaceEyeInkHex: String = "#17171c"
+    public static let darkSurfaceEyeInkHex: String = "#ffffff"
+
+    /// Resolves crisp, high-contrast eye ink hex for Light/Liquid Glass Light surfaces
+    /// while preserving Dark mode, Liquid Glass Dark, and full-body orb rendering.
+    public static func adaptiveEyeInkHex(
+        rawHex: String,
+        body: Bool,
+        isLightSurface: Bool,
+        lightSurfaceFallbackHex: String = lightSurfaceEyeInkHex
+    ) -> String {
+        guard !body, isLightSurface else { return rawHex }
+        let rgb = RGBColorComponents.fromHex(rawHex, fallback: RGBColorComponents(r: 1, g: 1, b: 1))
+        let lum = rgb.luminance
+        if lum <= 0.40 {
+            return rawHex
+        }
+        let maxC = max(rgb.r, rgb.g, rgb.b)
+        let minC = min(rgb.r, rgb.g, rgb.b)
+        let chroma = maxC - minC
+        if chroma < 0.14 {
+            return lightSurfaceFallbackHex
+        }
+        let sub = 0.75 * minC
+        let dr = max(0.0, rgb.r - sub)
+        let dg = max(0.0, rgb.g - sub)
+        let db = max(0.0, rgb.b - sub)
+        let deepLum = RGBColorComponents(r: dr, g: dg, b: db).luminance
+        let scale = min(1.0, 0.30 / max(deepLum, 0.01))
+        let rInt = Int((min(max(dr * scale, 0), 1) * 255).rounded())
+        let gInt = Int((min(max(dg * scale, 0), 1) * 255).rounded())
+        let bInt = Int((min(max(db * scale, 0), 1) * 255).rounded())
+        return String(format: "#%02x%02x%02x", rInt, gInt, bInt)
+    }
+
     @MainActor
     public static func prewarm(look: LumiLook, isCalm: Bool = false) {
         let controller = LumiMascotPlaybackController(isCalm: isCalm)
-        _ = renderCGImage(state: controller.renderInput(look: look, body: false))
+        _ = renderCGImage(state: controller.renderInput(look: look, body: false, isLightSurface: false))
+        _ = renderCGImage(state: controller.renderInput(look: look, body: false, isLightSurface: true))
         _ = renderCGImage(state: controller.renderInput(look: look, body: true))
     }
 
@@ -1403,7 +1459,10 @@ public final class LumiMascotPlaybackController {
     public func renderInput(
         look: LumiLook,
         body: Bool,
-        cursorOffset: CGPoint = .zero
+        cursorOffset: CGPoint = .zero,
+        idleEyeOverride: IdleEyeOverride = .none,
+        isLightSurface: Bool = false,
+        lightSurfaceInkHex: String = LumiPixelRenderer.lightSurfaceEyeInkHex
     ) -> LumiRenderInput {
         let ms = Int((elapsedSeconds * 1000.0).rounded())
         let pose: LumiPoseFrame
@@ -1419,8 +1478,12 @@ public final class LumiMascotPlaybackController {
         let loopRot = Self.sampleLoop(pose.loopRot, dur: pose.loopDur, t: elapsedSeconds)
 
         let cursorScale: Double = look.follow == .off ? 0.0 : (look.follow == .stare ? 1.8 : 1.0) * (isCalm ? 0.5 : 1.0)
-        let gazeX = pose.gx + Double(cursorOffset.x) * cursorScale + loopX / 3.0
-        let gazeY = pose.gy + Double(cursorOffset.y) * cursorScale * 0.7
+        let allowIdleOverride = (mood == .idle && act == nil)
+        let hasCursorOffset = abs(cursorOffset.x) >= 0.01 || abs(cursorOffset.y) >= 0.01
+        let idleGazeX = (allowIdleOverride && !hasCursorOffset) ? idleEyeOverride.gazeOffsetX : 0
+        let idleGazeY = (allowIdleOverride && !hasCursorOffset) ? idleEyeOverride.gazeOffsetY : 0
+        let gazeX = pose.gx + Double(cursorOffset.x) * cursorScale + loopX / 3.0 + (body ? idleGazeX : 0)
+        let gazeY = pose.gy + Double(cursorOffset.y) * cursorScale * 0.7 + (body ? idleGazeY : 0)
 
         let baseEye = LumiPixelRenderer.defaultEyeKey(
             shape: look.shape,
@@ -1429,13 +1492,37 @@ public final class LumiMascotPlaybackController {
             brow: pose.brow,
             size: look.size
         )
-        let eyeL = pose.eyeOverrideL ?? baseEye
-        let eyeR = pose.eyeOverrideR ?? baseEye
+        let idleEyeKey = allowIdleOverride ? idleEyeOverride.eyeKey : nil
+        let eyeL = pose.eyeOverrideL ?? idleEyeKey ?? baseEye
+        let eyeR = pose.eyeOverrideR ?? idleEyeKey ?? baseEye
         let effectiveLift = max(0, pose.lift - loopY * 0.3)
         let effectiveFeet = effectiveLift > 1.4 ? "up" : pose.feet
 
         let calmBlockedFX: Set<String> = ["confetti", "confettiSmall", "burst", "impact", "blast", "alarm", "firework", "focusLines", "lock"]
         let filteredFX = isCalm ? pose.fx.filter { !calmBlockedFX.contains($0) } : pose.fx
+
+        let rawInkHex = pose.paintEyes ? pose.tintHex : look.colorHex
+        let resolvedInkHex = LumiPixelRenderer.adaptiveEyeInkHex(
+            rawHex: rawInkHex,
+            body: body,
+            isLightSurface: isLightSurface,
+            lightSurfaceFallbackHex: lightSurfaceInkHex
+        )
+        let baseHalo = min(1.0, pose.glowBoost * 2.5 * look.glow)
+        let resolvedHalo: Double = {
+            guard !body, isLightSurface else { return baseHalo }
+            let tintRGB = RGBColorComponents.fromHex(pose.tintHex, fallback: RGBColorComponents(r: 1, g: 1, b: 1))
+            let tintChroma = max(tintRGB.r, tintRGB.g, tintRGB.b) - min(tintRGB.r, tintRGB.g, tintRGB.b)
+            return tintChroma < 0.14 ? 0.0 : min(baseHalo, 0.35)
+        }()
+        let resolvedTintHex = (!body && isLightSurface)
+            ? LumiPixelRenderer.adaptiveEyeInkHex(
+                rawHex: pose.tintHex,
+                body: false,
+                isLightSurface: true,
+                lightSurfaceFallbackHex: lightSurfaceInkHex
+            )
+            : pose.tintHex
 
         return LumiRenderInput(
             body: body,
@@ -1454,13 +1541,13 @@ public final class LumiMascotPlaybackController {
             arms: pose.arms,
             feet: effectiveFeet,
             bodyHex: look.bodyHex,
-            inkHex: pose.paintEyes ? pose.tintHex : look.colorHex,
+            inkHex: resolvedInkHex,
             glow: look.glow,
-            halo: min(1.0, pose.glowBoost * 2.5 * look.glow),
-            tintHex: pose.tintHex,
+            halo: resolvedHalo,
+            tintHex: resolvedTintHex,
             fxList: filteredFX,
-            lookX: Double(cursorOffset.x) * cursorScale,
-            lookY: Double(cursorOffset.y) * cursorScale,
+            lookX: Double(cursorOffset.x) * cursorScale + idleGazeX,
+            lookY: Double(cursorOffset.y) * cursorScale + idleGazeY,
             tick: tickCount,
             elapsedSeconds: elapsedSeconds
         )
@@ -1780,5 +1867,331 @@ public final class LumiMascotPlaybackController {
             if ms >= 3300 { p.fx = [] }
         }
         return p
+    }
+}
+
+
+// MARK: - Cursor Direction Bias & Sparse One-Shot Idle Eye Micro-Animation
+
+public enum LumiCursorDirectionBias: String, Equatable, Sendable {
+    case left
+    case center
+    case right
+
+    public static func from(normalizedX: CGFloat, deadzone: CGFloat = 0.22) -> LumiCursorDirectionBias {
+        if normalizedX < -deadzone { return .left }
+        if normalizedX > deadzone { return .right }
+        return .center
+    }
+
+    public var idleGazeOffset: CGPoint {
+        switch self {
+        case .left: return CGPoint(x: -1.6, y: 0)
+        case .center: return .zero
+        case .right: return CGPoint(x: 1.6, y: 0)
+        }
+    }
+}
+
+public enum IdleEyeMicroKind: String, CaseIterable, Equatable, Sendable {
+    case blink
+    case glanceLeft
+    case glanceRight
+    case glanceLeftThenRight
+}
+
+public struct IdleEyeOverride: Equatable, Sendable {
+    public var eyeKey: String?
+    public var gazeOffsetX: Double
+    public var gazeOffsetY: Double
+
+    public static let none = IdleEyeOverride(eyeKey: nil, gazeOffsetX: 0, gazeOffsetY: 0)
+
+    public init(eyeKey: String? = nil, gazeOffsetX: Double = 0, gazeOffsetY: Double = 0) {
+        self.eyeKey = eyeKey
+        self.gazeOffsetX = gazeOffsetX
+        self.gazeOffsetY = gazeOffsetY
+    }
+}
+
+/// Strictly sparse one-shot idle eye micro-animator (1.8–3.6s random interval, one-shot DispatchWorkItem).
+/// Zero repeating timers and zero idle render loops: every scheduled `DispatchWorkItem` is cancelled
+/// immediately when a burst finishes, or when the Mac sleeps, locks, hides, or leaves idle.
+@MainActor
+@Observable
+public final class LumiIdleEyeMicroAnimator {
+    public static let initialMinInterval: TimeInterval = 1.5
+    public static let initialMaxInterval: TimeInterval = 2.5
+    public static let minInterval: TimeInterval = 1.8
+    public static let maxInterval: TimeInterval = 3.6
+    public static let minGlanceHoldDuration: TimeInterval = 0.55
+    public static let maxGlanceHoldDuration: TimeInterval = 0.95
+    public static let glanceAmplitudeX: Double = 3.0
+    public static let blinkProbability: Double = 0.27
+
+    public private(set) var currentOverride: IdleEyeOverride = .none
+    public private(set) var frameVersion: Int = 0
+    public private(set) var isPlayingBurst: Bool = false
+    public private(set) var isSuspendedForSystemState: Bool = false
+    public private(set) var lastTriggeredKind: IdleEyeMicroKind? = nil
+
+    public var isBlinking: Bool {
+        currentOverride.eyeKey == "half" || currentOverride.eyeKey == "closed"
+    }
+
+    public var microOffsetX: CGFloat {
+        CGFloat(currentOverride.gazeOffsetX)
+    }
+
+    public var hasScheduledNextOneShot: Bool { nextOneShotWorkItem != nil }
+    public var hasActiveFrameStep: Bool { frameStepWorkItem != nil }
+
+    @ObservationIgnored private var isVisible: Bool = false
+    @ObservationIgnored private var isIdle: Bool = true
+    @ObservationIgnored private var isCalm: Bool = false
+    @ObservationIgnored private var isCursorHovering: Bool = false
+    @ObservationIgnored private var hasTriggeredInitialBurst: Bool = false
+    @ObservationIgnored private var scheduleGeneration: UInt64 = 0
+
+    @ObservationIgnored nonisolated(unsafe) private var nextOneShotWorkItem: DispatchWorkItem?
+    @ObservationIgnored nonisolated(unsafe) private var frameStepWorkItem: DispatchWorkItem?
+
+    @ObservationIgnored nonisolated(unsafe) private var sleepObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var wakeObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var lockObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var unlockObserver: NSObjectProtocol?
+
+    @ObservationIgnored private let randomUnit: () -> Double
+
+    public init(
+        installSystemObservers: Bool = true,
+        randomUnit: @escaping () -> Double = { Double.random(in: 0..<1) }
+    ) {
+        self.randomUnit = randomUnit
+        if installSystemObservers {
+            installObservers()
+        }
+    }
+
+    deinit {
+        nextOneShotWorkItem?.cancel()
+        frameStepWorkItem?.cancel()
+        if let sleepObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+        }
+        if let wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+        }
+        if let lockObserver {
+            DistributedNotificationCenter.default().removeObserver(lockObserver)
+        }
+        if let unlockObserver {
+            DistributedNotificationCenter.default().removeObserver(unlockObserver)
+        }
+    }
+
+    public func updateState(
+        isVisible: Bool,
+        isIdle: Bool,
+        isCalm: Bool,
+        isCursorHovering: Bool
+    ) {
+        self.isVisible = isVisible
+        self.isIdle = isIdle
+        self.isCalm = isCalm
+        self.isCursorHovering = isCursorHovering
+        reconcileScheduling()
+    }
+
+    public func handleSystemSleepOrLock() {
+        isSuspendedForSystemState = true
+        stopAndCancelAll()
+    }
+
+    public func handleSystemWakeOrUnlock() {
+        isSuspendedForSystemState = false
+        reconcileScheduling()
+    }
+
+    public func stopAndCancelAll() {
+        scheduleGeneration &+= 1
+        nextOneShotWorkItem?.cancel()
+        nextOneShotWorkItem = nil
+        frameStepWorkItem?.cancel()
+        frameStepWorkItem = nil
+        hasTriggeredInitialBurst = false
+        isPlayingBurst = false
+        if currentOverride != .none {
+            currentOverride = .none
+            frameVersion &+= 1
+        }
+    }
+
+    public static func pickKind(unit u: Double) -> IdleEyeMicroKind {
+        let clamped = min(max(u, 0), 0.9999)
+        if clamped < blinkProbability { return .blink }
+        if clamped < 0.53 { return .glanceLeft }
+        if clamped < 0.79 { return .glanceRight }
+        return .glanceLeftThenRight
+    }
+
+    public static func pickInitialDelay(unit u: Double) -> TimeInterval {
+        let clamped = min(max(u, 0), 0.9999)
+        return initialMinInterval + clamped * (initialMaxInterval - initialMinInterval)
+    }
+
+    public static func pickDelay(unit u: Double) -> TimeInterval {
+        let clamped = min(max(u, 0), 0.9999)
+        return minInterval + clamped * (maxInterval - minInterval)
+    }
+
+    public static func frames(for kind: IdleEyeMicroKind, holdUnit u: Double) -> [(override: IdleEyeOverride, duration: TimeInterval)] {
+        let clamped = min(max(u, 0), 0.9999)
+        let hold = minGlanceHoldDuration + clamped * (maxGlanceHoldDuration - minGlanceHoldDuration)
+        switch kind {
+        case .blink:
+            return [
+                (IdleEyeOverride(eyeKey: "half", gazeOffsetX: 0, gazeOffsetY: 0), 0.045),
+                (IdleEyeOverride(eyeKey: "closed", gazeOffsetX: 0, gazeOffsetY: 0), 0.085),
+                (IdleEyeOverride(eyeKey: "half", gazeOffsetX: 0, gazeOffsetY: 0), 0.045)
+            ]
+        case .glanceLeft:
+            return [
+                (IdleEyeOverride(eyeKey: nil, gazeOffsetX: -1.6, gazeOffsetY: 0), 0.060),
+                (IdleEyeOverride(eyeKey: nil, gazeOffsetX: -glanceAmplitudeX, gazeOffsetY: 0), hold),
+                (IdleEyeOverride(eyeKey: nil, gazeOffsetX: -1.4, gazeOffsetY: 0), 0.060)
+            ]
+        case .glanceRight:
+            return [
+                (IdleEyeOverride(eyeKey: nil, gazeOffsetX: 1.6, gazeOffsetY: 0), 0.060),
+                (IdleEyeOverride(eyeKey: nil, gazeOffsetX: glanceAmplitudeX, gazeOffsetY: 0), hold),
+                (IdleEyeOverride(eyeKey: nil, gazeOffsetX: 1.4, gazeOffsetY: 0), 0.060)
+            ]
+        case .glanceLeftThenRight:
+            let halfHoldLeft = max(0.28, hold * 0.46)
+            let halfHoldRight = max(0.28, hold * 0.54)
+            return [
+                (IdleEyeOverride(eyeKey: nil, gazeOffsetX: -1.6, gazeOffsetY: 0), 0.055),
+                (IdleEyeOverride(eyeKey: nil, gazeOffsetX: -glanceAmplitudeX, gazeOffsetY: 0), halfHoldLeft),
+                (IdleEyeOverride(eyeKey: nil, gazeOffsetX: 0, gazeOffsetY: 0), 0.065),
+                (IdleEyeOverride(eyeKey: nil, gazeOffsetX: glanceAmplitudeX, gazeOffsetY: 0), halfHoldRight),
+                (IdleEyeOverride(eyeKey: nil, gazeOffsetX: 1.4, gazeOffsetY: 0), 0.055)
+            ]
+        }
+    }
+
+    public func triggerBurstNow(kind: IdleEyeMicroKind? = nil) {
+        scheduleGeneration &+= 1
+        let gen = scheduleGeneration
+        nextOneShotWorkItem?.cancel()
+        nextOneShotWorkItem = nil
+        frameStepWorkItem?.cancel()
+        frameStepWorkItem = nil
+
+        let chosenKind = kind ?? pickKind()
+        lastTriggeredKind = chosenKind
+        hasTriggeredInitialBurst = true
+        isPlayingBurst = true
+
+        let burstFrames = Self.frames(for: chosenKind, holdUnit: randomUnit())
+        playFrame(index: 0, frames: burstFrames, generation: gen)
+    }
+
+    private func playFrame(index: Int, frames: [(IdleEyeOverride, TimeInterval)], generation: UInt64) {
+        guard scheduleGeneration == generation, canRunMicroAnimation, index < frames.count else {
+            frameStepWorkItem = nil
+            isPlayingBurst = false
+            if currentOverride != .none {
+                currentOverride = .none
+                frameVersion &+= 1
+            }
+            reconcileScheduling()
+            return
+        }
+
+        let (override, duration) = frames[index]
+        currentOverride = override
+        frameVersion &+= 1
+
+        let nextWork = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.scheduleGeneration == generation else { return }
+                self.playFrame(index: index + 1, frames: frames, generation: generation)
+            }
+        }
+        frameStepWorkItem = nextWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: nextWork)
+    }
+
+    private var canRunMicroAnimation: Bool {
+        isVisible && isIdle && !isCalm && !isCursorHovering && !isSuspendedForSystemState
+    }
+
+    private func reconcileScheduling() {
+        guard canRunMicroAnimation else {
+            stopAndCancelAll()
+            return
+        }
+        guard !isPlayingBurst, nextOneShotWorkItem == nil else { return }
+
+        let delay = hasTriggeredInitialBurst
+            ? Self.pickDelay(unit: randomUnit())
+            : Self.pickInitialDelay(unit: randomUnit())
+        let gen = scheduleGeneration
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.scheduleGeneration == gen, self.canRunMicroAnimation else { return }
+                self.nextOneShotWorkItem = nil
+                self.triggerBurstNow()
+            }
+        }
+        nextOneShotWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func pickKind() -> IdleEyeMicroKind {
+        Self.pickKind(unit: randomUnit())
+    }
+
+    private func installObservers() {
+        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.willSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemSleepOrLock()
+            }
+        }
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemWakeOrUnlock()
+            }
+        }
+
+        lockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemSleepOrLock()
+            }
+        }
+
+        unlockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemWakeOrUnlock()
+            }
+        }
     }
 }

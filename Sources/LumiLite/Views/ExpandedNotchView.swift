@@ -11,16 +11,26 @@ public struct ExpandedNotchView: View {
     @Namespace private var dockNamespace
     @State private var isDraggingTopBar = false
 
+    private let onDragBegan: ((CGPoint) -> Void)?
+    private let onDragChanged: ((CGPoint) -> Void)?
+    private let onDragEnded: ((CGPoint) -> Void)?
+
     public init(
         viewModel: NotchViewModel,
         palette: ThemePalette,
         contentTop: CGFloat,
-        isExpandSettled: Bool = true
+        isExpandSettled: Bool = true,
+        onDragBegan: ((CGPoint) -> Void)? = nil,
+        onDragChanged: ((CGPoint) -> Void)? = nil,
+        onDragEnded: ((CGPoint) -> Void)? = nil
     ) {
         self.viewModel = viewModel
         self.palette = palette
         self.contentTop = contentTop
         self.isExpandSettled = isExpandSettled
+        self.onDragBegan = onDragBegan
+        self.onDragChanged = onDragChanged
+        self.onDragEnded = onDragEnded
     }
 
     public var body: some View {
@@ -75,7 +85,7 @@ public struct ExpandedNotchView: View {
                     } label: {
                         EqualizerView(
                             style: viewModel.settings.eqStyle,
-                            color: viewModel.effectiveEqualizerColor,
+                            color: palette.legibleColor(viewModel.effectiveEqualizerColor),
                             isAnimating: viewModel.isMusicPlaying && viewModel.isExpanded
                         )
                         .padding(.horizontal, 6)
@@ -93,7 +103,7 @@ public struct ExpandedNotchView: View {
                         }
                     } label: {
                         HStack(spacing: 4) {
-                            MiniTimerRing(progress: viewModel.pomodoroTimer.progress, accent: palette.accent)
+                            MiniTimerRing(progress: viewModel.pomodoroTimer.progress, accent: palette.legibleColor(palette.accent))
                             Text(viewModel.pomodoroTimer.formattedRemaining)
                                 .font(.system(size: 11, weight: .semibold))
                                 .monospacedDigit()
@@ -123,15 +133,27 @@ public struct ExpandedNotchView: View {
                     let screenPt = NSEvent.mouseLocation
                     if !isDraggingTopBar {
                         isDraggingTopBar = true
-                        viewModel.beginPanelDrag(screenPoint: screenPt)
+                        if let onDragBegan {
+                            onDragBegan(screenPt)
+                        } else {
+                            viewModel.beginPanelDrag(screenPoint: screenPt)
+                        }
                     }
-                    viewModel.updatePanelDrag(screenPoint: screenPt)
+                    if let onDragChanged {
+                        onDragChanged(screenPt)
+                    } else {
+                        viewModel.updatePanelDrag(screenPoint: screenPt)
+                    }
                 }
                 .onEnded { _ in
                     let screenPt = NSEvent.mouseLocation
                     if isDraggingTopBar {
                         isDraggingTopBar = false
-                        viewModel.endPanelDrag(screenPoint: screenPt)
+                        if let onDragEnded {
+                            onDragEnded(screenPt)
+                        } else {
+                            viewModel.endPanelDrag(screenPoint: screenPt)
+                        }
                     }
                 }
         )
@@ -177,10 +199,9 @@ public struct ExpandedNotchView: View {
                 .allowsHitTesting(false)
             }
         }
-        .modifier(ConditionalBottomFadeMask(enabled: !usesSolidFadeOverlay && isExpandSettled))
         .clipped()
         .animation(TabTransitions.animation(for: viewModel.settings.tabAnim), value: viewModel.selectedPage)
-        .modifier(ConditionalElasticSwipe(
+        .modifier(ElasticSwipeModifier(
             enabled: viewModel.settings.tabAnim == .elastic && viewModel.selectedPage != .weather,
             onSwipeStep: { delta in
                 withAnimation(TabTransitions.animation(for: .elastic)) {
@@ -211,19 +232,13 @@ public struct ExpandedNotchView: View {
                 weatherAlertsEnabled: Binding(
                     get: { viewModel.settings.weatherAlerts },
                     set: { viewModel.settings.weatherAlerts = $0 }
-                )
+                ),
+                onPreviewWeatherAlert: { alert in
+                    viewModel.presentProactiveWeatherAlert(alert, isPreview: true)
+                }
             )
-        case .classes:
-            ScheduleTabContentView(
-                provider: viewModel.scheduleProvider,
-                campusID: viewModel.settings.campusProfile.logoID,
-                uiFacultyMode: viewModel.settings.campusProfile == .ui ? viewModel.settings.uiFacultyMode : nil,
-                palette: palette,
-                language: viewModel.settings.language,
-                onOpenCampusSettings: { viewModel.openCampusSettings() }
-            )
-        case .deadlines:
-            LMSTabView(viewModel: viewModel, palette: palette)
+        case .classes, .deadlines:
+            AcademicHubView(viewModel: viewModel, palette: palette)
         case .todo:
             TodoTabView(store: viewModel.todoStore, palette: palette, soundPlayer: viewModel.soundPlayer, settings: viewModel.settings)
         case .timer:
@@ -308,7 +323,7 @@ public struct ExpandedNotchView: View {
                                                 viewModel.selectPage(page)
                                             }
                                         } label: {
-                                            Text(page.title(
+                                            Text(page.dockTitle(
                                                 language: viewModel.settings.language,
                                                 campus: viewModel.settings.campusProfile,
                                                 uiFacultyMode: viewModel.settings.uiFacultyMode
@@ -336,6 +351,7 @@ public struct ExpandedNotchView: View {
                 .padding(3)
             }
             .background(Capsule().fill(palette.raised))
+            .overlay(Capsule().stroke(palette.rim, lineWidth: palette.isLight ? 0.65 : 0))
             .clipShape(Capsule())
             .frame(height: 34)
 
@@ -371,7 +387,8 @@ public struct ExpandedNotchView: View {
                         .background(
                             Circle()
                                 .fill(pinned ? palette.accent : palette.raised)
-                                .shadow(color: pinned ? palette.accent.opacity(0.45) : .clear, radius: 8)
+                                .overlay(Circle().stroke(palette.rim, lineWidth: (!pinned && palette.isLight) ? 0.65 : 0))
+                                .shadow(color: (!palette.isLight && pinned) ? palette.accent.opacity(0.45) : .clear, radius: palette.isLight ? 0 : 8)
                         )
                 }
                 .buttonStyle(.plain)
@@ -416,7 +433,7 @@ public struct ExpandedNotchView: View {
             VStack(spacing: 8) {
                 Image(systemName: viewModel.selectedPage == .apps ? "square.grid.2x2.fill" : "tray.and.arrow.down.fill")
                     .font(.system(size: 26, weight: .semibold))
-                    .foregroundStyle(palette.accent)
+                    .foregroundStyle(palette.legibleColor(palette.accent))
                 Text(label)
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(palette.foreground)
@@ -428,46 +445,22 @@ public struct ExpandedNotchView: View {
     }
 }
 
-private struct ConditionalBottomFadeMask: ViewModifier {
-    let enabled: Bool
-
-    func body(content: Content) -> some View {
-        if enabled {
-            content.mask(
-                VStack(spacing: 0) {
-                    Rectangle().fill(Color.black)
-                    LinearGradient(
-                        colors: [Color.black, Color.clear],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: 14)
-                }
-            )
-        } else {
-            content
-        }
-    }
-}
-
-private struct ConditionalElasticSwipe: ViewModifier {
+private struct ElasticSwipeModifier: ViewModifier {
     let enabled: Bool
     let onSwipeStep: (Int) -> Void
 
     func body(content: Content) -> some View {
-        if enabled {
-            content.gesture(
-                DragGesture(minimumDistance: 24)
-                    .onEnded { value in
-                        let dx = value.translation.width
-                        let predicted = value.predictedEndTranslation.width
-                        if abs(dx) >= 70 || abs(predicted) >= 140 {
-                            onSwipeStep(dx < 0 ? 1 : -1)
-                        }
+        content.gesture(
+            DragGesture(minimumDistance: 24)
+                .onEnded { value in
+                    guard enabled else { return }
+                    let dx = value.translation.width
+                    let predicted = value.predictedEndTranslation.width
+                    if abs(dx) >= 70 || abs(predicted) >= 140 {
+                        onSwipeStep(dx < 0 ? 1 : -1)
                     }
-            )
-        } else {
-            content
-        }
+                },
+            including: enabled ? .all : .subviews
+        )
     }
 }

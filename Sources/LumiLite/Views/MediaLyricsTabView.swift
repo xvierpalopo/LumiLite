@@ -128,7 +128,7 @@ public struct MediaLyricsTabView: View {
                 ZStack(alignment: .leading) {
                     Capsule().fill(palette.raised)
                     Capsule()
-                        .fill(palette.accent)
+                        .fill(palette.legibleAccent)
                         .frame(width: geo.size.width * CGFloat(ratio))
                 }
                 .contentShape(Rectangle())
@@ -192,7 +192,7 @@ public struct MediaLyricsTabView: View {
                                         Text(line.text.isEmpty ? "♪" : line.text)
                                             .font(.system(size: isActive ? 16.5 : 12.5, weight: isActive ? .bold : .medium))
                                             .foregroundStyle(isActive ? palette.foreground : palette.text3)
-                                            .shadow(color: isActive ? palette.accent.opacity(0.30) : .clear, radius: 6)
+                                            .shadow(color: (!palette.isLight && isActive) ? palette.accent.opacity(0.30) : .clear, radius: palette.isLight ? 0 : 6)
                                             .frame(maxWidth: .infinity, alignment: .leading)
                                             .padding(.vertical, isActive ? 2 : 0)
                                             .animation(.easeOut(duration: 0.22), value: isActive)

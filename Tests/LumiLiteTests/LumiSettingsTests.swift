@@ -13,6 +13,8 @@ struct LumiSettingsTests {
         #expect(s.theme == .dark)
         #expect(s.glassTint == .auto)
         #expect(abs(s.glassOpacity - 0.80) < 0.001)
+        #expect(abs(s.liquidGlassTransparency - LumiSettings.defaultLiquidGlassTransparency) < 0.001)
+        #expect(abs(LumiSettings.defaultLiquidGlassTransparency - 0.68) < 0.001)
         #expect(s.glassColor == .none)
         #expect(abs(s.glassShine - 1.0) < 0.001)
         #expect(s.gradientPreset == .accent)
@@ -115,6 +117,37 @@ struct LumiSettingsTests {
         #expect(reloaded.settings.accentHex == "#60a5fa")
         #expect(reloaded.settings.accentFromMusic == false)
         #expect(reloaded.settings.callMe.count == 24)
+    }
+
+    @Test("LiquidGlassTransparency clamps out-of-range/NaN values and persists via SettingsStore")
+    func liquidGlassTransparencyClampingAndPersistence() throws {
+        #expect(abs(LumiSettings.clampedLiquidGlassTransparency(-0.5) - LumiSettings.minLiquidGlassTransparency) < 0.0001)
+        #expect(abs(LumiSettings.clampedLiquidGlassTransparency(1.5) - LumiSettings.maxLiquidGlassTransparency) < 0.0001)
+        #expect(abs(LumiSettings.clampedLiquidGlassTransparency(.nan) - LumiSettings.defaultLiquidGlassTransparency) < 0.0001)
+        #expect(abs(LumiSettings.clampedLiquidGlassTransparency(.infinity) - LumiSettings.defaultLiquidGlassTransparency) < 0.0001)
+        #expect(abs(LumiSettings.clampedLiquidGlassTransparency(0.52) - 0.52) < 0.0001)
+
+        let legacyData = Data("{\"theme\":\"glass\"}".utf8)
+        let decodedLegacy = try JSONDecoder().decode(LumiSettings.self, from: legacyData)
+        #expect(abs(decodedLegacy.liquidGlassTransparency - LumiSettings.defaultLiquidGlassTransparency) < 0.0001)
+
+        let outOfRangeData = Data("{\"liquidGlassTransparency\":2.5}".utf8)
+        let decodedClamped = try JSONDecoder().decode(LumiSettings.self, from: outOfRangeData)
+        #expect(abs(decodedClamped.liquidGlassTransparency - LumiSettings.maxLiquidGlassTransparency) < 0.0001)
+
+        let suiteName = "com.lumilite.tests.glass.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = SettingsStore(userDefaults: defaults, key: "test.glass.settings")
+        store.setLiquidGlassTransparency(0.82)
+        #expect(abs(store.settings.liquidGlassTransparency - 0.82) < 0.0001)
+
+        let reloaded = SettingsStore(userDefaults: defaults, key: "test.glass.settings")
+        #expect(abs(reloaded.settings.liquidGlassTransparency - 0.82) < 0.0001)
+
+        reloaded.resetLiquidGlassTransparency()
+        #expect(abs(reloaded.settings.liquidGlassTransparency - LumiSettings.defaultLiquidGlassTransparency) < 0.0001)
     }
 
     @Test("ClipboardHistoryStore enforces secret skipping, max 10 items, 600 chars, and auto-clear")

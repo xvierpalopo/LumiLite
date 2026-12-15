@@ -57,8 +57,15 @@ public final class SocialCoordinator {
     }
 
     public func connectRealtimeIfSignedIn() {
-        guard isSignedIn, let session = authClient.loadStoredSession() else { return }
-        realtimeClient.connect(session: session, studyGroupIds: groups.map(\.id))
+        guard isSignedIn else { return }
+        Task { [weak self] in
+            await self?.bootstrapSignedInSession()
+        }
+    }
+
+    public func clearNotice() {
+        errorMessage = nil
+        statusMessage = nil
     }
 
     // MARK: - Authentication & Fallback
@@ -187,17 +194,22 @@ public final class SocialCoordinator {
         defer { isBusy = false }
 
         do {
-            let session = try await authClient.validSession()
-            async let profileTask = socialClient.fetchProfile(userId: session.userId, accessToken: session.accessToken)
-            async let friendsTask = socialClient.fetchFriendships(userId: session.userId, accessToken: session.accessToken)
-            async let groupsTask = socialClient.fetchGroups(userId: session.userId, accessToken: session.accessToken)
+            try await withFreshSession { session in
+                async let profileTask = socialClient.fetchProfile(userId: session.userId, accessToken: session.accessToken)
+                async let friendsTask = socialClient.fetchFriendships(userId: session.userId, accessToken: session.accessToken)
+                async let groupsTask = socialClient.fetchGroups(userId: session.userId, accessToken: session.accessToken)
 
-            self.currentProfile = try await profileTask
-            let fetchedFriends = try await friendsTask
-            self.friends = mergePresences(into: fetchedFriends, presences: realtimeClient.friendPresences, userId: session.userId)
-            self.groups = try await groupsTask
+                if let prof = try? await profileTask {
+                    self.currentProfile = prof
+                }
+                let fetchedFriends = try await friendsTask
+                self.friends = mergePresences(into: fetchedFriends, presences: realtimeClient.friendPresences, userId: session.userId)
+                if let fetchedGroups = try? await groupsTask {
+                    self.groups = fetchedGroups
+                }
 
-            await refreshLeaderboard(window: selectedLeaderboardWindow, groupId: selectedLeaderboardGroupId)
+                await refreshLeaderboard(window: selectedLeaderboardWindow, groupId: selectedLeaderboardGroupId)
+            }
         } catch let err as SocialError {
             handleSocialError(err)
         } catch {
@@ -226,17 +238,42 @@ public final class SocialCoordinator {
     public func sendFriendRequest(to targetUserId: String) async {
         guard isSignedIn else { return }
         do {
-            let session = try await authClient.validSession()
-            let entry = try await socialClient.sendFriendRequest(
-                from: session.userId,
-                to: targetUserId,
-                accessToken: session.accessToken
-            )
+            let matchedProfile = searchResults.first(where: { $0.id == targetUserId })
+            var entry = try await withFreshSession { session in
+                try await socialClient.sendFriendRequest(
+                    from: session.userId,
+                    to: targetUserId,
+                    accessToken: session.accessToken
+                )
+            }
+            if entry.peerProfile == nil {
+                entry.peerProfile = matchedProfile
+            }
             if !friends.contains(where: { $0.id == entry.id }) {
                 friends.append(entry)
             }
             searchResults.removeAll { $0.id == targetUserId }
             statusMessage = "Friend request sent."
+        } catch let err as SocialError {
+            handleSocialError(err)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func declineOrRemoveFriendship(peerId: String) async {
+        guard isSignedIn else { return }
+        do {
+            let uid = try await withFreshSession { session -> String in
+                try await socialClient.removeFriendship(
+                    userId: session.userId,
+                    peerId: peerId,
+                    accessToken: session.accessToken
+                )
+                return session.userId
+            }
+            friends.removeAll { $0.peerId(for: uid) == peerId }
+            directMessages.removeValue(forKey: peerId)
         } catch let err as SocialError {
             handleSocialError(err)
         } catch {
@@ -377,6 +414,12 @@ public final class SocialCoordinator {
         let client = socialClient
         let auth = authClient
 
+        auth.onSessionRefreshed = { [weak self] refreshed in
+            Task { @MainActor [weak self] in
+                self?.realtimeClient.updateAccessToken(refreshed)
+            }
+        }
+
         realtimeClient.onLastSeenTick = { userId, token in
             try? await client.updateLastSeen(userId: userId, date: Date(), accessToken: token)
         }
@@ -439,6 +482,49 @@ public final class SocialCoordinator {
             return
         }
         accountMode = .signedIn(userId: session.userId, email: session.email)
+    }
+
+    private func bootstrapSignedInSession() async {
+        do {
+            let session = try await authClient.validSession()
+            realtimeClient.connect(session: session, studyGroupIds: groups.map(\.id))
+            await refreshAll()
+        } catch let err as SocialError {
+            switch err {
+            case .unauthorized, .invalidCredentials:
+                realtimeClient.disconnect()
+                accountMode = .signedOut
+            default:
+                handleSocialError(err)
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func withFreshSession<T>(_ operation: (SocialSession) async throws -> T) async throws -> T {
+        let session = try await authClient.validSession()
+        do {
+            return try await operation(session)
+        } catch let err as SocialError {
+            if case .unauthorized = err {
+                do {
+                    let refreshed = try await authClient.refreshSession()
+                    realtimeClient.updateAccessToken(refreshed)
+                    return try await operation(refreshed)
+                } catch let refreshErr as SocialError {
+                    if case .unauthorized = refreshErr {
+                        realtimeClient.disconnect()
+                        accountMode = .signedOut
+                    } else if case .invalidCredentials = refreshErr {
+                        realtimeClient.disconnect()
+                        accountMode = .signedOut
+                    }
+                    throw refreshErr
+                }
+            }
+            throw err
+        }
     }
 
     private func activateSignedInSession(_ session: SocialSession) async {

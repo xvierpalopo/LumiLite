@@ -7,9 +7,6 @@ public struct CollapsedNotchView: View {
     let palette: ThemePalette
     let layout: NotchLayoutSpec
 
-    @State private var isDragActive = false
-    @State private var suppressNextTap = false
-
     public init(viewModel: NotchViewModel, palette: ThemePalette, layout: NotchLayoutSpec) {
         self.viewModel = viewModel
         self.palette = palette
@@ -22,22 +19,28 @@ public struct CollapsedNotchView: View {
         let contentHeight = max(0, bodyH - layout.contentTop)
 
         VStack(spacing: 0) {
-            if layout.contentTop > 0 {
-                Color.clear
-                    .frame(height: layout.contentTop)
-            }
+            Color.clear
+                .frame(height: max(0, layout.contentTop))
 
             Group {
                 if let alert = viewModel.activeAlert {
                     alertView(alert)
+                        .transition(.opacity)
                 } else if viewModel.isPeeking {
                     peekView
+                        .transition(.opacity)
+                } else if case .sideDocked = layout.dockMode {
+                    sideDockedIdleView
+                        .transition(.opacity)
                 } else if layout.isPhysicalNotchIdle {
                     physicalNotchIdleView
+                        .transition(.opacity)
                 } else if layout.hasLiveStrip {
                     liveStripView
+                        .transition(.opacity)
                 } else {
                     standardIdleView
+                        .transition(.opacity)
                 }
             }
             .frame(width: bodyW, height: contentHeight, alignment: .center)
@@ -45,49 +48,16 @@ public struct CollapsedNotchView: View {
         }
         .frame(width: bodyW, height: bodyH, alignment: .top)
         .contentShape(Rectangle())
-        .onTapGesture {
-            guard !suppressNextTap, !viewModel.isDraggingPanel else { return }
-            handleTap()
-        }
-        .gesture(
-            DragGesture(minimumDistance: 6)
-                .onChanged { _ in
-                    let screenPt = NSEvent.mouseLocation
-                    if !isDragActive {
-                        isDragActive = true
-                        suppressNextTap = true
-                        viewModel.beginPanelDrag(screenPoint: screenPt)
-                    }
-                    viewModel.updatePanelDrag(screenPoint: screenPt)
-                }
-                .onEnded { _ in
-                    let screenPt = NSEvent.mouseLocation
-                    if isDragActive {
-                        isDragActive = false
-                        viewModel.endPanelDrag(screenPoint: screenPt)
-                    }
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                        suppressNextTap = false
-                    }
-                }
-        )
         .contextMenu {
             Button(viewModel.settings.language == .id ? "Reset posisi ke Notch" : "Reset position to Notch") {
                 viewModel.resetPositionToNotch()
             }
         }
-    }
-
-    private func handleTap() {
-        viewModel.soundPlayer.play(.tap, settings: viewModel.settings)
-        if case .nowPlaying = viewModel.activeAlert {
-            viewModel.onRequestExpand?(.media)
-        } else if case .pomodoroDone = viewModel.activeAlert {
-            viewModel.onRequestExpand?(.timer)
-        } else if case .lumiDeadline = viewModel.activeAlert {
-            viewModel.onRequestExpand?(.deadlines)
-        } else {
-            viewModel.onRequestExpand?(nil)
+        .onAppear {
+            viewModel.syncIdleEyeMicroAnimator()
+        }
+        .onChange(of: layout.hasLiveStrip) { _, _ in
+            viewModel.syncIdleEyeMicroAnimator()
         }
     }
 
@@ -102,10 +72,15 @@ public struct CollapsedNotchView: View {
                 if viewModel.settings.lumi {
                     LumiEyesView(
                         look: look,
-                        height: 22,
+                        height: 17,
                         mood: .idle,
                         cursorOffset: viewModel.lumiCursorOffset,
-                        isCalm: viewModel.settings.lumiCalm
+                        isCalm: viewModel.settings.lumiCalm,
+                        enableIdleMicroAnimation: viewModel.shouldRunIdleMascotMicroAnimation,
+                        isCursorHovering: viewModel.isHoveringNotch,
+                        idleMicroAnimator: viewModel.idleEyeMicroAnimator,
+                        isLightSurface: palette.isLight,
+                        lightSurfaceInkHex: palette.mascotEyeInkHex
                     )
                     .offset(x: CGFloat(look.x * 0.25), y: CGFloat(look.y * 0.5))
                 }
@@ -128,20 +103,97 @@ public struct CollapsedNotchView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, 4)
     }
 
-    // MARK: - 2. Standard Idle Pill (non-notch display or floating)
+    // MARK: - 1b. Side-Docked Vertical Tab (Left / Right Screen Wall)
+
+    private var sideDockedIdleView: some View {
+        let showEyes = viewModel.settings.lumi
+        let showTimer = viewModel.pomodoroTimer.isRunning
+        let showEq = !showTimer && viewModel.isMusicPlaying && viewModel.settings.idleBars
+        let showClock = !showTimer && !showEq && (!viewModel.settings.lumi || viewModel.settings.lumiClock)
+        let hasSecondary = showTimer || showEq || showClock
+
+        return VStack(alignment: .center, spacing: 0) {
+            Spacer(minLength: 0)
+
+            if showEyes {
+                LumiEyesView(
+                    look: viewModel.settings.lumiLook,
+                    height: 14,
+                    mood: .idle,
+                    cursorOffset: viewModel.lumiCursorOffset,
+                    isCalm: viewModel.settings.lumiCalm,
+                    enableIdleMicroAnimation: viewModel.shouldRunIdleMascotMicroAnimation,
+                    isCursorHovering: viewModel.isHoveringNotch,
+                    idleMicroAnimator: viewModel.idleEyeMicroAnimator,
+                    showHalo: false,
+                    isLightSurface: palette.isLight,
+                    lightSurfaceInkHex: palette.mascotEyeInkHex
+                )
+                .frame(maxWidth: .infinity, alignment: .center)
+            }
+
+            if showEyes && hasSecondary {
+                Spacer(minLength: showClock ? 16 : 22)
+                    .frame(maxHeight: showClock ? 20 : 26)
+            }
+
+            if showTimer {
+                MiniTimerRing(progress: viewModel.pomodoroTimer.progress, accent: palette.legibleColor(palette.accent))
+                    .frame(maxWidth: .infinity, alignment: .center)
+            } else if showEq {
+                EqualizerView(
+                    style: viewModel.settings.eqStyle,
+                    color: palette.legibleColor(viewModel.effectiveEqualizerColor),
+                    isAnimating: viewModel.isMusicPlaying && !viewModel.isExpanded
+                )
+                .frame(maxWidth: .infinity, alignment: .center)
+            } else if showClock {
+                let comps = viewModel.formattedClock(viewModel.currentMinuteDate).split(separator: ":")
+                if comps.count == 2 {
+                    VStack(spacing: 1) {
+                        Text(String(comps[0]))
+                        Text(String(comps[1]))
+                    }
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(palette.foreground)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                } else {
+                    Text(viewModel.formattedClock(viewModel.currentMinuteDate))
+                        .font(.system(size: 11, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(palette.foreground)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 16)
+        .padding(.horizontal, 4)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+    }
+
+    // MARK: - 2. Standard Idle Pill (non-notch display or bottom)
 
     private var standardIdleView: some View {
         HStack(spacing: 8) {
             if viewModel.settings.lumi {
                 LumiEyesView(
                     look: viewModel.settings.lumiLook,
-                    height: 22,
+                    height: 17,
                     mood: .idle,
                     cursorOffset: viewModel.lumiCursorOffset,
-                    isCalm: viewModel.settings.lumiCalm
+                    isCalm: viewModel.settings.lumiCalm,
+                    enableIdleMicroAnimation: viewModel.shouldRunIdleMascotMicroAnimation,
+                    isCursorHovering: viewModel.isHoveringNotch,
+                    idleMicroAnimator: viewModel.idleEyeMicroAnimator,
+                    isLightSurface: palette.isLight,
+                    lightSurfaceInkHex: palette.mascotEyeInkHex
                 )
             }
 
@@ -153,7 +205,7 @@ public struct CollapsedNotchView: View {
                     .lineLimit(1)
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
     }
 
     // MARK: - 3. Compact 34 pt Live Lyrics / Active Music / Status Strip (below notch)
@@ -170,7 +222,7 @@ public struct CollapsedNotchView: View {
             MarqueeTextView(
                 text: lyricText,
                 font: .system(size: fontSize - 1, weight: .semibold),
-                color: isUrgentDeadlineActive ? ThemePalette.danger : palette.foreground,
+                color: isUrgentDeadlineActive ? palette.dangerColor : palette.foreground,
                 marqueeEnabled: viewModel.settings.lyricOverflowMarquee
             )
             .id(lyricText)
@@ -206,44 +258,46 @@ public struct CollapsedNotchView: View {
                         .fill(palette.raised)
                     Image(systemName: "music.note")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(palette.accent)
+                        .foregroundStyle(palette.legibleColor(palette.accent))
                 }
                 .frame(width: 22, height: 22)
             }
         } else if viewModel.pomodoroTimer.isRunning {
             Image(systemName: "timer")
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(palette.accent)
+                .foregroundStyle(palette.legibleColor(palette.accent))
         } else if isUrgentDeadlineActive {
             if viewModel.settings.lumi {
                 LumiPixelMascotView(
                     look: viewModel.settings.lumiLook,
-                    height: 20,
+                    height: 16,
                     body: false,
                     mood: .due3h,
-                    isCalm: viewModel.settings.lumiCalm
+                    isCalm: viewModel.settings.lumiCalm,
+                    isLightSurface: palette.isLight,
+                    lightSurfaceInkHex: palette.mascotEyeInkHex
                 )
             } else {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(ThemePalette.danger)
+                    .foregroundStyle(palette.dangerColor)
             }
         } else if viewModel.settings.idle == .weather {
             Image(systemName: "cloud.sun.fill")
                 .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(ThemePalette.info)
+                .foregroundStyle(palette.infoColor)
         }
     }
 
     private var liveTrailZone: some View {
         HStack(spacing: 6) {
             if viewModel.pomodoroTimer.isRunning {
-                MiniTimerRing(progress: viewModel.pomodoroTimer.progress, accent: palette.accent)
+                MiniTimerRing(progress: viewModel.pomodoroTimer.progress, accent: palette.legibleColor(palette.accent))
             }
             if viewModel.isMusicPlaying && viewModel.settings.idleBars {
                 EqualizerView(
                     style: viewModel.settings.eqStyle,
-                    color: viewModel.effectiveEqualizerColor,
+                    color: palette.legibleColor(viewModel.effectiveEqualizerColor),
                     isAnimating: viewModel.isMusicPlaying && !viewModel.isExpanded
                 )
             }
@@ -251,9 +305,12 @@ public struct CollapsedNotchView: View {
     }
 
     private var isUrgentDeadlineActive: Bool {
-        !viewModel.pomodoroTimer.isRunning
-            && viewModel.settings.deadlineAlert
-            && viewModel.deadlineStore.urgentDeadline(now: viewModel.currentMinuteDate) != nil
+        guard !viewModel.pomodoroTimer.isRunning, viewModel.settings.deadlineAlert else { return false }
+        if viewModel.isLMSConnected,
+           LMSDeadlineAlertEvaluator.urgentStripDeadline(from: viewModel.activeLMSDeadlines, now: viewModel.currentMinuteDate) != nil {
+            return true
+        }
+        return viewModel.deadlineStore.urgentDeadline(now: viewModel.currentMinuteDate) != nil
     }
 
     // MARK: - 4. Peek Mode (Hover Preview, 40 pt, auto-closes after 700ms)
@@ -273,7 +330,7 @@ public struct CollapsedNotchView: View {
                 if viewModel.settings.idleBars {
                     EqualizerView(
                         style: viewModel.settings.eqStyle,
-                        color: viewModel.effectiveEqualizerColor,
+                        color: palette.legibleColor(viewModel.effectiveEqualizerColor),
                         isAnimating: viewModel.isMusicPlaying
                     )
                 }
@@ -281,10 +338,14 @@ public struct CollapsedNotchView: View {
                 if viewModel.settings.lumi {
                     LumiEyesView(
                         look: viewModel.settings.lumiLook,
-                        height: 22,
+                        height: 16,
                         mood: .idle,
                         cursorOffset: viewModel.lumiCursorOffset,
-                        isCalm: viewModel.settings.lumiCalm
+                        isCalm: viewModel.settings.lumiCalm,
+                        enableIdleMicroAnimation: false,
+                        isCursorHovering: viewModel.isHoveringNotch,
+                        isLightSurface: palette.isLight,
+                        lightSurfaceInkHex: palette.mascotEyeInkHex
                     )
                 }
 
@@ -307,8 +368,8 @@ public struct CollapsedNotchView: View {
                             .monospacedDigit()
                             .foregroundStyle(
                                 viewModel.batteryMonitor.state.isCharging
-                                    ? ThemePalette.charge
-                                    : (viewModel.batteryMonitor.state.percentage <= 20 ? ThemePalette.warn : palette.text2)
+                                    ? palette.chargeColor
+                                    : (viewModel.batteryMonitor.state.percentage <= 20 ? palette.warnColor : palette.text2)
                             )
                     }
 
@@ -317,7 +378,7 @@ public struct CollapsedNotchView: View {
                         Text("·").foregroundStyle(palette.text3)
                         Text("\(dueCount) due")
                             .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(ThemePalette.warn)
+                            .foregroundStyle(palette.warnColor)
                     }
                 }
                 .lineLimit(1)
@@ -335,7 +396,7 @@ public struct CollapsedNotchView: View {
         case .volume(let level, let isMuted):
             segmentedHUD(
                 icon: isMuted || level <= 0.001 ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                iconColor: isMuted ? ThemePalette.danger : palette.foreground,
+                iconColor: isMuted ? palette.dangerColor : palette.foreground,
                 level: isMuted ? 0 : Double(level),
                 label: isMuted ? "Muted" : "\(Int((level * 100).rounded()))%"
             )
@@ -343,7 +404,7 @@ public struct CollapsedNotchView: View {
         case .brightness(let level):
             segmentedHUD(
                 icon: "sun.max.fill",
-                iconColor: ThemePalette.warn,
+                iconColor: palette.warnColor,
                 level: Double(level),
                 label: "\(Int((level * 100).rounded()))%"
             )
@@ -362,7 +423,7 @@ public struct CollapsedNotchView: View {
                             .fill(palette.raised)
                         Image(systemName: "music.note")
                             .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(palette.accent)
+                            .foregroundStyle(palette.legibleColor(palette.accent))
                     }
                     .frame(width: 36, height: 36)
                 }
@@ -382,7 +443,7 @@ public struct CollapsedNotchView: View {
 
                 EqualizerView(
                     style: viewModel.settings.eqStyle,
-                    color: viewModel.effectiveEqualizerColor,
+                    color: palette.legibleColor(viewModel.effectiveEqualizerColor),
                     isAnimating: true
                 )
             }
@@ -391,7 +452,7 @@ public struct CollapsedNotchView: View {
         case .battery(let percentage, let isCharging, let isPluggedIn, let isLow):
             generalAlertRow(
                 icon: isLow ? "battery.25" : (isCharging ? "bolt.fill" : (isPluggedIn ? "powerplug.fill" : "battery.75")),
-                iconColor: isLow ? ThemePalette.danger : (isCharging ? ThemePalette.charge : palette.foreground),
+                iconColor: isLow ? palette.dangerColor : (isCharging ? palette.chargeColor : palette.foreground),
                 title: isLow ? "Low Battery" : (isCharging ? "Charging" : (isPluggedIn ? "Power Connected" : "On Battery")),
                 trailing: "\(percentage)%"
             )
@@ -399,7 +460,7 @@ public struct CollapsedNotchView: View {
         case .lockKey(let name, let isOn):
             generalAlertRow(
                 icon: isOn ? "capslock.fill" : "capslock",
-                iconColor: isOn ? palette.accent : palette.text2,
+                iconColor: isOn ? palette.legibleColor(palette.accent) : palette.text2,
                 title: name,
                 trailing: isOn ? "ON" : "OFF"
             )
@@ -407,7 +468,7 @@ public struct CollapsedNotchView: View {
         case .pomodoroDone(let phase):
             generalAlertRow(
                 icon: "checkmark.circle.fill",
-                iconColor: ThemePalette.charge,
+                iconColor: palette.chargeColor,
                 title: "\(phase.rawValue) complete",
                 trailing: "Done"
             )
@@ -415,7 +476,7 @@ public struct CollapsedNotchView: View {
         case .status(let title, let subtitle):
             generalAlertRow(
                 icon: "sparkles",
-                iconColor: palette.accent,
+                iconColor: palette.legibleColor(palette.accent),
                 title: title,
                 trailing: subtitle
             )
@@ -430,7 +491,83 @@ public struct CollapsedNotchView: View {
                 duration: dur
             )
             .id(deadlineState.id)
+
+        case .weatherProactive(let weatherAlert):
+            proactiveWeatherBanner(weatherAlert)
         }
+    }
+
+    private func proactiveWeatherBanner(_ alert: ProactiveWeatherAlert) -> some View {
+        let isID = viewModel.settings.language == .id
+        let toneColor: Color = {
+            switch alert.accentTone {
+            case .info: return palette.infoColor
+            case .warn: return palette.warnColor
+            case .danger: return palette.dangerColor
+            }
+        }()
+        let symbolName: String = {
+            switch alert.kind {
+            case .rainyToday: return "cloud.rain.fill"
+            case .hotToday: return "thermometer.sun.fill"
+            case .highUVToday: return "sun.max.trianglebadge.exclamationmark.fill"
+            }
+        }()
+
+        return HStack(spacing: 10) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(toneColor.opacity(0.18))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .stroke(toneColor.opacity(0.35), lineWidth: 0.75)
+                    )
+                Image(systemName: symbolName)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(toneColor)
+            }
+            .frame(width: 34, height: 34)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(alert.title)
+                    .font(.system(size: 12.5, weight: .bold))
+                    .foregroundStyle(palette.foreground)
+                    .lineLimit(1)
+
+                Text(alert.subtitle)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(palette.text2)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 4)
+
+            HStack(spacing: 5) {
+                Button(isID ? "Cuaca" : "Weather") {
+                    viewModel.openWeatherFromAlert()
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(palette.isLight ? .white : palette.onAccent)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(toneColor))
+
+                Button {
+                    viewModel.dismissAlert()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(palette.text2)
+                        .frame(width: 22, height: 22)
+                        .background(Circle().fill(palette.raised))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
     }
 
     private func segmentedHUD(icon: String, iconColor: Color, level: Double, label: String) -> some View {
@@ -444,7 +581,7 @@ public struct CollapsedNotchView: View {
             HStack(spacing: 3) {
                 ForEach(0..<16, id: \.self) { idx in
                     RoundedRectangle(cornerRadius: 1.5, style: .continuous)
-                        .fill(idx < filledTicks ? palette.accent : palette.raised)
+                        .fill(idx < filledTicks ? palette.legibleColor(palette.accent) : palette.raised)
                         .frame(height: 8)
                 }
             }

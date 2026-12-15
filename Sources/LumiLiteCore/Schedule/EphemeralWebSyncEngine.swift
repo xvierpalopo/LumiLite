@@ -4,7 +4,7 @@ import Foundation
 
 // MARK: - Ephemeral WebView Sync Types
 
-public enum EphemeralScriptInjectionTime: Sendable {
+public enum EphemeralScriptInjectionTime: Equatable, Sendable {
     case atDocumentStart
     case atDocumentEnd
 
@@ -16,7 +16,7 @@ public enum EphemeralScriptInjectionTime: Sendable {
     }
 }
 
-public struct EphemeralUserScript: Sendable {
+public struct EphemeralUserScript: Equatable, Sendable {
     public let source: String
     public let injectionTime: EphemeralScriptInjectionTime
     public let forMainFrameOnly: Bool
@@ -82,6 +82,7 @@ public struct EphemeralWebSyncRequest: Sendable {
     public let completionHostSuffixes: [String]
     public let requiredPayloadKeys: Set<String>
     public let capturePageHTMLOnCompletion: Bool
+    public let notFoundFallbackURL: URL?
     public let timeout: TimeInterval
 
     public init(
@@ -96,6 +97,7 @@ public struct EphemeralWebSyncRequest: Sendable {
         completionHostSuffixes: [String] = [],
         requiredPayloadKeys: Set<String> = [],
         capturePageHTMLOnCompletion: Bool = false,
+        notFoundFallbackURL: URL? = nil,
         timeout: TimeInterval = 300
     ) {
         self.title = title
@@ -109,12 +111,20 @@ public struct EphemeralWebSyncRequest: Sendable {
         self.completionHostSuffixes = completionHostSuffixes
         self.requiredPayloadKeys = requiredPayloadKeys
         self.capturePageHTMLOnCompletion = capturePageHTMLOnCompletion
+        self.notFoundFallbackURL = notFoundFallbackURL
         self.timeout = timeout
     }
 }
 
+public enum EphemeralNavigationActionDecision: Equatable, Sendable {
+    case allow
+    case cancel
+    case upgradeToHTTPS(URL)
+}
+
 public struct EphemeralWebSyncResult: Equatable, Sendable {
     public let finalURL: URL?
+    public let lastHTTPStatusCode: Int?
     public let interceptedPayloads: [String: String]
     public let cookies: [CapturedCookie]
     public let localStorageValue: String?
@@ -122,12 +132,14 @@ public struct EphemeralWebSyncResult: Equatable, Sendable {
 
     public init(
         finalURL: URL? = nil,
+        lastHTTPStatusCode: Int? = nil,
         interceptedPayloads: [String: String] = [:],
         cookies: [CapturedCookie] = [],
         localStorageValue: String? = nil,
         pageHTML: String? = nil
     ) {
         self.finalURL = finalURL
+        self.lastHTTPStatusCode = lastHTTPStatusCode
         self.interceptedPayloads = interceptedPayloads
         self.cookies = cookies
         self.localStorageValue = localStorageValue
@@ -168,6 +180,120 @@ public protocol EphemeralWebSyncRunning: AnyObject {
     func cancel()
 }
 
+public struct EphemeralWebSyncStep: Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let startURL: URL
+    public let allowedHosts: Set<String>
+    public let userScripts: [EphemeralUserScript]
+    public let messageHandlerName: String
+    public let cookiesTargetURL: URL?
+    public let cookieNamesToCapture: Set<String>
+    public let localStorageKey: String?
+    public let completionHostSuffixes: [String]
+    public let requiredPayloadKeys: Set<String>
+    public let capturePageHTMLOnCompletion: Bool
+    public let postLoadJavaScript: String?
+    public let notFoundFallbackURL: URL?
+    public let timeout: TimeInterval
+
+    public init(
+        id: String,
+        title: String,
+        startURL: URL,
+        allowedHosts: Set<String> = [],
+        userScripts: [EphemeralUserScript] = [],
+        messageHandlerName: String = "lumiSync",
+        cookiesTargetURL: URL? = nil,
+        cookieNamesToCapture: Set<String> = [],
+        localStorageKey: String? = nil,
+        completionHostSuffixes: [String] = [],
+        requiredPayloadKeys: Set<String> = [],
+        capturePageHTMLOnCompletion: Bool = false,
+        postLoadJavaScript: String? = nil,
+        notFoundFallbackURL: URL? = nil,
+        timeout: TimeInterval = 180
+    ) {
+        self.id = id
+        self.title = title
+        self.startURL = startURL
+        self.allowedHosts = allowedHosts
+        self.userScripts = userScripts
+        self.messageHandlerName = messageHandlerName
+        self.cookiesTargetURL = cookiesTargetURL
+        self.cookieNamesToCapture = cookieNamesToCapture
+        self.localStorageKey = localStorageKey
+        self.completionHostSuffixes = completionHostSuffixes
+        self.requiredPayloadKeys = requiredPayloadKeys
+        self.capturePageHTMLOnCompletion = capturePageHTMLOnCompletion
+        self.postLoadJavaScript = postLoadJavaScript
+        self.notFoundFallbackURL = notFoundFallbackURL
+        self.timeout = timeout
+    }
+
+    func toSyncRequest() -> EphemeralWebSyncRequest {
+        EphemeralWebSyncRequest(
+            title: title,
+            startURL: startURL,
+            allowedHosts: allowedHosts,
+            userScripts: userScripts,
+            messageHandlerName: messageHandlerName,
+            cookiesTargetURL: cookiesTargetURL,
+            cookieNamesToCapture: cookieNamesToCapture,
+            localStorageKey: localStorageKey,
+            completionHostSuffixes: completionHostSuffixes,
+            requiredPayloadKeys: requiredPayloadKeys,
+            capturePageHTMLOnCompletion: capturePageHTMLOnCompletion,
+            notFoundFallbackURL: notFoundFallbackURL,
+            timeout: timeout
+        )
+    }
+}
+
+public struct EphemeralWebSequenceRequest: Equatable, Sendable {
+    public let windowTitle: String
+    public let allowedHosts: Set<String>
+    public let steps: [EphemeralWebSyncStep]
+    public let totalTimeout: TimeInterval
+
+    public init(
+        windowTitle: String,
+        allowedHosts: Set<String> = [],
+        steps: [EphemeralWebSyncStep],
+        totalTimeout: TimeInterval = 360
+    ) {
+        self.windowTitle = windowTitle
+        self.allowedHosts = allowedHosts
+        self.steps = steps
+        self.totalTimeout = totalTimeout
+    }
+}
+
+public struct EphemeralWebStepOutcome: Equatable, Sendable {
+    public let stepID: String
+    public let result: EphemeralWebSyncResult?
+    public let errorMessage: String?
+
+    public init(stepID: String, result: EphemeralWebSyncResult?, errorMessage: String? = nil) {
+        self.stepID = stepID
+        self.result = result
+        self.errorMessage = errorMessage
+    }
+}
+
+public struct EphemeralWebSequenceResult: Equatable, Sendable {
+    public let stepOutcomes: [EphemeralWebStepOutcome]
+
+    public init(stepOutcomes: [EphemeralWebStepOutcome]) {
+        self.stepOutcomes = stepOutcomes
+    }
+}
+
+@MainActor
+public protocol EphemeralWebSequenceRunning: EphemeralWebSyncRunning {
+    func runSequence(_ sequence: EphemeralWebSequenceRequest) async throws -> EphemeralWebSequenceResult
+}
+
 // MARK: - Weak Script Message Proxy (Prevents WKUserContentController Retain Cycles)
 
 private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
@@ -180,8 +306,10 @@ private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         let name = message.name
         let body = message.body
+        let frameHost = message.frameInfo.securityOrigin.host
+        let frameScheme = message.frameInfo.securityOrigin.protocol
         Task { @MainActor [weak target] in
-            target?.handleScriptMessage(name: name, body: body)
+            target?.handleScriptMessage(name: name, body: body, frameHost: frameHost, frameScheme: frameScheme)
         }
     }
 }
@@ -193,7 +321,7 @@ private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
 /// handlers/scripts, clears ephemeral website data, closes its window, and nils all references
 /// so idle RAM and battery usage return to zero.
 @MainActor
-public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, WKNavigationDelegate, NSWindowDelegate {
+public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, EphemeralWebSequenceRunning, WKNavigationDelegate, NSWindowDelegate {
     private let presentsWindow: Bool
 
     private var webView: WKWebView?
@@ -203,11 +331,19 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, WK
     private var window: NSWindow?
     private var activeRequest: EphemeralWebSyncRequest?
     private var continuation: CheckedContinuation<EphemeralWebSyncResult, Error>?
+    private var sequenceContinuation: CheckedContinuation<EphemeralWebSequenceResult, Error>?
+    private var activeSequence: EphemeralWebSequenceRequest?
+    private var currentStepIndex: Int = 0
+    private var sequenceOutcomes: [EphemeralWebStepOutcome] = []
+    private var didRunPostLoadJSForCurrentStep: Bool = false
+    private var notFoundRedirectCount: Int = 0
     private var timeoutTask: Task<Void, Never>?
 
     private var interceptedPayloads: [String: String] = [:]
     private var capturedLocalStorageValue: String?
     private var capturedHTML: String?
+    private var lastHTTPStatusCode: Int?
+    private var lastNavigationURL: URL?
     private var isFinishing = false
 
     public private(set) var registeredHandlerCount: Int = 0
@@ -227,12 +363,56 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, WK
 
     // MARK: - Reusable Read-Only JS Injection Builders
 
+    nonisolated public static func isHostAllowed(_ host: String, allowedDomains: Set<String>) -> Bool {
+        let normalizedHost = host
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !normalizedHost.isEmpty, !allowedDomains.isEmpty else {
+            return false
+        }
+        return allowedDomains.contains { rawDomain in
+            let normalizedDomain = rawDomain
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+                .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard !normalizedDomain.isEmpty else { return false }
+            return normalizedHost == normalizedDomain || normalizedHost.hasSuffix(".\(normalizedDomain)")
+        }
+    }
+
+    nonisolated public static func makeHostGuardJS(allowedHosts: [String]) -> String {
+        let normalized = allowedHosts
+            .map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            }
+            .filter { !$0.isEmpty }
+        guard !normalized.isEmpty else { return "" }
+        let escaped = normalized.map { host in
+            "'\(host.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'"))'"
+        }.joined(separator: ", ")
+        return """
+        var __h = (location.hostname || '').toLowerCase().replace(/\\.$/, '');
+        var __allowed = [\(escaped)];
+        var __ok = false;
+        for (var __i = 0; __i < __allowed.length; __i++) {
+          var __d = __allowed[__i];
+          if (__h === __d || __h.endsWith('.' + __d)) { __ok = true; break; }
+        }
+        if (!__ok) return;
+        """
+    }
+
     /// Generates a JS script that monkey-patches `window.fetch` and `XMLHttpRequest`
     /// to forward matching JSON/text payloads to `WKScriptMessageHandler`.
     public static func fetchXHRInterceptorScript(
         urlPatterns: [String],
+        allowedHosts: [String] = [],
         handlerName: String = "lumiSync"
     ) -> String {
+        let hostGuard = makeHostGuardJS(allowedHosts: allowedHosts)
         let escapedPatterns = urlPatterns.map { pattern in
             pattern
                 .replacingOccurrences(of: "\\", with: "\\\\")
@@ -242,6 +422,7 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, WK
 
         return """
         (function() {
+          \(hostGuard)
           if (window.__lumiSyncInstalled) return;
           window.__lumiSyncInstalled = true;
           const patterns = [\(arrayLiteral)].map(function(p) { return new RegExp(p, 'i'); });
@@ -312,12 +493,17 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, WK
         handlerName: String = "lumiSync"
     ) -> String {
         let escapedKey = key.replacingOccurrences(of: "'", with: "\\'")
-        let escapedHost = targetHostSuffix.replacingOccurrences(of: "'", with: "\\'")
+        let normalizedTarget = targetHostSuffix
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        let escapedHost = normalizedTarget.replacingOccurrences(of: "'", with: "\\'")
         return """
         (function() {
           function checkAndSend() {
             try {
-              if (!location.hostname.endsWith('\(escapedHost)')) return;
+              var host = (location.hostname || '').toLowerCase().replace(/\\.$/, '');
+              if (host !== '\(escapedHost)' && !host.endsWith('.\(escapedHost)')) return;
               var val = window.localStorage.getItem('\(escapedKey)');
               if (val && val.length > 0 && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers['\(handlerName)']) {
                 window.webkit.messageHandlers['\(handlerName)'].postMessage({
@@ -346,13 +532,16 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, WK
     /// Generates a JS snippet that posts `document.documentElement.outerHTML` when the page path matches.
     public static func domHTMLReporterScript(
         urlPathContains: String,
+        allowedHosts: [String] = [],
         handlerName: String = "lumiSync"
     ) -> String {
+        let hostGuard = makeHostGuardJS(allowedHosts: allowedHosts)
         let escapedPath = urlPathContains.replacingOccurrences(of: "'", with: "\\'")
         return """
         (function() {
           function reportHTML() {
             try {
+              \(hostGuard)
               if (location.pathname.indexOf('\(escapedPath)') === -1) return;
               var html = document.documentElement ? document.documentElement.outerHTML : '';
               if (html && window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers['\(handlerName)']) {
@@ -377,9 +566,58 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, WK
             throw EphemeralWebSyncError.alreadyRunning
         }
 
-        return try await withCheckedThrowingContinuation { continuation in
-            self.continuation = continuation
-            self.startSession(request: request)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                self.continuation = continuation
+                self.startSession(request: request)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancel()
+            }
+        }
+    }
+
+    public func runSequence(_ sequence: EphemeralWebSequenceRequest) async throws -> EphemeralWebSequenceResult {
+        guard !isActive else {
+            throw EphemeralWebSyncError.alreadyRunning
+        }
+        guard let firstStep = sequence.steps.first else {
+            return EphemeralWebSequenceResult(stepOutcomes: [])
+        }
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                self.sequenceContinuation = continuation
+                self.activeSequence = sequence
+                self.currentStepIndex = 0
+                self.sequenceOutcomes = []
+                self.didRunPostLoadJSForCurrentStep = false
+
+                var firstRequest = firstStep.toSyncRequest()
+                if !sequence.allowedHosts.isEmpty {
+                    firstRequest = EphemeralWebSyncRequest(
+                        title: sequence.windowTitle,
+                        startURL: firstStep.startURL,
+                        allowedHosts: firstStep.allowedHosts.union(sequence.allowedHosts),
+                        userScripts: firstStep.userScripts,
+                        messageHandlerName: firstStep.messageHandlerName,
+                        cookiesTargetURL: firstStep.cookiesTargetURL,
+                        cookieNamesToCapture: firstStep.cookieNamesToCapture,
+                        localStorageKey: firstStep.localStorageKey,
+                        completionHostSuffixes: firstStep.completionHostSuffixes,
+                        requiredPayloadKeys: firstStep.requiredPayloadKeys,
+                        capturePageHTMLOnCompletion: firstStep.capturePageHTMLOnCompletion,
+                        notFoundFallbackURL: firstStep.notFoundFallbackURL,
+                        timeout: firstStep.timeout
+                    )
+                }
+                self.startSession(request: firstRequest)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancel()
+            }
         }
     }
 
@@ -402,6 +640,9 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, WK
         self.interceptedPayloads = [:]
         self.capturedLocalStorageValue = nil
         self.capturedHTML = nil
+        self.lastHTTPStatusCode = nil
+        self.lastNavigationURL = request.startURL
+        self.notFoundRedirectCount = 0
         self.isFinishing = false
 
         let store = WKWebsiteDataStore.nonPersistent()
@@ -485,6 +726,12 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, WK
         registeredHandlerCount = 0
 
         if let store = dataStore {
+            let cookieStore = store.httpCookieStore
+            cookieStore.getAllCookies { cookies in
+                for cookie in cookies {
+                    cookieStore.delete(cookie)
+                }
+            }
             store.removeData(
                 ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
                 modifiedSince: .distantPast
@@ -503,7 +750,17 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, WK
         contentController = nil
         messageProxy = nil
         dataStore = nil
+        interceptedPayloads.removeAll()
+        capturedLocalStorageValue = nil
+        capturedHTML = nil
         activeRequest = nil
+        activeSequence = nil
+        currentStepIndex = 0
+        sequenceOutcomes = []
+        didRunPostLoadJSForCurrentStep = false
+        notFoundRedirectCount = 0
+        lastHTTPStatusCode = nil
+        lastNavigationURL = nil
         teardownCount += 1
     }
 
@@ -512,7 +769,9 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, WK
         isFinishing = true
 
         let pending = continuation
+        let pendingSequence = sequenceContinuation
         continuation = nil
+        sequenceContinuation = nil
         teardown()
 
         if let pending {
@@ -523,12 +782,136 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, WK
                 pending.resume(throwing: error)
             }
         }
+        if let pendingSequence {
+            switch result {
+            case .success(let value):
+                pendingSequence.resume(returning: EphemeralWebSequenceResult(stepOutcomes: [
+                    EphemeralWebStepOutcome(stepID: "step-0", result: value)
+                ]))
+            case .failure(let error):
+                pendingSequence.resume(throwing: error)
+            }
+        }
+    }
+
+    private func finishSequence(with result: Result<EphemeralWebSequenceResult, Error>) {
+        guard !isFinishing else { return }
+        isFinishing = true
+
+        let pendingSequence = sequenceContinuation
+        sequenceContinuation = nil
+        continuation = nil
+        teardown()
+
+        if let pendingSequence {
+            switch result {
+            case .success(let value):
+                pendingSequence.resume(returning: value)
+            case .failure(let error):
+                pendingSequence.resume(throwing: error)
+            }
+        }
+    }
+
+    private func advanceSequence(with stepResult: EphemeralWebSyncResult?, errorMessage: String? = nil) {
+        guard let sequence = activeSequence, currentStepIndex < sequence.steps.count else {
+            finishSequence(with: .success(EphemeralWebSequenceResult(stepOutcomes: sequenceOutcomes)))
+            return
+        }
+
+        let currentStep = sequence.steps[currentStepIndex]
+        sequenceOutcomes.append(
+            EphemeralWebStepOutcome(
+                stepID: currentStep.id,
+                result: stepResult,
+                errorMessage: errorMessage
+            )
+        )
+
+        let nextIndex = currentStepIndex + 1
+        guard nextIndex < sequence.steps.count else {
+            finishSequence(with: .success(EphemeralWebSequenceResult(stepOutcomes: sequenceOutcomes)))
+            return
+        }
+
+        currentStepIndex = nextIndex
+        let nextStep = sequence.steps[nextIndex]
+        interceptedPayloads = [:]
+        capturedLocalStorageValue = nil
+        capturedHTML = nil
+        didRunPostLoadJSForCurrentStep = false
+        notFoundRedirectCount = 0
+        lastHTTPStatusCode = nil
+        lastNavigationURL = nextStep.startURL
+
+        let mergedAllowedHosts = nextStep.allowedHosts.union(sequence.allowedHosts)
+        let nextRequest = EphemeralWebSyncRequest(
+            title: nextStep.title,
+            startURL: nextStep.startURL,
+            allowedHosts: mergedAllowedHosts,
+            userScripts: nextStep.userScripts,
+            messageHandlerName: nextStep.messageHandlerName,
+            cookiesTargetURL: nextStep.cookiesTargetURL,
+            cookieNamesToCapture: nextStep.cookieNamesToCapture,
+            localStorageKey: nextStep.localStorageKey,
+            completionHostSuffixes: nextStep.completionHostSuffixes,
+            requiredPayloadKeys: nextStep.requiredPayloadKeys,
+            capturePageHTMLOnCompletion: nextStep.capturePageHTMLOnCompletion,
+            notFoundFallbackURL: nextStep.notFoundFallbackURL,
+            timeout: nextStep.timeout
+        )
+        activeRequest = nextRequest
+        window?.title = nextStep.title
+
+        if let controller = contentController {
+            controller.removeAllUserScripts()
+            for script in nextStep.userScripts {
+                let wkScript = WKUserScript(
+                    source: script.source,
+                    injectionTime: script.injectionTime.wkInjectionTime,
+                    forMainFrameOnly: script.forMainFrameOnly
+                )
+                controller.addUserScript(wkScript)
+            }
+        }
+
+        timeoutTask?.cancel()
+        let timeoutSeconds = max(nextStep.timeout, 1)
+        timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.isActive else { return }
+            let diagnostic = Self.formatSafeDiagnostic(
+                stage: "timeout",
+                httpStatus: self.lastHTTPStatusCode,
+                url: self.webView?.url ?? self.lastNavigationURL,
+                reason: EphemeralWebSyncError.timeout.localizedDescription
+            )
+            self.advanceSequence(with: nil, errorMessage: diagnostic)
+        }
+
+        webView?.load(URLRequest(url: nextStep.startURL))
     }
 
     // MARK: - Script Message Handling
 
-    fileprivate func handleScriptMessage(name: String, body: Any) {
+    fileprivate func handleScriptMessage(
+        name: String,
+        body: Any,
+        frameHost: String? = nil,
+        frameScheme: String? = nil
+    ) {
         guard let request = activeRequest, name == request.messageHandlerName else { return }
+        if let frameScheme, frameScheme.lowercased() != "https" {
+            return
+        }
+        if let frameHost {
+            let targetDomains = request.completionHostSuffixes.isEmpty
+                ? request.allowedHosts
+                : Set(request.completionHostSuffixes)
+            guard Self.isHostAllowed(frameHost, allowedDomains: targetDomains) else {
+                return
+            }
+        }
         guard let dict = body as? [String: Any],
               let kind = dict["kind"] as? String,
               let payload = dict["body"] as? String else {
@@ -612,16 +995,87 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, WK
 
             let result = EphemeralWebSyncResult(
                 finalURL: finalURL,
+                lastHTTPStatusCode: self.lastHTTPStatusCode,
                 interceptedPayloads: payloads,
                 cookies: capturedCookies,
                 localStorageValue: localStorageVal,
                 pageHTML: resolvedHTML
             )
-            self.finish(with: .success(result))
+            if self.activeSequence != nil {
+                self.advanceSequence(with: result)
+            } else {
+                self.finish(with: .success(result))
+            }
         }
     }
 
     // MARK: - WKNavigationDelegate
+
+    public static func resolveNavigationActionPolicy(
+        url: URL,
+        allowedHosts: Set<String>,
+        isMainFrame: Bool
+    ) -> EphemeralNavigationActionDecision {
+        let scheme = (url.scheme ?? "").lowercased()
+        if scheme == "about" {
+            let abs = url.absoluteString.lowercased()
+            return (abs == "about:blank" || abs == "about:srcdoc") ? .allow : .cancel
+        }
+
+        let host = url.host?.lowercased() ?? ""
+        let isAllowedHost = isHostAllowed(host, allowedDomains: allowedHosts)
+
+        if scheme == "https" {
+            return isAllowedHost ? .allow : .cancel
+        }
+
+        if scheme == "http", isMainFrame, !host.isEmpty, isAllowedHost {
+            var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            comps?.scheme = "https"
+            if comps?.port == 80 {
+                comps?.port = nil
+            }
+            if let upgraded = comps?.url {
+                return .upgradeToHTTPS(upgraded)
+            }
+        }
+
+        return .cancel
+    }
+
+    public static func isIgnorableNavigationError(_ error: Error) -> Bool {
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+            return true
+        }
+        if nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102 {
+            return true
+        }
+        return false
+    }
+
+    public static func formatSafeDiagnostic(
+        stage: String,
+        httpStatus: Int? = nil,
+        url: URL? = nil,
+        reason: String
+    ) -> String {
+        var parts: [String] = [stage]
+        if let httpStatus {
+            parts.append("HTTP \(httpStatus)")
+        }
+        if let path = url?.path, !path.isEmpty {
+            parts.append(path)
+        }
+        let cleanedReason = reason
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let cappedReason = String(cleanedReason.prefix(140))
+        if !cappedReason.isEmpty {
+            parts.append(cappedReason)
+        }
+        return parts.joined(separator: " · ")
+    }
 
     public func webView(
         _ webView: WKWebView,
@@ -629,28 +1083,64 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, WK
         decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
     ) {
         guard let request = activeRequest, let url = navigationAction.request.url else {
-            decisionHandler(.allow)
-            return
-        }
-
-        let scheme = (url.scheme ?? "").lowercased()
-        guard scheme == "https" || scheme == "about" || scheme == "data" else {
             decisionHandler(.cancel)
             return
         }
 
-        if !request.allowedHosts.isEmpty, scheme == "https", let host = url.host?.lowercased() {
-            let isAllowed = request.allowedHosts.contains { allowed in
-                let normalized = allowed.lowercased()
-                return host == normalized || host.hasSuffix(".\(normalized)")
-            }
-            if !isAllowed {
-                decisionHandler(.cancel)
-                return
-            }
+        let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
+        if isMainFrame {
+            lastNavigationURL = url
         }
 
+        switch Self.resolveNavigationActionPolicy(
+            url: url,
+            allowedHosts: request.allowedHosts,
+            isMainFrame: isMainFrame
+        ) {
+        case .allow:
+            if navigationAction.targetFrame == nil {
+                decisionHandler(.cancel)
+                webView.load(navigationAction.request)
+            } else {
+                decisionHandler(.allow)
+            }
+        case .upgradeToHTTPS(let upgradedURL):
+            decisionHandler(.cancel)
+            webView.load(URLRequest(url: upgradedURL))
+        case .cancel:
+            decisionHandler(.cancel)
+        }
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationResponse: WKNavigationResponse,
+        decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+    ) {
+        if navigationResponse.isForMainFrame {
+            if let http = navigationResponse.response as? HTTPURLResponse {
+                lastHTTPStatusCode = http.statusCode
+            }
+            if let responseURL = navigationResponse.response.url {
+                lastNavigationURL = responseURL
+            }
+        }
         decisionHandler(.allow)
+    }
+
+    public static func isNotFoundPage(title: String, bodyText: String, url: URL? = nil) -> Bool {
+        _ = url
+        let combined = "\(title) \(bodyText)".lowercased()
+        if combined.contains("ugmfw") && combined.contains("not found") {
+            return true
+        }
+        if combined.contains("404") && combined.contains("not found") {
+            return true
+        }
+        if combined.contains("halaman tidak ditemukan") || combined.contains("error 404") {
+            return true
+        }
+        return false
     }
 
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -662,6 +1152,43 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, WK
             return currentHost == s || currentHost.hasSuffix(".\(s)")
         }
         guard onCompletionHost else { return }
+
+        if let fallbackURL = request.notFoundFallbackURL, notFoundRedirectCount < 2 {
+            let currentURL = webView.url
+            webView.evaluateJavaScript("[document.title || '', (document.body && document.body.innerText ? document.body.innerText.slice(0, 1200) : '')]") { [weak self] raw, _ in
+                Task { @MainActor [weak self] in
+                    guard let self, !self.isFinishing, let wv = self.webView else { return }
+                    let arr = raw as? [String]
+                    let title = arr?.first ?? ""
+                    let bodyText = (arr?.count ?? 0) > 1 ? (arr?[1] ?? "") : ""
+                    if Self.isNotFoundPage(title: title, bodyText: bodyText, url: currentURL) {
+                        if currentURL?.absoluteString != fallbackURL.absoluteString || currentURL?.path != "/" {
+                            self.notFoundRedirectCount += 1
+                            wv.load(URLRequest(url: fallbackURL))
+                            return
+                        }
+                    }
+                    self.continueDidFinish(webView: wv, request: request)
+                }
+            }
+            return
+        }
+
+        continueDidFinish(webView: webView, request: request)
+    }
+
+    private func continueDidFinish(webView: WKWebView, request: EphemeralWebSyncRequest) {
+        guard !isFinishing else { return }
+        if let sequence = activeSequence,
+           currentStepIndex < sequence.steps.count,
+           let postLoadJS = sequence.steps[currentStepIndex].postLoadJavaScript,
+           !didRunPostLoadJSForCurrentStep {
+            let path = (webView.url?.path ?? "").lowercased()
+            if !path.hasPrefix("/login"), !path.hasPrefix("/logout"), !path.hasPrefix("/pub"), !path.hasPrefix("/auth") {
+                didRunPostLoadJSForCurrentStep = true
+                webView.evaluateJavaScript(postLoadJS, completionHandler: nil)
+            }
+        }
 
         // Check localStorage directly if requested
         if let storageKey = request.localStorageKey {
@@ -698,11 +1225,32 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, WK
     }
 
     public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        let nsErr = error as NSError
-        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+        handleNavigationFailure(error)
+    }
+
+    public func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        handleNavigationFailure(error)
+    }
+
+    internal func simulateNavigationFailureForTesting(_ error: Error) {
+        handleNavigationFailure(error)
+    }
+
+    private func handleNavigationFailure(_ error: Error) {
+        if Self.isIgnorableNavigationError(error) {
             return
         }
-        finish(with: .failure(EphemeralWebSyncError.webViewFailed(error.localizedDescription)))
+        let message = Self.formatSafeDiagnostic(
+            stage: "navigation",
+            httpStatus: lastHTTPStatusCode,
+            url: webView?.url ?? lastNavigationURL,
+            reason: error.localizedDescription
+        )
+        if activeSequence != nil && currentStepIndex > 0 {
+            advanceSequence(with: nil, errorMessage: message)
+        } else {
+            finish(with: .failure(EphemeralWebSyncError.webViewFailed(message)))
+        }
     }
 
     // MARK: - NSWindowDelegate

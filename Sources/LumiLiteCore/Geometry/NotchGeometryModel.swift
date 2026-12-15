@@ -65,6 +65,7 @@ public enum NotchAlertKind: Equatable, Sendable {
     case pomodoroDone(phase: PomodoroPhase)
     case status(title: String, subtitle: String)
     case lumiDeadline(DeadlineAlertState)
+    case weatherProactive(ProactiveWeatherAlert)
 }
 
 public enum NotchCanvasVerticalAnchor: Equatable, Sendable {
@@ -98,6 +99,15 @@ public enum NotchDockMode: Equatable, Sendable {
     case floating
     case bottomDocked
     case sideDocked(Int) // -1 left, +1 right
+
+    public var dockEdge: NotchDockEdge? {
+        switch self {
+        case .topDocked: return .top
+        case .bottomDocked: return .bottom
+        case .sideDocked(let side): return side < 0 ? .left : .right
+        case .floating: return nil
+        }
+    }
 }
 
 // MARK: - Computed Layout Spec
@@ -266,10 +276,19 @@ public enum NotchGeometryEngine {
         if settings.posBottom {
             return .bottomDocked
         }
-        if settings.posY > 2 {
-            return .floating
+        switch settings.dockEdge {
+        case .left:
+            return .sideDocked(-1)
+        case .right:
+            return .sideDocked(1)
+        case .bottom:
+            return .bottomDocked
+        case .top:
+            if settings.posY > 2 {
+                return .floating
+            }
+            return .topDocked
         }
-        return .topDocked
     }
 
     public static func overlapsPhysicalNotch(
@@ -279,10 +298,11 @@ public enum NotchGeometryEngine {
     ) -> Bool {
         guard metrics.hasHardwareNotch && metrics.notchHeight > 0 else { return false }
         let scale = CGFloat(min(max(settings.scale, 0.8), 1.4))
-        return !settings.posBottom
+        return settings.resolvedDockEdge == .top
+            && !settings.posBottom
             && settings.posSide == 0
             && CGFloat(settings.posY) < metrics.notchHeight
-            && abs(CGFloat(settings.posX)) < (metrics.notchWidth + bodyWidth * scale) / 2.0
+            && abs(CGFloat(settings.resolvedDockOffset)) < (metrics.notchWidth + bodyWidth * scale) / 2.0
     }
 
     public static func computeLayout(
@@ -307,11 +327,12 @@ public enum NotchGeometryEngine {
         switch mode {
         case .idle:
             if case .sideDocked = dock {
-                let h: CGFloat = (hasLumi && settings.lumi && settings.lumiClock) ? 56 : 40
+                let hasCompactStatus = (hasLumi && settings.lumi && settings.lumiClock) || hasActiveLiveStrip || isTimerRunning
+                let h: CGFloat = hasCompactStatus ? 108 : 80
                 return NotchLayoutSpec(
-                    bodyWidth: 72,
+                    bodyWidth: 50,
                     bodyHeight: h,
-                    cornerRadius: 14,
+                    cornerRadius: 16,
                     concaveRadius: concaveEarRadius,
                     contentTop: 0,
                     dockMode: dock,
@@ -323,7 +344,8 @@ public enum NotchGeometryEngine {
 
             let canUsePhysicalNotchIdle = metrics.hasHardwareNotch
                 && !hasActiveLiveStrip
-                && abs(settings.posX) < 1
+                && settings.resolvedDockEdge == .top
+                && abs(settings.resolvedDockOffset) < 1
                 && settings.posY < 1
                 && !settings.posBottom
                 && settings.posSide == 0
@@ -416,6 +438,9 @@ public enum NotchGeometryEngine {
                 let isCinematic = deadlineState.tier.isCinematicCard(isCalm: settings.lumiCalm)
                 baseSize = deadlineCardSize(for: deadlineState.tier, isCalm: settings.lumiCalm)
                 r = isCinematic ? 30 : 28
+            case .weatherProactive:
+                baseSize = CGSize(width: 392, height: 84)
+                r = 26
             }
             let overlaps = overlapsPhysicalNotch(metrics: metrics, settings: settings, bodyWidth: baseSize.width)
             let contentTop = overlaps ? max(0, (metrics.notchHeight - CGFloat(settings.posY)) / scale) : 0
@@ -489,12 +514,12 @@ public enum NotchGeometryEngine {
         switch layout.dockMode {
         case .sideDocked(let side):
             originX = side < 0 ? screenFrame.minX : (screenFrame.maxX - size.width)
-            originY = (screenFrame.midY - size.height / 2.0 + CGFloat(settings.posY)).rounded()
+            originY = (screenFrame.midY - size.height / 2.0 + CGFloat(settings.resolvedDockOffset)).rounded()
         case .bottomDocked:
-            originX = (screenFrame.midX - size.width / 2.0 + CGFloat(settings.posX)).rounded()
+            originX = (screenFrame.midX - size.width / 2.0 + CGFloat(settings.resolvedDockOffset)).rounded()
             originY = screenFrame.minY
         case .topDocked, .floating:
-            originX = (screenFrame.midX - size.width / 2.0 + CGFloat(settings.posX)).rounded()
+            originX = (screenFrame.midX - size.width / 2.0 + CGFloat(settings.resolvedDockOffset)).rounded()
             let topOffset = max(0, CGFloat(settings.posY))
             originY = (screenFrame.maxY - size.height - topOffset).rounded()
         }
@@ -556,7 +581,7 @@ public enum NotchGeometryEngine {
         case .sideDocked(let side):
             originX = side < 0 ? screenFrame.minX : (screenFrame.maxX - canvasSize.width)
         case .topDocked, .floating, .bottomDocked:
-            originX = (screenFrame.midX + CGFloat(settings.posX) - canvasSize.width / 2.0).rounded()
+            originX = (screenFrame.midX + CGFloat(settings.resolvedDockOffset) - canvasSize.width / 2.0).rounded()
         }
 
         let originY: CGFloat
@@ -573,7 +598,7 @@ public enum NotchGeometryEngine {
                 originY = bottomY.rounded()
             }
         case .center:
-            originY = (screenFrame.midY - canvasSize.height / 2.0 + CGFloat(settings.posY)).rounded()
+            originY = (screenFrame.midY - canvasSize.height / 2.0 + CGFloat(settings.resolvedDockOffset)).rounded()
         }
 
         return NSRect(x: originX, y: originY, width: canvasSize.width, height: canvasSize.height)
@@ -748,7 +773,7 @@ public struct BriefingCardVerticalLayout: Equatable, Sendable {
 // MARK: - Event-Driven Hover Dwell & Auto-Collapse State Machine
 
 public struct NotchHoverPolicy: Equatable, Sendable {
-    public static let defaultDwellDelay: TimeInterval = 1.0
+    public static let defaultDwellDelay: TimeInterval = 0.45
     public static let defaultAutoCollapseDelay: TimeInterval = 0.40
     public static let minDwellDelay: TimeInterval = 0.15
     public static let maxDwellDelay: TimeInterval = 3.0
@@ -840,6 +865,33 @@ public struct NotchHoverStateMachine: Equatable, Sendable {
         if context.isPeeking {
             pendingDwellToken = nil
             return .cancelPendingTimers
+        }
+
+        let token = allocateToken()
+        pendingDwellToken = token
+        return .scheduleDwell(delay: policy.dwellDelay, token: token)
+    }
+
+    /// Self-healing hover: if the pointer moves inside the active capsule while idle
+    /// and no dwell timer is pending, schedule dwell immediately so long hovers never stall.
+    public mutating func handleMouseMovedInside(
+        context: NotchHoverContext,
+        policy: NotchHoverPolicy
+    ) -> NotchHoverAction {
+        isHovering = true
+        pendingCollapseToken = nil
+
+        guard context.hoverPeekEnabled,
+              !context.isExpanded,
+              !context.isPeeking,
+              !context.isDraggingPanel,
+              !context.hasActiveAlert,
+              !context.hasActiveBriefing else {
+            return .none
+        }
+
+        if pendingDwellToken != nil {
+            return .none
         }
 
         let token = allocateToken()

@@ -118,7 +118,7 @@ public struct BriefingCardView: View {
                 Text(item.timeLabel)
                     .font(.system(size: 12, weight: .medium, design: .monospaced))
                     .monospacedDigit()
-                    .foregroundStyle(item.isUrgent ? ThemePalette.danger : palette.text2)
+                    .foregroundStyle(item.isUrgent ? palette.dangerColor : palette.text2)
                     .frame(width: 56, alignment: .leading)
                     .lineLimit(1)
 
@@ -141,7 +141,11 @@ public struct BriefingCardView: View {
             .padding(.vertical, 5.5)
             .background(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(palette.raised.opacity(0.65))
+                    .fill(palette.raised)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .stroke(palette.rim, lineWidth: 0.6)
+                    )
             )
             .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         }
@@ -216,7 +220,7 @@ public struct BriefingCardView: View {
                 ? ["o.o.o", ".ooo.", "ooooo", ".ooo.", "o.o.o"]
                 : [".yyy", "yy..", "y...", "yy..", ".yyy"]
             let pixel: CGFloat = 2.5
-            let color: Color = isDaytime ? ThemePalette.warn : Color(hex: "#ffd166")
+            let color: Color = isDaytime ? palette.warnColor : Color(hex: "#ffd166")
             for (r, row) in grid.enumerated() {
                 for (c, ch) in row.enumerated() where ch != "." {
                     let rect = CGRect(x: CGFloat(c) * pixel, y: CGFloat(r) * pixel, width: pixel, height: pixel)

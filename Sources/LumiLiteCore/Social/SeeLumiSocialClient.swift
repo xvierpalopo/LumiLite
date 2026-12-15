@@ -13,13 +13,19 @@ public struct SeeLumiSocialClient: Sendable {
         self.transport = transport
     }
 
+    public static func sanitizePostgRESTFilterToken(_ raw: String) -> String {
+        raw.replacingOccurrences(of: #"[,()*\r\n]"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     // MARK: - Profiles & Privacy Controls
 
     public func fetchProfile(userId: String, accessToken: String) async throws -> SocialProfile? {
+        let safeId = Self.sanitizePostgRESTFilterToken(userId)
         let url = buildURL(
             path: "profiles",
             query: [
-                URLQueryItem(name: "id", value: "eq.\(userId)"),
+                URLQueryItem(name: "id", value: "eq.\(safeId)"),
                 URLQueryItem(name: "select", value: "*")
             ]
         )
@@ -143,11 +149,12 @@ public struct SeeLumiSocialClient: Sendable {
     // MARK: - Friends, Search & Activity
 
     public func fetchFriendships(userId: String, accessToken: String) async throws -> [FriendEntry] {
+        let safeId = Self.sanitizePostgRESTFilterToken(userId)
         let url = buildURL(
             path: "friendships",
             query: [
                 URLQueryItem(name: "select", value: "id,requester,addressee,status"),
-                URLQueryItem(name: "or", value: "(requester.eq.\(userId),addressee.eq.\(userId))")
+                URLQueryItem(name: "or", value: "(requester.eq.\(safeId),addressee.eq.\(safeId))")
             ]
         )
         let data = try await request(url: url, method: "GET", accessToken: accessToken)
@@ -200,7 +207,7 @@ public struct SeeLumiSocialClient: Sendable {
         let fallbackURL = buildURL(
             path: "profiles",
             query: [
-                URLQueryItem(name: "username", value: "eq.\(cleaned)"),
+                URLQueryItem(name: "username", value: "eq.\(Self.sanitizePostgRESTFilterToken(cleaned))"),
                 URLQueryItem(name: "select", value: "*")
             ]
         )
@@ -239,12 +246,14 @@ public struct SeeLumiSocialClient: Sendable {
     }
 
     public func removeFriendship(userId: String, peerId: String, accessToken: String) async throws {
+        let safeUser = Self.sanitizePostgRESTFilterToken(userId)
+        let safePeer = Self.sanitizePostgRESTFilterToken(peerId)
         let url = buildURL(
             path: "friendships",
             query: [
                 URLQueryItem(
                     name: "or",
-                    value: "(and(requester.eq.\(userId),addressee.eq.\(peerId)),and(requester.eq.\(peerId),addressee.eq.\(userId)))"
+                    value: "(and(requester.eq.\(safeUser),addressee.eq.\(safePeer)),and(requester.eq.\(safePeer),addressee.eq.\(safeUser)))"
                 )
             ]
         )
@@ -623,6 +632,7 @@ public struct SeeLumiSocialClient: Sendable {
         req.timeoutInterval = 15
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("LumiLite/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
         if !config.publishableKey.isEmpty {
             req.setValue(config.publishableKey, forHTTPHeaderField: "apikey")
         }
@@ -663,10 +673,11 @@ public struct SeeLumiSocialClient: Sendable {
     public static func classifyPostgRESTError(statusCode: Int, data: Data) -> SocialError {
         let raw = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
         let code = raw["code"] as? String
-        let message = (raw["message"] as? String)
+        let rawMessage = (raw["message"] as? String)
             ?? (raw["details"] as? String)
             ?? (raw["hint"] as? String)
             ?? "PostgREST error (HTTP \(statusCode))."
+        let message = SeeLumiAuthClient.sanitizeErrorMessage(rawMessage)
         let lower = "\(code ?? "") \(message)".lowercased()
 
         if statusCode == 401 {

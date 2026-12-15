@@ -59,6 +59,16 @@ public struct SocialHubView: View {
             headerBar
             subTabBar
 
+            if coordinator.isSignedIn, let err = coordinator.errorMessage {
+                dismissibleBanner(text: err, tint: ThemePalette.danger) {
+                    coordinator.clearNotice()
+                }
+            } else if coordinator.isSignedIn, let info = coordinator.statusMessage {
+                dismissibleBanner(text: info, tint: ThemePalette.info) {
+                    coordinator.clearNotice()
+                }
+            }
+
             Group {
                 switch activeTab {
                 case .stats:
@@ -98,6 +108,9 @@ public struct SocialHubView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onDisappear {
+            password = ""
+        }
     }
 
     // MARK: - Header & Sub-Tab Bar
@@ -109,6 +122,16 @@ public struct SocialHubView: View {
                 .foregroundStyle(palette.foreground)
 
             connectionPill
+
+            if case .signedIn(_, let signedEmail) = coordinator.accountMode,
+               let handle = coordinator.currentProfile?.username ?? signedEmail,
+               !handle.isEmpty {
+                Text(handle.hasPrefix("@") ? handle : (coordinator.currentProfile != nil ? "@\(handle)" : handle))
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(palette.text3)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
 
             Spacer(minLength: 4)
 
@@ -325,7 +348,7 @@ public struct SocialHubView: View {
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(palette.accent)
+                    .foregroundStyle(palette.legibleAccent)
                 }
             }
             .padding(.bottom, 10)
@@ -434,7 +457,7 @@ public struct SocialHubView: View {
                                 }
                                 .buttonStyle(.plain)
                                 .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(palette.accent)
+                                .foregroundStyle(palette.legibleAccent)
                             }
                             .padding(.horizontal, 9)
                             .padding(.vertical, 6)
@@ -448,6 +471,25 @@ public struct SocialHubView: View {
     }
 
     // MARK: - Helpers
+
+    private func dismissibleBanner(text: String, tint: Color, onDismiss: @escaping () -> Void) -> some View {
+        HStack(spacing: 6) {
+            Text(text)
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(tint)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9, weight: .bold))
+                    .foregroundStyle(tint)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(tint.opacity(0.12)))
+    }
 
     private func authModeButton(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {

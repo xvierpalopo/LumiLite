@@ -27,7 +27,7 @@ public struct ClipboardTabView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(viewModel.settings.clipPaused ? ThemePalette.warn : palette.text2)
+                .foregroundStyle(viewModel.settings.clipPaused ? palette.warnColor : palette.text2)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 3)
                 .background(Capsule().fill(palette.raised))
@@ -86,7 +86,7 @@ public struct ClipboardTabView: View {
                                 } label: {
                                     Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
                                         .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(isCopied ? ThemePalette.charge : palette.foreground)
+                                        .foregroundStyle(isCopied ? palette.chargeColor : palette.foreground)
                                         .frame(width: 24, height: 24)
                                         .background(Circle().fill(palette.pressed))
                                 }
