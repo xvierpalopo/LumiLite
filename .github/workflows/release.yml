@@ -1,0 +1,203 @@
+name: Release (macOS + Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to publish (e.g. v0.1.0-beta). Leave empty to only build the packages."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+  DOTNET_NOLOGO: "true"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "true"
+
+jobs:
+  build-macos:
+    name: macOS (Apple Silicon)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag != '' && inputs.tag || github.ref }}
+
+      - name: Toolchain
+        run: |
+          sw_vers
+          uname -m
+          swift --version
+
+      - name: Test
+        run: swift test
+
+      - name: Bundle LumiLite.app
+        run: bash scripts/bundle-app.sh release
+
+      - name: Verify bundle
+        run: |
+          APP=build/LumiLite.app
+          test -x "$APP/Contents/MacOS/LumiLite"
+          test -f "$APP/Contents/Resources/AppIcon.icns"
+          ICON="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$APP/Contents/Info.plist")"
+          [ "$ICON" = "AppIcon" ] || { echo "CFBundleIconFile is '$ICON', expected AppIcon" >&2; exit 1; }
+          lipo -archs "$APP/Contents/MacOS/LumiLite"
+          codesign --verify --deep --strict "$APP"
+          echo "Bundle OK (version $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist"))"
+
+      - name: Package .zip and .dmg
+        run: |
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent build/LumiLite.app dist/LumiLite-macOS-arm64.zip
+
+          STAGE="$RUNNER_TEMP/dmg-stage"
+          rm -rf "$STAGE" && mkdir -p "$STAGE"
+          ditto build/LumiLite.app "$STAGE/LumiLite.app"
+          ln -s /Applications "$STAGE/Applications"
+          ok=0
+          for attempt in 1 2 3; do
+            if hdiutil create -volname "Lumi Lite" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov dist/LumiLite-macOS-arm64.dmg; then
+              ok=1; break
+            fi
+            echo "hdiutil attempt $attempt failed, retrying" >&2
+            sleep 5
+          done
+          if [ "$ok" = 1 ]; then
+            hdiutil verify dist/LumiLite-macOS-arm64.dmg
+          else
+            echo "::warning::hdiutil could not create the DMG on this runner; shipping the .zip only."
+            rm -f dist/LumiLite-macOS-arm64.dmg
+          fi
+
+          cd dist
+          shasum -a 256 LumiLite-macOS-arm64.* > SHA256SUMS-macos.txt
+          cat SHA256SUMS-macos.txt
+          ls -lh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  build-windows:
+    name: Windows (x64 + ARM64)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag != '' && inputs.tag || github.ref }}
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+
+      - name: Test
+        run: dotnet test windows/LumiLite.Tests/LumiLite.Tests.csproj --configuration Release
+
+      - name: Publish, verify and package
+        run: |
+          $tag = $env:RELEASE_TAG
+          $numeric = if ($tag -match '^v(\d+\.\d+\.\d+)') { $Matches[1] } else { '0.0.0' }
+          $informational = if ($tag -like 'v*') { $tag.Substring(1) } else { $numeric }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+
+          $targets = @(
+            @{ Platform = 'x64';   Rid = 'win-x64';   Name = 'x64' },
+            @{ Platform = 'ARM64'; Rid = 'win-arm64'; Name = 'arm64' }
+          )
+          foreach ($t in $targets) {
+            $out = "publish/LumiLite-Windows-$($t.Name)"
+            dotnet publish windows/LumiLite.App/LumiLite.App.csproj `
+              --configuration Release `
+              -r $t.Rid `
+              -p:Platform=$($t.Platform) `
+              --self-contained true `
+              -p:Version=$numeric `
+              -p:InformationalVersion=$informational `
+              -o $out
+            if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed for $($t.Rid)" }
+
+            $ico = Join-Path $out 'Assets/AppIcon.ico'
+            if (-not (Test-Path $ico)) { throw "Missing $ico in publish output for $($t.Rid)" }
+            $exe = Join-Path $out 'LumiLite.exe'
+            if (-not (Test-Path $exe)) { throw "Missing $exe in publish output for $($t.Rid)" }
+            Write-Host "$($t.Rid): AppIcon.ico ($((Get-Item $ico).Length) bytes) and LumiLite.exe present"
+
+            Compress-Archive -Path $out -DestinationPath "dist/LumiLite-Windows-$($t.Name).zip" -CompressionLevel Optimal -Force
+          }
+
+          Push-Location dist
+          Get-ChildItem LumiLite-Windows-*.zip | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash $_.Name -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          } | Set-Content -Encoding ascii SHA256SUMS-windows.txt
+          Get-Content SHA256SUMS-windows.txt
+          Get-ChildItem | Format-Table Name, Length
+          Pop-Location
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-macos, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: List assets
+        run: ls -lh dist
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Lumi Lite ${{ env.RELEASE_TAG }}
+          prerelease: ${{ contains(env.RELEASE_TAG, '-beta') || contains(env.RELEASE_TAG, '-rc') || contains(env.RELEASE_TAG, '-alpha') }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          body: |
+            ## Download
+
+            | Platform | File |
+            | --- | --- |
+            | macOS 14+ (Apple Silicon) | `LumiLite-macOS-arm64.dmg` or `LumiLite-macOS-arm64.zip` |
+            | Windows 10/11 x64 | `LumiLite-Windows-x64.zip` |
+            | Windows 11 ARM64 | `LumiLite-Windows-arm64.zip` |
+
+            Checksums: `SHA256SUMS-macos.txt`, `SHA256SUMS-windows.txt`.
+
+            The app is open source and not signed with a paid certificate, so the OS will warn you the first time:
+
+            - **macOS:** drag `LumiLite.app` to Applications. If macOS says the app is damaged or from an unidentified developer, run `xattr -cr /Applications/LumiLite.app` in Terminal, then open it again.
+            - **Windows:** extract the whole `.zip` to a folder and run `LumiLite.exe`. If SmartScreen appears, click **More info → Run anyway**. Needs the WebView2 Runtime (already on Windows 11) for campus sign-in.
+
+            The macOS build has been tested on real hardware. The Windows build compiles and passes its unit tests in CI but has not yet been tested live on a Windows desktop, so treat it as a preview.
+          files: |
+            dist/LumiLite-*
+            dist/SHA256SUMS-*.txt

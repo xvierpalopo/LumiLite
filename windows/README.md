@@ -2,10 +2,23 @@
 
 Native Windows port of Lumi Lite: **C# · .NET 9 · WinUI 3 (Windows App SDK 1.8)**. No Electron, no WebView-rendered UI, no subprocesses, no polling loops. WebView2 appears only in the short-lived campus sign-in window.
 
+## Download
+
+Prebuilt builds are on the [Releases page](https://github.com/xvierpalopo/LumiLite/releases). The first Windows release is [v0.1.0-beta](https://github.com/xvierpalopo/LumiLite/releases/tag/v0.1.0-beta):
+
+- `LumiLite-Windows-x64.zip` for Intel/AMD PCs (Windows 10 or 11)
+- `LumiLite-Windows-arm64.zip` for ARM devices (Windows 11 on ARM)
+
+Extract the whole zip to a folder you keep and run `LumiLite.exe` inside it. There is no installer; the folder is self-contained and needs no .NET or Windows App SDK install. The build isn't signed with a paid certificate, so SmartScreen may show "Windows protected your PC": click **More info**, then **Run anyway**. Campus sign-in needs the WebView2 Runtime, which Windows 11 already includes. Checksums are in `SHA256SUMS-windows.txt` on the release.
+
+This build compiles and passes 234 unit tests in CI but hasn't been tested live on a Windows desktop yet. Please [open an issue](https://github.com/xvierpalopo/LumiLite/issues) if something doesn't work.
+
+## Project layout
+
 ```text
 windows/
 ├── LumiLite.sln
-├── LumiLite.Core/    net9.0 class library — platform-agnostic, fully unit-tested
+├── LumiLite.Core/    net9.0 class library, platform-agnostic and fully unit-tested
 ├── LumiLite.App/     net9.0-windows10.0.19041.0 WinUI 3 app (unpackaged, self-contained)
 └── LumiLite.Tests/   xUnit tests for LumiLite.Core
 ```
@@ -30,7 +43,7 @@ dotnet test LumiLite.Tests/LumiLite.Tests.csproj --configuration Release
 dotnet build LumiLite.App/LumiLite.App.csproj -c Release -r win-x64 -p:Platform=x64
 ```
 
-`LumiLite.Core` and its tests also build and run on macOS/Linux. The WinUI 3 app needs Windows 10 1809+ and the WebView2 Runtime (preinstalled on Windows 11). CI (`.github/workflows/windows.yml`) runs the tests, builds and publishes x64 and ARM64, and runs static guardrails (no subprocess, no `Thread.Sleep`, no wildcard bind).
+`LumiLite.Core` and its tests also build and run on macOS/Linux. The WinUI 3 app needs Windows 10 1809+ and the WebView2 Runtime (preinstalled on Windows 11). CI (`.github/workflows/windows.yml`) runs the tests, builds and publishes x64 and ARM64, and runs static guardrails (no subprocess, no `Thread.Sleep`, no wildcard bind). Pushing a `v*` tag runs `.github/workflows/release.yml`, which packages both architectures as zip files and attaches them to a GitHub Release.
 
 ## Privacy
 
