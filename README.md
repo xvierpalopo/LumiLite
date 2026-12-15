@@ -11,6 +11,7 @@
     <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-000000?style=flat-square&logo=apple" alt="macOS 14+">
     <img src="https://img.shields.io/badge/Swift-Native%20SwiftUI%20%2B%20AppKit-F05138?style=flat-square&logo=swift&logoColor=white" alt="Native Swift">
     <img src="https://img.shields.io/badge/Tests-84%20Passing-16A34A?style=flat-square" alt="84 Tests Passing">
+    <img src="https://img.shields.io/badge/Windows-10%2B%20WinUI%203-0078D4?style=flat-square&logo=windows" alt="Windows 10+">
     <img src="https://img.shields.io/badge/License-MIT-2563EB?style=flat-square" alt="MIT License">
   </p>
 </div>
@@ -76,12 +77,23 @@ bash scripts/bundle-app.sh
 open build/LumiLite.app
 ```
 
+## Windows Version
+
+A native Windows port lives in [`windows/`](windows/README.md) (**C# · .NET 9 · WinUI 3 / Windows App SDK**). Platform-agnostic logic (docking, mascot rules, lyrics, rain ensemble, SeeLumi auth, campus parsers) sits in a unit-tested `LumiLite.Core` library. The WinUI 3 shell adds a borderless always-on-top pill with magnetic edge docking, SMTC Now Playing, and DPAPI-encrypted secrets. CI builds it on `windows-latest`.
+
+```powershell
+cd windows
+dotnet test LumiLite.Tests/LumiLite.Tests.csproj
+dotnet build LumiLite.App/LumiLite.App.csproj -c Release -r win-x64 -p:Platform=x64
+```
+
 ## Roadmap
 
 - [x] **macOS Native App:** Notch shell, floating pill, media/lyrics, multi-day weather, Pomodoro, File Shelf, Clipboard, UI/UGM/ITB academic providers, local + SeeLumi social study tracking.
 - [ ] **Live Campus Runtime Verification:** End-to-end tests with real UGM (eLOK/SIMASTER) and ITB (Edunex/Teams/SIX) accounts.
 - [ ] **White-Box Security Audit:** Full review of Keychain attributes, WKWebView domain allowlists, and OAuth PKCE loopback listener.
-- [ ] **Windows Native Version (`windows/`):** C# (.NET 9 + WinUI 3 / Windows App SDK) with native SMTC/CoreAudio integration and GitHub Actions CI (`windows-latest`).
+- [x] **Windows Native Version (`windows/`):** C# (.NET 9 + WinUI 3 / Windows App SDK) with SMTC Now Playing, edge docking, and GitHub Actions CI (`windows-latest`).
+- [ ] **Windows Campus WebView2 Sync:** SLCM, SIMASTER, Edunex, Teams, and SIX ephemeral sign-in on Windows (allowlists are already in `LumiLite.Core`).
 
 ## License
 

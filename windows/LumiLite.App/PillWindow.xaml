@@ -1,0 +1,152 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="LumiLite.App.PillWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="Lumi Lite">
+
+    <Grid x:Name="Root"
+          Background="#F0101118"
+          PointerEntered="Root_PointerEntered"
+          PointerExited="Root_PointerExited">
+
+        <!-- Resting pill: drag to any screen edge, click (or hover 1.0 s) to expand. -->
+        <Grid x:Name="PillContent"
+              Padding="12,0"
+              ColumnSpacing="8"
+              Background="Transparent"
+              PointerPressed="Pill_PointerPressed"
+              PointerMoved="Pill_PointerMoved"
+              PointerReleased="Pill_PointerReleased"
+              PointerCaptureLost="Pill_PointerCaptureLost">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <Ellipse x:Name="MascotOrb" Width="18" Height="18" VerticalAlignment="Center" />
+            <TextBlock x:Name="PillText"
+                       Grid.Column="1"
+                       VerticalAlignment="Center"
+                       FontSize="12"
+                       FontWeight="SemiBold"
+                       TextTrimming="CharacterEllipsis"
+                       Text="Lumi" />
+            <TextBlock x:Name="ClockText"
+                       Grid.Column="2"
+                       VerticalAlignment="Center"
+                       FontSize="12"
+                       Foreground="{StaticResource LumiSecondaryText}" />
+        </Grid>
+
+        <!-- Expanded card -->
+        <Grid x:Name="ExpandedContent" Visibility="Collapsed" Padding="16,10,16,14">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <Grid ColumnSpacing="10">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <Ellipse x:Name="MascotOrbLarge" Width="34" Height="34" />
+                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <TextBlock x:Name="HeaderTitle" FontSize="15" FontWeight="SemiBold" Text="Lumi Lite" />
+                    <TextBlock x:Name="HeaderSubtitle" FontSize="12" Foreground="{StaticResource LumiSecondaryText}" TextTrimming="CharacterEllipsis" />
+                </StackPanel>
+                <Button Grid.Column="2" Content="✕" Click="Collapse_Click" Padding="8,2" />
+            </Grid>
+
+            <Pivot x:Name="Tabs" Grid.Row="1" SelectionChanged="Tabs_SelectionChanged">
+                <PivotItem Header="Today">
+                    <ScrollViewer>
+                        <StackPanel Spacing="8" Padding="0,6,0,0">
+                            <TextBlock x:Name="DeadlineHeadline" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap" />
+                            <ItemsControl x:Name="DeadlineList" />
+                            <Border CornerRadius="12" Background="#2486D4FF" Padding="10,8">
+                                <StackPanel Spacing="2">
+                                    <TextBlock x:Name="RainHeadline" TextWrapping="Wrap" FontSize="12" Text="Weather not loaded yet." />
+                                    <TextBlock x:Name="UmbrellaText" TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource LumiAccent}" />
+                                </StackPanel>
+                            </Border>
+                            <TextBlock x:Name="BatteryText" FontSize="12" Foreground="{StaticResource LumiSecondaryText}" />
+                            <Button Content="Refresh" Click="Refresh_Click" />
+                        </StackPanel>
+                    </ScrollViewer>
+                </PivotItem>
+
+                <PivotItem Header="Media">
+                    <StackPanel Spacing="8" Padding="0,6,0,0">
+                        <TextBlock x:Name="MediaTitle" FontSize="15" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Text="Nothing playing" />
+                        <TextBlock x:Name="MediaArtist" FontSize="12" Foreground="{StaticResource LumiSecondaryText}" />
+                        <TextBlock x:Name="LyricText" FontSize="14" TextWrapping="Wrap" Foreground="{StaticResource LumiAccent}" MinHeight="40" />
+                        <StackPanel Orientation="Horizontal" Spacing="8">
+                            <Button Content="⏮" Click="Previous_Click" />
+                            <Button Content="⏯" Click="PlayPause_Click" />
+                            <Button Content="⏭" Click="Next_Click" />
+                        </StackPanel>
+                    </StackPanel>
+                </PivotItem>
+
+                <PivotItem Header="Academic">
+                    <ScrollViewer>
+                        <StackPanel Spacing="8" Padding="0,6,0,0">
+                            <ComboBox x:Name="CampusBox" Header="Campus LMS" SelectionChanged="CampusBox_SelectionChanged" HorizontalAlignment="Stretch">
+                                <ComboBoxItem Content="Universitas Indonesia · SCELE" Tag="UI" />
+                                <ComboBoxItem Content="Universitas Gadjah Mada · eLOK" Tag="UGM" />
+                                <ComboBoxItem Content="Institut Teknologi Bandung · Edunex" Tag="ITB" />
+                            </ComboBox>
+                            <PasswordBox x:Name="MoodleKeyBox" Header="Moodle Security Key (Preferences → Security keys)" />
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button Content="Save &amp; sync" Click="SaveMoodleKey_Click" />
+                                <Button Content="Forget key" Click="ForgetMoodleKey_Click" />
+                            </StackPanel>
+                            <TextBlock x:Name="AcademicStatus" TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource LumiSecondaryText}" />
+                        </StackPanel>
+                    </ScrollViewer>
+                </PivotItem>
+
+                <PivotItem Header="Social">
+                    <ScrollViewer>
+                        <StackPanel Spacing="8" Padding="0,6,0,0">
+                            <StackPanel x:Name="SignedOutPanel" Spacing="8">
+                                <TextBox x:Name="EmailBox" Header="SeeLumi email" InputScope="EmailSmtpAddress" />
+                                <PasswordBox x:Name="SocialPasswordBox" Header="Password" />
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <Button Content="Sign in" Click="SignIn_Click" />
+                                    <Button Content="Create account" Click="SignUp_Click" />
+                                    <Button Content="Google" Click="Google_Click" />
+                                </StackPanel>
+                            </StackPanel>
+                            <StackPanel x:Name="SignedInPanel" Spacing="8" Visibility="Collapsed">
+                                <TextBlock x:Name="AccountText" FontWeight="SemiBold" />
+                                <ToggleSwitch x:Name="ShareStudyToggle" Header="Share my study time with friends" Toggled="ShareStudy_Toggled" />
+                                <Button Content="Sign out" Click="SignOut_Click" />
+                            </StackPanel>
+                            <TextBlock x:Name="StudyText" FontSize="13" />
+                            <Button Content="Log 25 min focus" Click="LogFocus_Click" />
+                            <TextBlock x:Name="SocialStatus" TextWrapping="Wrap" FontSize="12" Foreground="{StaticResource LumiSecondaryText}" />
+                        </StackPanel>
+                    </ScrollViewer>
+                </PivotItem>
+
+                <PivotItem Header="Settings">
+                    <StackPanel Spacing="10" Padding="0,6,0,0">
+                        <ComboBox x:Name="DockBox" Header="Dock edge" SelectionChanged="DockBox_SelectionChanged" HorizontalAlignment="Stretch">
+                            <ComboBoxItem Content="Top" Tag="Top" />
+                            <ComboBoxItem Content="Bottom (above taskbar)" Tag="Bottom" />
+                            <ComboBoxItem Content="Left" Tag="Left" />
+                            <ComboBoxItem Content="Right" Tag="Right" />
+                        </ComboBox>
+                        <ComboBox x:Name="PresetBox" Header="Lumi appearance" SelectionChanged="PresetBox_SelectionChanged" HorizontalAlignment="Stretch" />
+                        <ToggleSwitch x:Name="CalmToggle" Header="Calm mode (softer deadline cards)" Toggled="Calm_Toggled" />
+                        <Button Content="Quit Lumi Lite" Click="Quit_Click" />
+                    </StackPanel>
+                </PivotItem>
+            </Pivot>
+        </Grid>
+    </Grid>
+</Window>

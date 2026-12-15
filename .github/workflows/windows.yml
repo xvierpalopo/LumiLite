@@ -1,0 +1,100 @@
+name: Windows (.NET 9 + WinUI 3)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "windows/**"
+      - ".github/workflows/windows.yml"
+  pull_request:
+    paths:
+      - "windows/**"
+      - ".github/workflows/windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  DOTNET_NOLOGO: "true"
+  DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+  DOTNET_SKIP_FIRST_TIME_EXPERIENCE: "true"
+
+jobs:
+  core-tests:
+    name: Core unit tests
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+
+      - name: Restore
+        run: dotnet restore LumiLite.Tests/LumiLite.Tests.csproj
+
+      - name: Test
+        run: dotnet test LumiLite.Tests/LumiLite.Tests.csproj --configuration Release --no-restore --logger "trx;LogFileName=core-tests.trx" --results-directory TestResults
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-test-results
+          path: windows/TestResults/*.trx
+          if-no-files-found: ignore
+
+  app-build:
+    name: WinUI 3 app (${{ matrix.platform }})
+    runs-on: windows-latest
+    needs: core-tests
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: x64
+            rid: win-x64
+          - platform: ARM64
+            rid: win-arm64
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "9.0.x"
+
+      - name: Restore
+        run: dotnet restore LumiLite.App/LumiLite.App.csproj -r ${{ matrix.rid }} -p:Platform=${{ matrix.platform }}
+
+      - name: Build
+        run: dotnet build LumiLite.App/LumiLite.App.csproj --configuration Release --no-restore -r ${{ matrix.rid }} -p:Platform=${{ matrix.platform }}
+
+      - name: Publish (unpackaged, self-contained)
+        run: dotnet publish LumiLite.App/LumiLite.App.csproj --configuration Release -r ${{ matrix.rid }} -p:Platform=${{ matrix.platform }} --self-contained true -o publish/${{ matrix.rid }}
+
+      - name: Static guardrails
+        shell: pwsh
+        run: |
+          $src = Get-ChildItem -Recurse -Include *.cs -Path LumiLite.Core, LumiLite.App
+          $hits = $src | Select-String -Pattern 'Process\.Start\(\s*"(cmd|powershell|pwsh)', 'osascript', 'pmset', 'Thread\.Sleep\('
+          if ($hits) { $hits | ForEach-Object { Write-Host $_ }; throw "Guardrail violation: subprocess or sleep-polling found." }
+          Write-Host "Guardrails OK"
+
+      - name: Upload app
+        uses: actions/upload-artifact@v4
+        with:
+          name: LumiLite-${{ matrix.rid }}
+          path: windows/publish/${{ matrix.rid }}
+          if-no-files-found: error
+          retention-days: 14

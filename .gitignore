@@ -30,3 +30,13 @@ lumi-social-spec.md
 ugm-campus-spec.md
 itb-campus-spec.md
 handoff*.md
+
+# .NET / Windows build artifacts
+windows/**/bin/
+windows/**/obj/
+windows/publish/
+windows/TestResults/
+.vs/
+*.user
+# Keep the WinUI 3 project folder (the `*.app/` rule above matches it case-insensitively)
+!windows/LumiLite.App/
