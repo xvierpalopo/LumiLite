@@ -93,7 +93,7 @@ jobs:
           retention-days: 7
 
   build-windows:
-    name: Windows (x64 + ARM64)
+    name: Windows (x64 installer)
     runs-on: windows-latest
     defaults:
       run:
@@ -110,42 +110,24 @@ jobs:
       - name: Test
         run: dotnet test windows/LumiLite.Tests/LumiLite.Tests.csproj --configuration Release
 
-      - name: Publish, verify and package
+      - name: Build LumiLite-Setup.exe
         run: |
           $tag = $env:RELEASE_TAG
           $numeric = if ($tag -match '^v(\d+\.\d+\.\d+)') { $Matches[1] } else { '0.0.0' }
           $informational = if ($tag -like 'v*') { $tag.Substring(1) } else { $numeric }
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          # Framework-dependent win-x64 publish + Inno Setup (installs Inno via winget/choco only if iscc is missing).
+          ./windows/scripts/build-installer.ps1 -Version $numeric -InformationalVersion $informational -SkipTests
 
-          $targets = @(
-            @{ Platform = 'x64';   Rid = 'win-x64';   Name = 'x64' },
-            @{ Platform = 'ARM64'; Rid = 'win-arm64'; Name = 'arm64' }
-          )
-          foreach ($t in $targets) {
-            $out = "publish/LumiLite-Windows-$($t.Name)"
-            dotnet publish windows/LumiLite.App/LumiLite.App.csproj `
-              --configuration Release `
-              -r $t.Rid `
-              -p:Platform=$($t.Platform) `
-              --self-contained true `
-              -p:Version=$numeric `
-              -p:InformationalVersion=$informational `
-              -o $out
-            if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed for $($t.Rid)" }
-
-            $ico = Join-Path $out 'Assets/AppIcon.ico'
-            if (-not (Test-Path $ico)) { throw "Missing $ico in publish output for $($t.Rid)" }
-            $exe = Join-Path $out 'LumiLite.exe'
-            if (-not (Test-Path $exe)) { throw "Missing $exe in publish output for $($t.Rid)" }
-            Write-Host "$($t.Rid): AppIcon.ico ($((Get-Item $ico).Length) bytes) and LumiLite.exe present"
-
-            Compress-Archive -Path $out -DestinationPath "dist/LumiLite-Windows-$($t.Name).zip" -CompressionLevel Optimal -Force
-          }
-
-          Push-Location dist
-          Get-ChildItem LumiLite-Windows-*.zip | Sort-Object Name | ForEach-Object {
-            "$((Get-FileHash $_.Name -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
-          } | Set-Content -Encoding ascii SHA256SUMS-windows.txt
+      - name: Verify installer
+        run: |
+          $setup = 'windows/dist/LumiLite-Setup.exe'
+          if (-not (Test-Path $setup)) { throw "Missing $setup" }
+          if (-not (Test-Path "$setup.sha256")) { throw "Missing $setup.sha256" }
+          $mb = (Get-Item $setup).Length / 1MB
+          Write-Host ("LumiLite-Setup.exe size: {0:N2} MB" -f $mb)
+          if ($mb -gt 40) { Write-Host "::warning::LumiLite-Setup.exe is $([math]::Round($mb,1)) MB; expected well under 40 MB for a framework-dependent build." }
+          Push-Location windows/dist
+          "$((Get-FileHash LumiLite-Setup.exe -Algorithm SHA256).Hash.ToLower())  LumiLite-Setup.exe" | Set-Content -Encoding ascii SHA256SUMS-windows.txt
           Get-Content SHA256SUMS-windows.txt
           Get-ChildItem | Format-Table Name, Length
           Pop-Location
@@ -153,7 +135,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows
-          path: dist/*
+          path: |
+            windows/dist/LumiLite-Setup.exe
+            windows/dist/LumiLite-Setup.exe.sha256
+            windows/dist/SHA256SUMS-windows.txt
           if-no-files-found: error
           retention-days: 7
 
@@ -187,15 +172,14 @@ jobs:
             | Platform | File |
             | --- | --- |
             | macOS 14+ (Apple Silicon) | `LumiLite-macOS-arm64.dmg` or `LumiLite-macOS-arm64.zip` |
-            | Windows 10/11 x64 | `LumiLite-Windows-x64.zip` |
-            | Windows 11 ARM64 | `LumiLite-Windows-arm64.zip` |
+            | Windows 10/11 (x64, also runs on Windows 11 ARM via emulation) | `LumiLite-Setup.exe` |
 
             Checksums: `SHA256SUMS-macos.txt`, `SHA256SUMS-windows.txt`.
 
             The app is open source and not signed with a paid certificate, so the OS will warn you the first time:
 
             - **macOS:** drag `LumiLite.app` to Applications. If macOS says the app is damaged or from an unidentified developer, run `xattr -cr /Applications/LumiLite.app` in Terminal, then open it again.
-            - **Windows:** extract the whole `.zip` to a folder and run `LumiLite.exe`. If SmartScreen appears, click **More info → Run anyway**. Needs the WebView2 Runtime (already on Windows 11) for campus sign-in.
+            - **Windows:** run `LumiLite-Setup.exe` and click through (one UAC prompt). Setup downloads the .NET 9 Desktop Runtime and Windows App Runtime 1.8 from Microsoft if they are missing. If SmartScreen appears, click **More info → Run anyway**. Campus sign-in needs the WebView2 Runtime (already on Windows 11).
 
             The macOS build has been tested on real hardware. The Windows build compiles and passes its unit tests in CI but has not yet been tested live on a Windows desktop, so treat it as a preview.
           files: |

@@ -54,6 +54,25 @@ public sealed class GlassBackdropService : IDisposable
     /// <summary>Returns false when no system backdrop could be applied (caller must use a solid surface).</summary>
     public bool Apply(ThemeMode mode, double transparency, bool expanded)
     {
+        try
+        {
+            return ApplyCore(mode, transparency, expanded);
+        }
+        catch (Exception ex)
+        {
+            // Some GPU drivers, RDP sessions and VMs report support but fail on first use: fall back to a solid surface.
+            LumiLite.App.Diagnostics.CrashGuard.Log("System backdrop unavailable, using solid surface", ex);
+            Dispose();
+            _unsupported = true;
+            return false;
+        }
+    }
+
+    private bool _unsupported;
+
+    private bool ApplyCore(ThemeMode mode, double transparency, bool expanded)
+    {
+        if (_unsupported) return false;
         _config.Theme = ThemeRules.IsLightSurface(mode) ? SystemBackdropTheme.Light : SystemBackdropTheme.Dark;
         var tokens = ThemeRules.Tokens(mode);
         if (ThemeRules.IsGlass(mode) && DesktopAcrylicController.IsSupported())

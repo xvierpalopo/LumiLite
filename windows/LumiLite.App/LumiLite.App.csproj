@@ -10,14 +10,30 @@
     <Platforms>x64;ARM64</Platforms>
     <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
     <UseWinUI>true</UseWinUI>
-    <!-- Unpackaged + self-contained Windows App SDK: runs from a plain folder, no MSIX install needed. -->
+    <!--
+      Unpackaged, framework-dependent build that ships inside LumiLite-Setup.exe (installer/LumiLite.iss).
+      The installer puts the .NET 9 Desktop Runtime and Windows App Runtime 1.8 (x64) on the machine;
+      Program.cs bootstraps that runtime itself, so a missing or too-old runtime shows a dialog and
+      writes %LOCALAPPDATA%\LumiLite\crash.log instead of exiting without a trace.
+    -->
     <WindowsPackageType>None</WindowsPackageType>
-    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
+    <SelfContained>false</SelfContained>
+    <WindowsAppSDKSelfContained>false</WindowsAppSDKSelfContained>
+    <!-- Generates LumiLite.pri. Without it XamlControlsResources cannot load and the app dies before any window. -->
+    <EnableMsixTooling>true</EnableMsixTooling>
+    <!-- Program.Main runs Bootstrap.TryInitialize itself (the SDK's module initializer exits silently on failure). -->
+    <WindowsAppSdkBootstrapInitialize>false</WindowsAppSdkBootstrapInitialize>
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+    <!-- A WinUI 3 app needs its .pri, .xbf and native DLLs as loose files next to the exe. -->
+    <PublishSingleFile>false</PublishSingleFile>
+    <PublishTrimmed>false</PublishTrimmed>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- Version bump: update the 1.8 / 8000.994.2142.0 constants in Program.cs and installer/LumiLite.iss too. -->
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.9457" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="9.0.23" />

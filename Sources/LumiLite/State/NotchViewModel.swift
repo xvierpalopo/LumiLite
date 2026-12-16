@@ -368,39 +368,60 @@ public final class NotchViewModel {
     }
 
     public var currentLiveText: String {
-        if pomodoroTimer.isRunning {
-            return "\(pomodoroTimer.phase.rawValue) · \(pomodoroTimer.formattedRemaining)"
-        }
-        if settings.deadlineAlert {
+        liveStripContent.text
+    }
+
+    /// Live strip content with a stable transition identity: per-second timer/clock digits update in
+    /// place, while lyric slides fire only when `trackKey` + line index changes.
+    public var liveStripContent: LiveStripContent {
+        var input = LiveStripInput()
+        input.timerRunning = pomodoroTimer.isRunning
+        input.timerPhaseName = pomodoroTimer.phase.rawValue
+        input.timerRemainingText = pomodoroTimer.isRunning ? pomodoroTimer.formattedRemaining : ""
+        if settings.deadlineAlert && !pomodoroTimer.isRunning {
             if isLMSConnected,
                let urgentLMS = LMSDeadlineAlertEvaluator.urgentStripDeadline(from: activeLMSDeadlines, now: currentMinuteDate) {
-                return "Due soon: \(urgentLMS.title)"
-            }
-            if let urgent = deadlineStore.urgentDeadline(now: currentMinuteDate) {
-                return "Due soon: \(urgent.title)"
+                input.urgentDeadlineTitle = urgentLMS.title
+            } else if let urgent = deadlineStore.urgentDeadline(now: currentMinuteDate) {
+                input.urgentDeadlineTitle = urgent.title
             }
         }
-        if isMusicPlaying {
-            if settings.idle == .lyrics, let line = nowPlayingMonitor.activeLyricLine, !line.text.isEmpty {
-                return line.text
-            }
-            if let track = nowPlayingMonitor.state.track {
-                return track.artist.isEmpty ? track.title : "\(track.title) · \(track.artist)"
+        input.isMusicPlaying = isMusicPlaying
+        if isMusicPlaying, let track = nowPlayingMonitor.state.track {
+            input.trackKey = track.identityKey
+            input.trackTitle = track.title
+            input.trackArtist = track.artist
+            input.showsLyrics = settings.idle == .lyrics
+            if let line = nowPlayingMonitor.activeLyricLine {
+                input.lyricLineIndex = nowPlayingMonitor.activeLyricIndex
+                input.lyricLineText = line.text
             }
         }
         if settings.idle == .weather, let current = weatherMonitor.snapshot?.current {
             let temp = formattedTemperature(current.temperatureC)
             let area = weatherMonitor.snapshot?.bmkgAreaName ?? weatherMonitor.snapshot?.location.label ?? ""
-            return area.isEmpty ? temp : "\(temp) · \(area)"
+            input.weatherText = area.isEmpty ? temp : "\(temp) · \(area)"
         }
         if settings.idle == .deadline {
             let lmsDueToday = isLMSConnected
                 ? activeLMSDeadlines.filter { !$0.isSubmitted && Calendar.current.isDate($0.dueDate, inSameDayAs: currentMinuteDate) }.count
                 : 0
-            let count = lmsDueToday + deadlineStore.dueTodayCount(now: currentMinuteDate)
-            if count > 0 { return "\(count) due today" }
+            input.dueTodayCount = lmsDueToday + deadlineStore.dueTodayCount(now: currentMinuteDate)
         }
-        return formattedClock(currentMinuteDate)
+        input.clockText = formattedClock(currentMinuteDate)
+        return LiveStripResolver.resolve(input)
+    }
+
+    /// Animation for a live-strip identity change: slide for a natural lyric advance (shortened for
+    /// rapid lines), a quick fade for kind/track changes, and none for seeks or Back jumps.
+    public func liveStripAnimation(for content: LiveStripContent) -> Animation? {
+        guard content.kind == .lyric else { return .easeOut(duration: 0.24) }
+        switch nowPlayingMonitor.lastLyricChange {
+        case .advanced:
+            return .easeOut(duration: nowPlayingMonitor.activeLyricTransitionDuration)
+        case .jumped, .unchanged:
+            return nil
+        }
     }
 
     public var presentationMode: NotchPresentationMode {
@@ -1168,6 +1189,8 @@ public final class NotchViewModel {
             case .finish:
                 _ = self.socialCoordinator.studyTracker.finishSession(userId: uid)
             }
+            // Friends see "studying" / "resting" / "here" live on study-<gid> presence.
+            self.socialCoordinator.publishStudyPresence()
         }
 
         weatherMonitor.upcomingClassProvider = { [weak self] in

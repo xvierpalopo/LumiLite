@@ -75,6 +75,7 @@ public struct NotchRootView: View {
                         onDragEnded: onDragEnded
                     )
                     .frame(width: expandedLayout.bodyWidth, height: expandedLayout.bodyHeight, alignment: frameAlignment)
+                    .zIndex(1)
                     .transition(
                         .asymmetric(
                             insertion: .opacity.combined(with: .scale(scale: 0.98, anchor: expandTransitionAnchor)),
@@ -102,12 +103,14 @@ public struct NotchRootView: View {
                     )
                     .frame(width: bodyW, height: capsuleH, alignment: frameAlignment)
                     .padding(.horizontal, layout.earHorizontalOverhang)
-                    .transition(.opacity)
+                    .transition(.asymmetric(insertion: .opacity, removal: .identity))
                 } else {
                     CollapsedNotchView(viewModel: viewModel, palette: palette, layout: layout)
                         .frame(width: bodyW, height: capsuleH, alignment: frameAlignment)
                         .padding(.horizontal, layout.earHorizontalOverhang)
-                        .transition(.opacity)
+                        // Removal is immediate: the live strip ("Title · Artist" / lyric) sits on the same
+                        // row as the expanded header and must never fade underneath it during the spring.
+                        .transition(.asymmetric(insertion: .opacity, removal: .identity))
                 }
             }
             .frame(width: capsuleW, height: capsuleH, alignment: frameAlignment)

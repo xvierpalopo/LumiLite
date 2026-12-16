@@ -177,19 +177,27 @@ public struct PKCEParameters: Equatable, Sendable {
     }
 }
 
-// MARK: - Local Loopback OAuth Callback Listener (127.0.0.1, Zero Subprocess)
+// MARK: - Local Loopback OAuth Callback Listener (127.0.0.1:53682, Zero Subprocess)
 
 public enum OAuthCallbackPayload: Equatable, Sendable {
     case pkceCode(String)
     case implicitTokens(accessToken: String, refreshToken: String, expiresIn: TimeInterval?)
 }
 
+/// Mirrors Lumi's Rust `oauth_wait`: listen on the fixed loopback port, hand back the `code`,
+/// and let the caller answer the browser tab only after the PKCE exchange has finished.
 public protocol OAuthCallbackProvider: Sendable {
     func awaitCallback(
-        expectedState: String,
         timeout: TimeInterval,
         onListening: @Sendable @escaping (URL) -> Void
     ) async throws -> OAuthCallbackPayload
+
+    /// Answers the browser tab that delivered the callback. No-op when nothing is pending.
+    func completeCallback(success: Bool, message: String?)
+}
+
+public extension OAuthCallbackProvider {
+    func completeCallback(success: Bool, message: String?) {}
 }
 
 public enum LoopbackCallbackAction: Equatable, Sendable {
@@ -198,11 +206,23 @@ public enum LoopbackCallbackAction: Equatable, Sendable {
     case finish(Result<OAuthCallbackPayload, SocialError>)
 }
 
-private final class LoopbackAttemptState: @unchecked Sendable {
+/// One sign-in attempt. Every exit path (callback, timeout, cancel, listener failure) goes through
+/// `finish`, which runs once, closes the listener and resumes the continuation.
+private final class LoopbackAttempt: @unchecked Sendable {
     private let lock = NSLock()
-    private var finished = false
+    private var continuation: CheckedContinuation<OAuthCallbackPayload, Error>?
     private var listener: NWListener?
     private var timeoutItem: DispatchWorkItem?
+    private var finished = false
+
+    /// Returns false when the attempt already finished (cancelled before the continuation existed).
+    func install(_ continuation: CheckedContinuation<OAuthCallbackPayload, Error>) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if finished { return false }
+        self.continuation = continuation
+        return true
+    }
 
     func setListener(_ listener: NWListener) {
         lock.lock()
@@ -216,160 +236,199 @@ private final class LoopbackAttemptState: @unchecked Sendable {
         lock.unlock()
     }
 
-    func claimCompletion() -> (listener: NWListener?, timeout: DispatchWorkItem?)? {
+    func finish(_ result: Result<OAuthCallbackPayload, Error>) {
         lock.lock()
-        defer { lock.unlock() }
         if finished {
-            return nil
+            lock.unlock()
+            return
         }
         finished = true
+        let cont = continuation
         let l = listener
         let t = timeoutItem
+        continuation = nil
         listener = nil
         timeoutItem = nil
-        return (l, t)
+        lock.unlock()
+
+        t?.cancel()
+        l?.cancel()
+        cont?.resume(with: result)
     }
 }
 
 public final class LoopbackOAuthCallbackServer: OAuthCallbackProvider, @unchecked Sendable {
+    /// Fixed port whitelisted by `api.seelumi.dev` (Lumi `sQ=53682`). There is no random-port fallback:
+    /// any other port would fail the server's `redirect_to` allow-list.
     public static let preferredPort: UInt16 = 53682
+    public static let defaultTimeout: TimeInterval = 300
+    public static let redirectURL = URL(string: "http://127.0.0.1:53682")!
 
-    public init() {}
+    private let port: UInt16
+    private let pendingLock = NSLock()
+    private var pendingConnection: NWConnection?
+
+    public init(port: UInt16 = LoopbackOAuthCallbackServer.preferredPort) {
+        self.port = port
+    }
 
     public func awaitCallback(
-        expectedState: String,
-        timeout: TimeInterval = 120,
+        timeout: TimeInterval = LoopbackOAuthCallbackServer.defaultTimeout,
         onListening: @Sendable @escaping (URL) -> Void
     ) async throws -> OAuthCallbackPayload {
-        let clampedTimeout = min(max(5, timeout), 180)
+        let clampedTimeout = min(max(1, timeout), 600)
+        let port = self.port
         let queue = DispatchQueue(label: "com.lumilite.oauth.loopback")
-        let attemptState = LoopbackAttemptState()
+        let attempt = LoopbackAttempt()
         let bridgeNonce = PKCEParameters.generateRandomURLSafeToken(byteCount: 24)
+        completeCallback(success: false, message: "A newer sign-in attempt started.")
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let finish: @Sendable (Result<OAuthCallbackPayload, Error>) -> Void = { result in
-                    guard let claimed = attemptState.claimCompletion() else {
-                        return
-                    }
-                    claimed.timeout?.cancel()
-                    claimed.listener?.cancel()
-                    continuation.resume(with: result)
+                guard attempt.install(continuation) else {
+                    continuation.resume(throwing: SocialError.oauthCancelled)
+                    return
                 }
 
-                @Sendable func startListener(port: NWEndpoint.Port, allowFallbackOnFailure: Bool) {
-                    let params = NWParameters.tcp
-                    params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: port)
+                // Fail fast and clearly when another process (e.g. Lumi.app) already owns the port.
+                if let errorCode = Self.probeLoopbackPort(port) {
+                    attempt.finish(.failure(errorCode == EADDRINUSE
+                        ? SocialError.oauthPortInUse(port)
+                        : SocialError.oauthFailed("Unable to open local sign-in port \(port) (errno \(errorCode)).")))
+                    return
+                }
 
-                    let listener: NWListener
-                    do {
-                        listener = try NWListener(using: params)
-                    } catch {
-                        if allowFallbackOnFailure {
-                            startListener(port: .any, allowFallbackOnFailure: false)
+                guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+                    attempt.finish(.failure(SocialError.oauthFailed("Invalid loopback port.")))
+                    return
+                }
+                let params = NWParameters.tcp
+                params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: nwPort)
+                // SO_REUSEADDR: a TIME_WAIT socket from the previous attempt must not block a retry.
+                params.allowLocalEndpointReuse = true
+
+                let listener: NWListener
+                do {
+                    listener = try NWListener(using: params)
+                } catch {
+                    attempt.finish(.failure(Self.listenerError(error, port: port)))
+                    return
+                }
+                attempt.setListener(listener)
+
+                listener.stateUpdateHandler = { state in
+                    switch state {
+                    case .ready:
+                        onListening(Self.redirectURL(port: port))
+                    case .failed(let error):
+                        attempt.finish(.failure(Self.listenerError(error, port: port)))
+                    case .cancelled:
+                        attempt.finish(.failure(SocialError.oauthCancelled))
+                    default:
+                        break
+                    }
+                }
+
+                listener.newConnectionHandler = { [weak self] connection in
+                    connection.start(queue: queue)
+                    connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { data, _, _, error in
+                        if error != nil {
+                            connection.cancel()
+                            return
+                        }
+                        let rawRequest = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                        let action: LoopbackCallbackAction
+                        if !Self.isAllowedLoopbackHostHeader(rawRequest, expectedPort: port) {
+                            action = .ignore(statusCode: 400)
                         } else {
-                            finish(.failure(SocialError.oauthFailed("Unable to start local OAuth listener.")))
+                            action = Self.parseCallbackRequest(rawRequest, expectedBridgeNonce: bridgeNonce)
                         }
-                        return
-                    }
 
-                    attemptState.setListener(listener)
-
-                    listener.stateUpdateHandler = { state in
-                        switch state {
-                        case .ready:
-                            if let boundPort = listener.port?.rawValue,
-                               let redirectURL = URL(string: "http://127.0.0.1:\(boundPort)") {
-                                onListening(redirectURL)
-                            } else {
-                                finish(.failure(SocialError.oauthFailed("Unable to determine loopback port.")))
-                            }
-                        case .failed:
-                            if allowFallbackOnFailure {
-                                listener.cancel()
-                                startListener(port: .any, allowFallbackOnFailure: false)
-                            } else {
-                                finish(.failure(SocialError.oauthFailed("OAuth loopback listener failed.")))
-                            }
-                        case .cancelled:
-                            finish(.failure(SocialError.oauthCancelled))
-                        default:
-                            break
+                        switch action {
+                        case .ignore(let statusCode):
+                            Self.send(Self.httpResponse(statusCode: statusCode, body: ""), on: connection)
+                        case .serveFragmentBridge:
+                            let html = Self.fragmentBridgeHTML(bridgeNonce: bridgeNonce)
+                            Self.send(Self.httpResponse(statusCode: 200, body: html, nonce: bridgeNonce), on: connection)
+                        case .finish(.success(let payload)):
+                            // Hold the tab open until the token exchange settles (`completeCallback`).
+                            self?.setPending(connection)
+                            attempt.finish(.success(payload))
+                        case .finish(.failure(let err)):
+                            let html = Self.resultHTML(success: false, message: err.localizedDescription)
+                            Self.send(Self.httpResponse(statusCode: 400, body: html), on: connection)
+                            attempt.finish(.failure(err))
                         }
                     }
-
-                    listener.newConnectionHandler = { connection in
-                        connection.start(queue: queue)
-                        connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { data, _, _, error in
-                            if let error {
-                                connection.cancel()
-                                finish(.failure(SocialError.oauthFailed(SeeLumiAuthClient.sanitizeErrorMessage(error.localizedDescription))))
-                                return
-                            }
-                            let rawRequest = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                            let boundPort = listener.port?.rawValue
-                            let action: LoopbackCallbackAction
-                            if !Self.isAllowedLoopbackHostHeader(rawRequest, expectedPort: boundPort) {
-                                action = .finish(.failure(.oauthFailed("Rejected OAuth callback with invalid Host header.")))
-                            } else {
-                                action = Self.parseCallbackRequest(
-                                    rawRequest,
-                                    expectedState: expectedState,
-                                    expectedBridgeNonce: bridgeNonce
-                                )
-                            }
-
-                            switch action {
-                            case .ignore(let statusCode):
-                                let response = Self.httpResponse(statusCode: statusCode, body: "")
-                                connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
-                                    connection.cancel()
-                                })
-                            case .serveFragmentBridge:
-                                let html = Self.fragmentBridgeHTML(expectedState: expectedState, bridgeNonce: bridgeNonce)
-                                let response = Self.httpResponse(statusCode: 200, body: html, nonce: bridgeNonce)
-                                connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
-                                    connection.cancel()
-                                })
-                            case .finish(let result):
-                                let htmlBody: String
-                                let statusCode: Int
-                                switch result {
-                                case .success:
-                                    statusCode = 200
-                                    htmlBody = "<!doctype html><html><body style=\"font-family:-apple-system,sans-serif;background:#111;color:#fff;padding:32px\"><h2>Signed in to Lumi Lite</h2><p>You can close this browser tab now.</p></body></html>"
-                                case .failure(let err):
-                                    statusCode = 400
-                                    let safeMsg = SeeLumiAuthClient.htmlEscape(err.localizedDescription)
-                                    htmlBody = "<!doctype html><html><body style=\"font-family:-apple-system,sans-serif;background:#111;color:#fff;padding:32px\"><h2>Sign-in could not complete</h2><p>\(safeMsg)</p></body></html>"
-                                }
-                                let response = Self.httpResponse(statusCode: statusCode, body: htmlBody)
-                                connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
-                                    connection.cancel()
-                                    finish(result.mapError { $0 as Error })
-                                })
-                            }
-                        }
-                    }
-
-                    listener.start(queue: queue)
                 }
 
                 let work = DispatchWorkItem {
-                    finish(.failure(SocialError.oauthCancelled))
+                    attempt.finish(.failure(SocialError.oauthTimedOut))
                 }
-                attemptState.setTimeout(work)
+                attempt.setTimeout(work)
                 queue.asyncAfter(deadline: .now() + clampedTimeout, execute: work)
 
-                let preferred = NWEndpoint.Port(rawValue: Self.preferredPort) ?? .any
-                startListener(port: preferred, allowFallbackOnFailure: preferred != .any)
+                listener.start(queue: queue)
             }
         } onCancel: {
-            if let claimed = attemptState.claimCompletion() {
-                claimed.timeout?.cancel()
-                claimed.listener?.cancel()
+            attempt.finish(.failure(SocialError.oauthCancelled))
+        }
+    }
+
+    public func completeCallback(success: Bool, message: String?) {
+        pendingLock.lock()
+        let connection = pendingConnection
+        pendingConnection = nil
+        pendingLock.unlock()
+        guard let connection else { return }
+        let html = Self.resultHTML(success: success, message: message)
+        Self.send(Self.httpResponse(statusCode: success ? 200 : 400, body: html), on: connection)
+    }
+
+    private func setPending(_ connection: NWConnection) {
+        pendingLock.lock()
+        let previous = pendingConnection
+        pendingConnection = connection
+        pendingLock.unlock()
+        previous?.cancel()
+    }
+
+    public static func redirectURL(port: UInt16) -> URL {
+        URL(string: "http://127.0.0.1:\(port)")!
+    }
+
+    /// Binds (without listening) a throwaway socket with `SO_REUSEADDR` to `127.0.0.1:port`.
+    /// Returns nil when the port is free, else the `errno` (EADDRINUSE when another process listens).
+    public static func probeLoopbackPort(_ port: UInt16) -> Int32? {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return errno }
+        defer { close(fd) }
+        var yes: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr.s_addr = in_addr_t(UInt32(0x7F00_0001).bigEndian)
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
+        return rc == 0 ? nil : errno
+    }
+
+    static func listenerError(_ error: Error, port: UInt16) -> SocialError {
+        if let nwError = error as? NWError, case .posix(let code) = nwError, code == .EADDRINUSE {
+            return .oauthPortInUse(port)
+        }
+        return .oauthFailed("Local sign-in listener failed: \(SeeLumiAuthClient.sanitizeErrorMessage(error.localizedDescription))")
+    }
+
+    private static func send(_ response: String, on connection: NWConnection) {
+        connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
+            connection.cancel()
+        })
     }
 
     public static func isAllowedLoopbackHostHeader(_ rawHTTP: String, expectedPort: UInt16?) -> Bool {
@@ -387,6 +446,9 @@ public final class LoopbackOAuthCallbackServer: OAuthCallbackProvider, @unchecke
         return false
     }
 
+    /// GoTrue redirects to exactly `http://127.0.0.1:53682/?code=<auth_code>` (or `?error=…&error_description=…`).
+    /// No client `state` is round-tripped: CSRF is handled by GoTrue's own state and the PKCE `code_verifier`,
+    /// which never leaves this process. `expectedState` is only checked when a caller explicitly passes one.
     public static func parseCallbackRequest(
         _ rawHTTP: String,
         expectedState: String? = nil,
@@ -432,8 +494,11 @@ public final class LoopbackOAuthCallbackServer: OAuthCallbackProvider, @unchecke
             return evaluateCallbackItems(items, expectedState: expectedState, allowBridgeFallback: false)
         }
 
+        guard method == "GET" else {
+            return .ignore(statusCode: 400)
+        }
         let items = comps.queryItems ?? []
-        return evaluateCallbackItems(items, expectedState: expectedState, allowBridgeFallback: method == "GET")
+        return evaluateCallbackItems(items, expectedState: expectedState, allowBridgeFallback: true)
     }
 
     private static func evaluateCallbackItems(
@@ -441,56 +506,66 @@ public final class LoopbackOAuthCallbackServer: OAuthCallbackProvider, @unchecke
         expectedState: String?,
         allowBridgeFallback: Bool
     ) -> LoopbackCallbackAction {
-        let returnedState = items.first(where: { $0.name == "state" })?.value ?? ""
-
-        if let errDesc = items.first(where: { $0.name == "error_description" })?.value
-            ?? items.first(where: { $0.name == "error" })?.value,
-           !errDesc.isEmpty {
-            return .finish(.failure(.oauthFailed(SeeLumiAuthClient.sanitizeErrorMessage(errDesc))))
+        func value(_ name: String) -> String? {
+            guard let v = items.first(where: { $0.name == name })?.value, !v.isEmpty else { return nil }
+            return v
+        }
+        func stateMatches() -> Bool {
+            guard let expectedState else { return true }
+            return SeeLumiAuthClient.constantTimeEquals(value("state") ?? "", expectedState)
         }
 
-        if let code = items.first(where: { $0.name == "code" })?.value, !code.isEmpty {
-            if let expectedState, !SeeLumiAuthClient.constantTimeEquals(returnedState, expectedState) {
+        if let errDesc = value("error_description") ?? value("error") {
+            // GoTrue form-encodes spaces as "+" in error_description.
+            let readable = errDesc.replacingOccurrences(of: "+", with: " ")
+            return .finish(.failure(.oauthFailed(SeeLumiAuthClient.sanitizeErrorMessage(readable))))
+        }
+
+        if let code = value("code") {
+            guard stateMatches() else {
                 return .finish(.failure(.oauthFailed("OAuth state validation failed.")))
             }
             return .finish(.success(.pkceCode(code)))
         }
 
-        if let accessToken = items.first(where: { $0.name == "access_token" })?.value, !accessToken.isEmpty,
-           let refreshToken = items.first(where: { $0.name == "refresh_token" })?.value, !refreshToken.isEmpty {
-            if let expectedState, !SeeLumiAuthClient.constantTimeEquals(returnedState, expectedState) {
+        if let accessToken = value("access_token"), let refreshToken = value("refresh_token") {
+            guard stateMatches() else {
                 return .finish(.failure(.oauthFailed("OAuth state validation failed.")))
             }
-            let expiresIn = items.first(where: { $0.name == "expires_in" })?.value.flatMap(TimeInterval.init)
+            let expiresIn = value("expires_in").flatMap(TimeInterval.init)
             return .finish(.success(.implicitTokens(accessToken: accessToken, refreshToken: refreshToken, expiresIn: expiresIn)))
         }
 
+        // No code in the query: tokens may sit in the URL fragment, which only the browser can read.
         if allowBridgeFallback {
-            if let expectedState, !returnedState.isEmpty, !SeeLumiAuthClient.constantTimeEquals(returnedState, expectedState) {
-                return .finish(.failure(.oauthFailed("OAuth state validation failed.")))
-            }
             return .serveFragmentBridge
         }
 
         return .finish(.failure(.oauthFailed("Authorization code missing from OAuth callback.")))
     }
 
-    private static func fragmentBridgeHTML(expectedState: String, bridgeNonce: String) -> String {
-        let safeState = SeeLumiAuthClient.htmlEscape(expectedState)
+    static func resultHTML(success: Bool, message: String?) -> String {
+        let title = success ? "Login berhasil" : "Login belum berhasil"
+        let body = success
+            ? "Kamu bisa menutup tab ini dan kembali ke Lumi Lite."
+            : SeeLumiAuthClient.htmlEscape(message ?? "Kembali ke Lumi Lite untuk detailnya.")
+        return "<!doctype html><html><head><meta charset=\"utf-8\"><title>Lumi Lite</title></head><body style=\"font-family:-apple-system,sans-serif;background:#111;color:#fff;padding:32px\"><h2>\(title)</h2><p>\(body)</p></body></html>"
+    }
+
+    private static func fragmentBridgeHTML(bridgeNonce: String) -> String {
         let safeNonce = SeeLumiAuthClient.htmlEscape(bridgeNonce)
         return """
         <!doctype html>
         <html>
         <head><meta charset="utf-8"><title>Lumi Lite Sign-In</title></head>
         <body style="font-family:-apple-system,sans-serif;background:#111;color:#fff;padding:32px">
-        <h2 id="title">Completing sign-in...</h2>
-        <p id="msg">Please wait.</p>
+        <h2 id="title">Menyelesaikan login...</h2>
+        <p id="msg">Tunggu sebentar.</p>
         <script nonce="\(safeNonce)">
         (function(){
           var hash = window.location.hash ? window.location.hash.substring(1) : '';
           var search = window.location.search ? window.location.search.substring(1) : '';
           var params = new URLSearchParams(hash || search);
-          if (!params.get('state') && '\(safeState)') { params.set('state', '\(safeState)'); }
           if (!params.get('access_token') && !params.get('code') && !params.get('error')) {
             params.set('error', 'missing_code');
           }
@@ -501,12 +576,11 @@ public final class LoopbackOAuthCallbackServer: OAuthCallbackProvider, @unchecke
               'X-Lumi-Bridge-Nonce': '\(safeNonce)'
             },
             body: params.toString()
-          }).then(function(r){
-            document.getElementById('title').textContent = r.ok ? 'Signed in to Lumi Lite' : 'Sign-in could not complete';
-            document.getElementById('msg').textContent = r.ok ? 'You can close this browser tab now.' : 'Return to Lumi Lite for details.';
+          }).then(function(r){ return r.text(); }).then(function(html){
+            document.open(); document.write(html); document.close();
           }).catch(function(){
-            document.getElementById('title').textContent = 'Sign-in could not complete';
-            document.getElementById('msg').textContent = 'Unable to reach local callback.';
+            document.getElementById('title').textContent = 'Login belum berhasil';
+            document.getElementById('msg').textContent = 'Tidak bisa menghubungi Lumi Lite.';
           });
         })();
         </script>
@@ -645,30 +719,31 @@ public final class SeeLumiAuthClient: Sendable {
 
     // MARK: - Google OAuth 2.0 PKCE / Implicit Loopback
 
-    public func buildGoogleOAuthURL(
-        redirectURI: String,
-        pkce: PKCEParameters,
-        state: String? = nil
-    ) -> URL {
-        let finalRedirect: String
-        if let state, !state.isEmpty, let baseRedirect = URL(string: redirectURI) {
-            finalRedirect = Self.appendingQuery(
-                to: baseRedirect,
-                items: [URLQueryItem(name: "state", value: state)]
-            ).absoluteString
-        } else {
-            finalRedirect = redirectURI
+    /// Builds exactly what supabase-js `_getUrlForProvider` sends for Lumi:
+    /// `authorize?provider=google&redirect_to=http%3A%2F%2F127.0.0.1%3A53682&code_challenge=…&code_challenge_method=s256`.
+    /// `redirect_to` must match the server allow-list byte for byte, so nothing (no `state`, no path) is appended.
+    public func buildGoogleOAuthURL(redirectURI: String, pkce: PKCEParameters) -> URL {
+        let authorize = config.authURL.appendingPathComponent("authorize")
+        guard var comps = URLComponents(url: authorize, resolvingAgainstBaseURL: false) else {
+            return authorize
         }
+        let items: [(String, String)] = [
+            ("provider", "google"),
+            ("redirect_to", redirectURI),
+            ("code_challenge", pkce.codeChallenge),
+            ("code_challenge_method", pkce.codeChallengeMethod)
+        ]
+        comps.percentEncodedQuery = items
+            .map { "\($0.0)=\(Self.formEncode($0.1))" }
+            .joined(separator: "&")
+        return comps.url ?? authorize
+    }
 
-        return Self.appendingQuery(
-            to: config.authURL.appendingPathComponent("authorize"),
-            items: [
-                URLQueryItem(name: "provider", value: "google"),
-                URLQueryItem(name: "redirect_to", value: finalRedirect),
-                URLQueryItem(name: "code_challenge", value: pkce.codeChallenge),
-                URLQueryItem(name: "code_challenge_method", value: pkce.codeChallengeMethod)
-            ]
-        )
+    /// `encodeURIComponent` equivalent (RFC 3986 unreserved characters only).
+    static func formEncode(_ raw: String) -> String {
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return raw.addingPercentEncoding(withAllowedCharacters: allowed) ?? raw
     }
 
     public func exchangePKCECode(authCode: String, codeVerifier: String) async throws -> SocialSession {
@@ -687,24 +762,32 @@ public final class SeeLumiAuthClient: Sendable {
         return session
     }
 
-    public func signInWithGoogle(timeout: TimeInterval = 120) async throws -> SocialSession {
+    public func signInWithGoogle(
+        timeout: TimeInterval = LoopbackOAuthCallbackServer.defaultTimeout
+    ) async throws -> SocialSession {
         let pkce = PKCEParameters.generate()
-        let state = PKCEParameters.generateRandomURLSafeToken(byteCount: 24)
         let openURL = self.openExternalURL
         let authClient = self
+        let provider = oauthProvider
 
-        let payload = try await oauthProvider.awaitCallback(expectedState: state, timeout: timeout) { redirectURL in
-            let authorizeURL = authClient.buildGoogleOAuthURL(
-                redirectURI: redirectURL.absoluteString,
-                pkce: pkce,
-                state: state
-            )
-            openURL(authorizeURL)
+        let payload = try await provider.awaitCallback(timeout: timeout) { redirectURL in
+            openURL(authClient.buildGoogleOAuthURL(redirectURI: redirectURL.absoluteString, pkce: pkce))
         }
 
+        do {
+            let session = try await finishGoogleSignIn(payload: payload, codeVerifier: pkce.codeVerifier)
+            provider.completeCallback(success: true, message: nil)
+            return session
+        } catch {
+            provider.completeCallback(success: false, message: error.localizedDescription)
+            throw error
+        }
+    }
+
+    private func finishGoogleSignIn(payload: OAuthCallbackPayload, codeVerifier: String) async throws -> SocialSession {
         switch payload {
         case .pkceCode(let code):
-            return try await exchangePKCECode(authCode: code, codeVerifier: pkce.codeVerifier)
+            return try await exchangePKCECode(authCode: code, codeVerifier: codeVerifier)
         case .implicitTokens(let accessToken, let refreshToken, let expiresIn):
             let userURL = config.authURL.appendingPathComponent("user")
             let userData = try await sendAuthRequest(url: userURL, method: "GET", body: nil, bearerToken: accessToken)

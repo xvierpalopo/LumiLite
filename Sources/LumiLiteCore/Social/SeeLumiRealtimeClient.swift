@@ -70,6 +70,51 @@ public struct PhoenixFrame: Equatable, Sendable {
         )
     }
 
+    public static func presenceUntrack(topic: String, ref: String) -> PhoenixFrame {
+        PhoenixFrame(
+            topic: topic,
+            event: "presence",
+            payload: ["type": .string("presence"), "event": .string("untrack")],
+            ref: ref,
+            joinRef: nil
+        )
+    }
+
+    /// Join payload exactly as realtime-js builds it for Lumi's channels:
+    /// `{config:{broadcast:{ack:false,self:false},presence:{key,enabled},postgres_changes:[…],private:false},access_token}`.
+    public static func joinPayload(topic: String, userId: String, accessToken: String) -> [String: SocialJSONValue] {
+        let sub = topic.hasPrefix("realtime:") ? String(topic.dropFirst("realtime:".count)) : topic
+        let changes: [(event: String, table: String)]
+        let presenceKey: String
+        let presenceEnabled: Bool
+        if sub.hasPrefix("social-") {
+            changes = [("*", "friendships"), ("*", "activity"), ("UPDATE", "profiles"), ("INSERT", "messages")]
+            presenceKey = ""
+            presenceEnabled = false
+        } else if sub.hasPrefix("groups-") {
+            changes = [("*", "groups"), ("*", "group_members"), ("INSERT", "group_messages")]
+            presenceKey = ""
+            presenceEnabled = false
+        } else {
+            // `study-<gid>`: presence keyed by the user id so friends see one entry per person.
+            changes = []
+            presenceKey = userId
+            presenceEnabled = true
+        }
+        let postgresChanges: [SocialJSONValue] = changes.map {
+            .object(["event": .string($0.event), "schema": .string("public"), "table": .string($0.table)])
+        }
+        return [
+            "config": .object([
+                "broadcast": .object(["ack": .bool(false), "self": .bool(false)]),
+                "presence": .object(["key": .string(presenceKey), "enabled": .bool(presenceEnabled)]),
+                "postgres_changes": .array(postgresChanges),
+                "private": .bool(false)
+            ]),
+            "access_token": .string(accessToken)
+        ]
+    }
+
     public func encode() throws -> String {
         var obj: [String: SocialJSONValue] = [
             "topic": .string(topic),
@@ -164,8 +209,11 @@ public final class URLSessionRealtimeSocket: RealtimeWebSocketTask, @unchecked S
 public enum RealtimeConnectionState: Equatable, Sendable {
     case disconnected
     case connecting
+    /// "Live": only after the server answered `phx_reply {status:"ok"}` to the `social-<uid>` join.
     case connected
+    case reconnecting
     case pausedForSleep
+    case error(String)
 }
 
 // MARK: - Battery-Saving Supabase Realtime Phoenix Channels Client
@@ -182,8 +230,10 @@ public final class SeeLumiRealtimeClient {
     public nonisolated static let lastSeenInterval: TimeInterval = 60
     public nonisolated static let offlineThreshold: TimeInterval = 180
     public nonisolated static let backoffScheduleSeconds: [TimeInterval] = [
-        0.01, 0.05, 0.1, 0.15, 0.2, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 30.0
+        0.01, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0
     ]
+    /// A join with no `phx_reply` within this window counts as a dropped connection.
+    public nonisolated static let joinTimeout: TimeInterval = 15
 
     public private(set) var connectionState: RealtimeConnectionState = .disconnected
     public private(set) var joinedTopics: Set<String> = []
@@ -210,6 +260,16 @@ public final class SeeLumiRealtimeClient {
     private var heartbeatTimer: Timer?
     private var lastSeenTimer: Timer?
     private var refCounter: Int = 0
+    private var pendingJoins: [String: String] = [:]
+    private var confirmedTopics: Set<String> = []
+    private var joinTimeoutTask: Task<Void, Never>?
+    private var studyPresence: [String: SocialJSONValue]?
+
+    /// Topics whose join the server acknowledged with `status: "ok"`.
+    public var liveTopics: Set<String> { confirmedTopics }
+    public var currentStudyPresence: [String: SocialJSONValue]? { studyPresence }
+
+    public func pendingJoinRef(for topic: String) -> String? { pendingJoins[topic] }
 
     private var workspaceObservers: [NSObjectProtocol] = []
     private var distributedObservers: [NSObjectProtocol] = []
@@ -260,9 +320,8 @@ public final class SeeLumiRealtimeClient {
 
     public func updateAccessToken(_ newSession: SocialSession) {
         self.activeSession = newSession
-        guard connectionState == .connected, let socket = socketTask else { return }
-        let topics = joinedTopics
-        for topic in topics {
+        guard let socket = socketTask else { return }
+        for topic in confirmedTopics {
             let frame = PhoenixFrame.accessToken(topic: topic, ref: nextRef(), token: newSession.accessToken)
             if let encoded = try? frame.encode() {
                 Task { try? await socket.sendText(encoded) }
@@ -273,13 +332,25 @@ public final class SeeLumiRealtimeClient {
     public func joinStudyGroup(_ groupId: String) {
         let cleaned = groupId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
+        let topic = "realtime:study-\(cleaned)"
         studyGroupIds.insert(cleaned)
-        guard connectionState == .connected, let session = activeSession else { return }
-        sendJoin(topic: "realtime:study-\(cleaned)", token: session.accessToken)
+        guard socketTask != nil, !joinedTopics.contains(topic), let session = activeSession else { return }
+        sendJoin(topic: topic, session: session)
+    }
+
+    /// Publishes (or clears, with nil) this user's study presence on every joined `study-<gid>` channel.
+    /// Remembered across reconnects and re-sent as soon as a study join is acknowledged.
+    public func updateStudyPresence(_ payload: [String: SocialJSONValue]?) {
+        guard payload != studyPresence else { return }
+        studyPresence = payload
+        for topic in confirmedTopics where topic.contains(":study-") {
+            sendPresence(on: topic)
+        }
     }
 
     public func disconnect() {
         activeSession = nil
+        studyPresence = nil
         reconnectAttempt = 0
         teardownSocketAndTimers()
         connectionState = .disconnected
@@ -300,6 +371,8 @@ public final class SeeLumiRealtimeClient {
             connectionState = .disconnected
             return
         }
+        guard socketTask == nil else { return }
+        connectionState = .reconnecting
         scheduleReconnect(for: session)
     }
 
@@ -311,7 +384,16 @@ public final class SeeLumiRealtimeClient {
     // MARK: - Inbound Frame Processing (Testable)
 
     public func handleInboundFrame(_ frame: PhoenixFrame) {
-        if frame.event == "presence_state" {
+        if frame.event == "phx_reply" {
+            handleReply(frame)
+        } else if frame.event == "phx_error" || frame.event == "phx_close" {
+            if frame.topic.contains(":social-") {
+                handleSocketDrop()
+            } else {
+                confirmedTopics.remove(frame.topic)
+                joinedTopics.remove(frame.topic)
+            }
+        } else if frame.event == "presence_state" {
             parsePresenceState(frame.payload, topic: frame.topic)
         } else if frame.event == "presence_diff" {
             parsePresenceDiff(frame.payload, topic: frame.topic)
@@ -323,26 +405,28 @@ public final class SeeLumiRealtimeClient {
 
     private func openSocket(for session: SocialSession) {
         teardownSocketAndTimers()
-        connectionState = .connecting
+        connectionState = reconnectAttempt > 0 ? .reconnecting : .connecting
 
         let wsURL = config.realtimeWebSocketURL(vsn: "1.0.0")
         let socket = socketFactory(wsURL)
         self.socketTask = socket
         socket.resume()
 
-        connectionState = .connected
-        reconnectAttempt = 0
-
-        let socialTopic = "realtime:social-\(session.userId)"
-        let groupsTopic = "realtime:groups-\(session.userId)"
-        sendJoin(topic: socialTopic, token: session.accessToken)
-        sendJoin(topic: groupsTopic, token: session.accessToken)
+        sendJoin(topic: socialTopic(for: session), session: session)
+        sendJoin(topic: "realtime:groups-\(session.userId)", session: session)
         for gid in studyGroupIds {
-            sendJoin(topic: "realtime:study-\(gid)", token: session.accessToken)
+            sendJoin(topic: "realtime:study-\(gid)", session: session)
         }
 
         startHeartbeatTimer()
         startLastSeenTimer()
+
+        // No ack from the server in time = treat as a drop (backoff applies); never report "Live" optimistically.
+        joinTimeoutTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(Self.joinTimeout * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.connectionState != .connected, self.socketTask === socket else { return }
+            self.handleSocketDrop()
+        }
 
         receiveLoopTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -369,8 +453,49 @@ public final class SeeLumiRealtimeClient {
             return
         }
         teardownSocketAndTimers()
-        connectionState = .disconnected
+        connectionState = .reconnecting
         scheduleReconnect(for: session)
+    }
+
+    private func socialTopic(for session: SocialSession) -> String {
+        "realtime:social-\(session.userId)"
+    }
+
+    private func handleReply(_ frame: PhoenixFrame) {
+        guard let expectedRef = pendingJoins[frame.topic] else { return }
+        if let ref = frame.ref, ref != expectedRef { return }
+        pendingJoins.removeValue(forKey: frame.topic)
+
+        let status = frame.payload["status"]?.stringValue ?? ""
+        let isSocial = activeSession.map { frame.topic == socialTopic(for: $0) } ?? false
+        if status == "ok" {
+            confirmedTopics.insert(frame.topic)
+            if isSocial {
+                connectionState = .connected
+                reconnectAttempt = 0
+                joinTimeoutTask?.cancel()
+                joinTimeoutTask = nil
+            }
+            if frame.topic.contains(":study-"), studyPresence != nil {
+                sendPresence(on: frame.topic)
+            }
+        } else {
+            joinedTopics.remove(frame.topic)
+            guard isSocial, let session = activeSession else { return }
+            let reason = frame.payload["response"]?.objectValue?["reason"]?.stringValue ?? "Realtime join rejected."
+            teardownSocketAndTimers()
+            connectionState = .error(SeeLumiAuthClient.sanitizeErrorMessage(reason))
+            scheduleReconnect(for: session)
+        }
+    }
+
+    private func sendPresence(on topic: String) {
+        guard let socket = socketTask else { return }
+        let frame = studyPresence.map { PhoenixFrame.presenceTrack(topic: topic, ref: nextRef(), payload: $0) }
+            ?? PhoenixFrame.presenceUntrack(topic: topic, ref: nextRef())
+        if let encoded = try? frame.encode() {
+            Task { try? await socket.sendText(encoded) }
+        }
     }
 
     private func scheduleReconnect(for session: SocialSession) {
@@ -390,16 +515,17 @@ public final class SeeLumiRealtimeClient {
         }
     }
 
-    private func sendJoin(topic: String, token: String) {
+    private func sendJoin(topic: String, session: SocialSession) {
         guard let socket = socketTask else { return }
         let ref = nextRef()
         let frame = PhoenixFrame.phxJoin(
             topic: topic,
             ref: ref,
             joinRef: ref,
-            payload: ["access_token": .string(token)]
+            payload: PhoenixFrame.joinPayload(topic: topic, userId: session.userId, accessToken: session.accessToken)
         )
         joinedTopics.insert(topic)
+        pendingJoins[topic] = ref
         if let encoded = try? frame.encode() {
             Task { try? await socket.sendText(encoded) }
         }
@@ -431,7 +557,7 @@ public final class SeeLumiRealtimeClient {
     }
 
     private func sendHeartbeat() {
-        guard !isSystemAsleep, connectionState == .connected, let socket = socketTask else { return }
+        guard !isSystemAsleep, let socket = socketTask else { return }
         let frame = PhoenixFrame.heartbeat(ref: nextRef())
         if let encoded = try? frame.encode() {
             Task { try? await socket.sendText(encoded) }
@@ -450,6 +576,11 @@ public final class SeeLumiRealtimeClient {
 
         receiveLoopTask?.cancel()
         receiveLoopTask = nil
+
+        joinTimeoutTask?.cancel()
+        joinTimeoutTask = nil
+        pendingJoins.removeAll()
+        confirmedTopics.removeAll()
 
         socketTask?.cancel(with: .goingAway, reason: nil)
         socketTask = nil

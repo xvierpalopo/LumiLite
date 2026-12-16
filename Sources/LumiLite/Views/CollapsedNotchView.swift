@@ -211,30 +211,33 @@ public struct CollapsedNotchView: View {
     // MARK: - 3. Compact 34 pt Live Lyrics / Active Music / Status Strip (below notch)
 
     private var liveStripView: some View {
-        let lyricText = viewModel.currentLiveText
+        let content = viewModel.liveStripContent
         let fontSize = CGFloat(min(max(viewModel.settings.clockSize, 12), 18))
+        let baseFont = Font.system(size: fontSize - 1, weight: .semibold)
 
         return HStack(spacing: 8) {
             // Leading zone: 22x22 album art or pixel Lumi / status icon
             liveLeadZone
 
-            // Center zone: edge-faded smooth marquee (or clean truncation if disabled)
+            // Center zone: edge-faded smooth marquee (or clean truncation if disabled).
+            // Identity = content.transitionKey (track + lyric line, or a static kind key), NOT the
+            // text, so timer/clock digits tick in place and never replay the slide-up transition.
             MarqueeTextView(
-                text: lyricText,
-                font: .system(size: fontSize - 1, weight: .semibold),
+                text: content.text,
+                font: content.kind.isTickingNumeric ? baseFont.monospacedDigit() : baseFont,
                 color: isUrgentDeadlineActive ? palette.dangerColor : palette.foreground,
                 marqueeEnabled: viewModel.settings.lyricOverflowMarquee
             )
-            .id(lyricText)
+            .id(content.transitionKey)
             .transition(
                 .asymmetric(
                     insertion: .offset(y: 8).combined(with: .opacity),
-                    removal: .offset(y: -8).combined(with: .opacity)
+                    removal: .offset(y: -6).combined(with: .opacity)
                 )
             )
             .frame(maxWidth: .infinity, alignment: .center)
             .clipped()
-            .animation(.easeOut(duration: 0.28), value: lyricText)
+            .animation(viewModel.liveStripAnimation(for: content), value: content.transitionKey)
 
             // Trailing zone: mini timer ring and/or equalizer
             liveTrailZone

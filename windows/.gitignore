@@ -8,3 +8,4 @@ publish/
 AppPackages/
 *.msix
 *.appx
+dist/

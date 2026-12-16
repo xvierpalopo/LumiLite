@@ -40,3 +40,7 @@ windows/TestResults/
 *.user
 # Keep the WinUI 3 project folder (the `*.app/` rule above matches it case-insensitively)
 !windows/LumiLite.App/
+
+# Local audits & session handoff (JANGAN di-push)
+lumi-*-audit.md
+docs/HANDOFF.md

@@ -48,7 +48,6 @@ private final class MockOAuthProvider: OAuthCallbackProvider, @unchecked Sendabl
     }
 
     func awaitCallback(
-        expectedState: String,
         timeout: TimeInterval,
         onListening: @Sendable @escaping (URL) -> Void
     ) async throws -> OAuthCallbackPayload {
@@ -174,7 +173,8 @@ struct SocialEngineTests {
         let authorizeStr = authorizeURL.absoluteString
         #expect(authorizeStr.contains("/auth/v1/authorize"))
         #expect(authorizeStr.contains("provider=google"))
-        #expect(authorizeStr.contains("redirect_to=http://127.0.0.1:53682"))
+        #expect(authorizeStr.contains("redirect_to=http%3A%2F%2F127.0.0.1%3A53682&"))
+        #expect(!authorizeStr.contains("state="))
         #expect(authorizeStr.contains("code_challenge_method=s256"))
 
         let tokenReq = try #require(transport.requests.first)
@@ -345,6 +345,14 @@ struct SocialEngineTests {
         )
         realtime.connect(session: session, studyGroupIds: ["g1"])
 
+        // Not "Live" until the server acks the social join with phx_reply ok.
+        #expect(realtime.connectionState == .connecting)
+        let socialTopic = "realtime:social-uid-rt-1"
+        realtime.handleInboundFrame(PhoenixFrame(
+            topic: socialTopic, event: "phx_reply",
+            payload: ["status": .string("ok"), "response": .object([:])],
+            ref: realtime.pendingJoinRef(for: socialTopic)
+        ))
         #expect(realtime.connectionState == .connected)
         #expect(realtime.hasActiveHeartbeatTimer == true)
         #expect(realtime.hasActiveLastSeenTimer == true)
@@ -370,9 +378,15 @@ struct SocialEngineTests {
 
         // System wake -> reconnects with backoff (attempt 0 = 10ms) and restores timers
         realtime.handleSystemDidWake()
-        for _ in 0..<40 where realtime.connectionState != .connected {
+        for _ in 0..<40 where socketsBox.get().count < 2 {
             try await Task.sleep(nanoseconds: 25_000_000)
         }
+        #expect(realtime.connectionState == .reconnecting)
+        realtime.handleInboundFrame(PhoenixFrame(
+            topic: socialTopic, event: "phx_reply",
+            payload: ["status": .string("ok")],
+            ref: realtime.pendingJoinRef(for: socialTopic)
+        ))
         #expect(realtime.connectionState == .connected)
         #expect(realtime.hasActiveHeartbeatTimer == true)
         #expect(realtime.hasActiveLastSeenTimer == true)

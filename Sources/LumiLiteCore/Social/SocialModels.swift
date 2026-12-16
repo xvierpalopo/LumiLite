@@ -1332,6 +1332,8 @@ public enum SocialError: LocalizedError, Equatable, Sendable {
     case offline(String)
     case unauthorized(String)
     case oauthCancelled
+    case oauthTimedOut
+    case oauthPortInUse(UInt16)
     case oauthFailed(String)
     case serverError(statusCode: Int, code: String?, message: String)
     case decodingError(String)
@@ -1354,6 +1356,9 @@ public enum SocialError: LocalizedError, Equatable, Sendable {
         case .offline(let msg): return msg
         case .unauthorized(let msg): return msg
         case .oauthCancelled: return "Google sign-in was cancelled."
+        case .oauthTimedOut: return "Google sign-in timed out after 5 minutes. Press Retry to try again."
+        case .oauthPortInUse(let port):
+            return "Port \(port) is busy (another app, often the original Lumi, is mid sign-in). Quit Lumi or finish its sign-in, then press Retry."
         case .oauthFailed(let msg): return msg
         case .serverError(_, _, let msg): return msg
         case .decodingError(let msg): return msg

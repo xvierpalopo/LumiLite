@@ -210,11 +210,18 @@ public struct MediaLyricsTabView: View {
                         }
                         .onChange(of: monitor.activeLyricIndex) { _, newIndex in
                             guard let newIndex else { return }
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                            // Seeks / Back jumps scroll instantly; only natural advances animate.
+                            if monitor.lastLyricChange == .advanced {
+                                withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                                    proxy.scrollTo(newIndex, anchor: .center)
+                                }
+                            } else {
                                 proxy.scrollTo(newIndex, anchor: .center)
                             }
                         }
                     }
+                    // Two tracks share line ids 0...n: a per-track identity avoids stale scroll state.
+                    .id(monitor.state.track?.identityKey ?? "none")
                 } else if let plain = result.plainLyrics, !plain.isEmpty {
                     ScrollView(.vertical, showsIndicators: false) {
                         Text(plain)

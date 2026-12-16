@@ -23,6 +23,22 @@ public final class SocialCoordinator {
     public private(set) var isBusy: Bool = false
     public private(set) var statusMessage: String?
     public private(set) var errorMessage: String?
+    /// True while the browser is open and the loopback listener on 53682 waits for Google.
+    public private(set) var isAwaitingGoogle: Bool = false
+    /// Last Google sign-in failure that a plain Retry can fix (port busy, timeout).
+    public private(set) var googleRetryableError: SocialError?
+    public private(set) var profileStatus: ProfileStatus = .unknown
+    public private(set) var isSavingProfile: Bool = false
+    public private(set) var profileError: String?
+
+    public enum ProfileStatus: Equatable, Sendable {
+        case unknown
+        case missing
+        case ready
+    }
+
+    private var googleSignInTask: Task<Void, Never>?
+    private var realtimeRefreshTask: Task<Void, Never>?
 
     public init(
         authClient: SeeLumiAuthClient = SeeLumiAuthClient(),
@@ -46,6 +62,52 @@ public final class SocialCoordinator {
 
     public var isSignedIn: Bool {
         accountMode.isSignedIn
+    }
+
+    /// Signed in but without a username yet: friends/groups stay locked until `saveProfile` succeeds.
+    public var needsProfileSetup: Bool {
+        isSignedIn && profileStatus == .missing
+    }
+
+    /// Lumi rule: "3–20 letters, numbers or _". Returns a user-facing problem, or nil when valid.
+    public nonisolated static func usernameProblem(_ raw: String) -> String? {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.count < 3 { return "Username needs at least 3 characters." }
+        if name.count > 20 { return "Username can be at most 20 characters." }
+        if name.range(of: "^[A-Za-z0-9_]+$", options: .regularExpression) == nil {
+            return "Use only letters, numbers or _."
+        }
+        return nil
+    }
+
+    /// Presence meta Lumi tracks on `study-<gid>`: `{id, state, label, since, todayMin}`.
+    /// `state` is studying / resting (paused) / here; details are shared only when Share study is on.
+    public nonisolated static func studyPresencePayload(
+        userId: String,
+        activeSession: ActiveLocalStudySession?,
+        shareStudy: Bool,
+        todayMinutes: Int
+    ) -> [String: SocialJSONValue] {
+        let state: String
+        if let activeSession {
+            state = activeSession.isPaused ? "resting" : "studying"
+        } else {
+            state = "here"
+        }
+        var payload: [String: SocialJSONValue] = [
+            "id": .string(userId),
+            "state": .string(state),
+            "label": .string(""),
+            "since": .int(0)
+        ]
+        if shareStudy {
+            if let activeSession, state == "studying" {
+                payload["label"] = .string(activeSession.label)
+                payload["since"] = .int(Int(activeSession.startedAt.timeIntervalSince1970 * 1000))
+            }
+            payload["todayMin"] = .int(todayMinutes)
+        }
+        return payload
     }
 
     public var shareStudyEnabled: Bool {
@@ -107,20 +169,121 @@ public final class SocialCoordinator {
         }
     }
 
+    /// Starts (or restarts) Google sign-in. Cancellable via `cancelGoogleSignIn()`.
     public func signInWithGoogle() async {
+        googleSignInTask?.cancel()
+        let task = Task { @MainActor [weak self] () -> Void in
+            await self?.runGoogleSignIn()
+        }
+        googleSignInTask = task
+        await task.value
+    }
+
+    /// Stops waiting for the browser and closes the 53682 listener immediately.
+    public func cancelGoogleSignIn() {
+        googleSignInTask?.cancel()
+        googleSignInTask = nil
+    }
+
+    private func runGoogleSignIn() async {
         isBusy = true
+        isAwaitingGoogle = true
         errorMessage = nil
         statusMessage = nil
-        defer { isBusy = false }
+        googleRetryableError = nil
+        defer {
+            isBusy = false
+            isAwaitingGoogle = false
+        }
 
         do {
             let session = try await authClient.signInWithGoogle()
+            isAwaitingGoogle = false
             await activateSignedInSession(session)
         } catch let err as SocialError {
-            handleSocialError(err)
+            switch err {
+            case .oauthCancelled:
+                statusMessage = Task.isCancelled ? nil : err.localizedDescription
+            case .oauthPortInUse, .oauthTimedOut:
+                googleRetryableError = err
+                errorMessage = err.localizedDescription
+            default:
+                handleSocialError(err)
+            }
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    // MARK: - Profile Onboarding
+
+    /// Creates or edits `profiles` (upsert on id). Returns true on success.
+    @discardableResult
+    public func saveProfile(username: String, displayName: String) async -> Bool {
+        let name = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let display = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let problem = Self.usernameProblem(name) {
+            profileError = problem
+            return false
+        }
+        guard isSignedIn else { return false }
+        isSavingProfile = true
+        profileError = nil
+        defer { isSavingProfile = false }
+
+        do {
+            let saved = try await withFreshSession { session -> SocialProfile in
+                var profile = currentProfile ?? SocialProfile(id: session.userId, presence: .online)
+                profile = SocialProfile(
+                    id: session.userId,
+                    username: name,
+                    displayName: display.isEmpty ? name : String(display.prefix(40)),
+                    avatarEmoji: profile.avatarEmoji,
+                    avatarColor: profile.avatarColor,
+                    avatarURL: profile.avatarURL,
+                    status: profile.status,
+                    presence: profile.presence == .offline ? .online : profile.presence,
+                    lastSeen: Date()
+                )
+                return try await socialClient.saveProfile(profile, accessToken: session.accessToken)
+            }
+            currentProfile = saved
+            profileStatus = saved.username.isEmpty ? .missing : .ready
+            statusMessage = "Profile saved. Friends can now find you as @\(saved.username)."
+            await refreshAll()
+            return true
+        } catch let err as SocialError {
+            profileError = Self.profileSaveMessage(for: err)
+            return false
+        } catch {
+            profileError = error.localizedDescription
+            return false
+        }
+    }
+
+    nonisolated static func profileSaveMessage(for error: SocialError) -> String {
+        if case .serverError(let status, let code, _) = error, status == 409 || code == "23505" {
+            return "That username is already taken. Try another one."
+        }
+        return error.localizedDescription
+    }
+
+    // MARK: - Study Presence
+
+    /// Pushes the current timer/study state to friends on `study-<gid>` presence.
+    public func publishStudyPresence() {
+        guard let uid = currentUserId else {
+            realtimeClient.updateStudyPresence(nil)
+            return
+        }
+        let todayKey = SocialDateCodec.dayKey(for: Date())
+        let payload = Self.studyPresencePayload(
+            userId: uid,
+            activeSession: studyTracker.activeSession,
+            shareStudy: studyTracker.privacy.shareStudy,
+            todayMinutes: studyTracker.daysByKey[todayKey]?.minutes ?? 0
+        )
+        realtimeClient.updateStudyPresence(payload)
     }
 
     public func continueLocalOnly(reason: String = "Local Study Tracking Only mode active.") {
@@ -134,6 +297,10 @@ public final class SocialCoordinator {
         isBusy = true
         defer { isBusy = false }
 
+        cancelGoogleSignIn()
+        realtimeRefreshTask?.cancel()
+        realtimeRefreshTask = nil
+        realtimeClient.updateStudyPresence(nil)
         realtimeClient.disconnect()
         let client = socialClient
         await authClient.signOut { userId, token in
@@ -142,6 +309,8 @@ public final class SocialCoordinator {
 
         accountMode = .signedOut
         currentProfile = nil
+        profileStatus = .unknown
+        profileError = nil
         friends = []
         groups = []
         leaderboard = []
@@ -155,6 +324,7 @@ public final class SocialCoordinator {
 
     public func setShareStudy(_ enabled: Bool) async {
         studyTracker.setShareStudy(enabled)
+        publishStudyPresence()
         guard let session = try? await authClient.validSession() else { return }
         do {
             try await socialClient.syncPrivacySettings(
@@ -199,13 +369,20 @@ public final class SocialCoordinator {
                 async let friendsTask = socialClient.fetchFriendships(userId: session.userId, accessToken: session.accessToken)
                 async let groupsTask = socialClient.fetchGroups(userId: session.userId, accessToken: session.accessToken)
 
-                if let prof = try? await profileTask {
+                // Only a definite answer moves the gate: a failed fetch keeps the previous status.
+                let fetchedProfile: SocialProfile??
+                do { fetchedProfile = .some(try await profileTask) } catch { fetchedProfile = .none }
+                if case .some(let prof) = fetchedProfile {
                     self.currentProfile = prof
+                    self.profileStatus = (prof?.username.isEmpty ?? true) ? .missing : .ready
                 }
                 let fetchedFriends = try await friendsTask
                 self.friends = mergePresences(into: fetchedFriends, presences: realtimeClient.friendPresences, userId: session.userId)
                 if let fetchedGroups = try? await groupsTask {
                     self.groups = fetchedGroups
+                    for group in fetchedGroups {
+                        realtimeClient.joinStudyGroup(group.id)
+                    }
                 }
 
                 await refreshLeaderboard(window: selectedLeaderboardWindow, groupId: selectedLeaderboardGroupId)
@@ -332,7 +509,7 @@ public final class SocialCoordinator {
         }
     }
 
-    public func createGroup(name: String, emoji: String = "📚") async {
+    public func createGroup(name: String, emoji: String = "") async {
         guard isSignedIn else { return }
         do {
             let session = try await authClient.validSession()
@@ -424,6 +601,17 @@ public final class SocialCoordinator {
             try? await client.updateLastSeen(userId: userId, date: Date(), accessToken: token)
         }
 
+        // postgres_changes on friendships/activity/profiles/messages/groups → one debounced refetch.
+        realtimeClient.onRealtimeEvent = { [weak self] frame in
+            guard frame.event == "postgres_changes", let self else { return }
+            self.realtimeRefreshTask?.cancel()
+            self.realtimeRefreshTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self, self.isSignedIn else { return }
+                await self.refreshAll()
+            }
+        }
+
         realtimeClient.onPresenceUpdated = { [weak self] presences in
             guard let self, let uid = self.currentUserId else { return }
             self.friends = self.mergePresences(into: self.friends, presences: presences, userId: uid)
@@ -488,6 +676,7 @@ public final class SocialCoordinator {
         do {
             let session = try await authClient.validSession()
             realtimeClient.connect(session: session, studyGroupIds: groups.map(\.id))
+            publishStudyPresence()
             await refreshAll()
         } catch let err as SocialError {
             switch err {
@@ -531,7 +720,9 @@ public final class SocialCoordinator {
         accountMode = .signedIn(userId: session.userId, email: session.email)
         errorMessage = nil
         statusMessage = nil
+        googleRetryableError = nil
         realtimeClient.connect(session: session, studyGroupIds: groups.map(\.id))
+        publishStudyPresence()
         await refreshAll()
     }
 

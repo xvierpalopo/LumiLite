@@ -39,6 +39,22 @@ public final class NowPlayingMonitor {
         syncTimer != nil
     }
 
+    /// Stable identity of the active lyric line (`trackKey` + line index). Changes only when the
+    /// line or track actually changes; per-tick position updates never change it.
+    public var activeLyricTransitionKey: String { lyricCursor.transitionKey }
+
+    /// How the most recent lyric change happened (natural advance vs. seek/track jump).
+    public var lastLyricChange: LyricLineChange { lyricCursor.lastChange }
+
+    /// Slide duration for the active line, shortened for rapid-fire lyrics.
+    public var activeLyricTransitionDuration: TimeInterval {
+        guard case .loaded(let result) = lyricsState else { return LyricTransitionTiming.standardDuration }
+        return LyricTransitionTiming.duration(forLineAt: activeLyricIndex, in: result.syncedLines)
+    }
+
+    /// Token of the latest LRCLIB request (exposed for deterministic race tests).
+    public var currentLyricsRequestToken: UInt64 { lyricsGate.generation }
+
     public var activeLyricLine: LyricLine? {
         guard let idx = activeLyricIndex,
               case .loaded(let result) = lyricsState,
@@ -58,8 +74,20 @@ public final class NowPlayingMonitor {
     private var lastFetchedTrackKey: String?
     private var lastControlDate: Date = .distantPast
     private var isStarted = false
+    private var lyricCursor = LyricLineCursor()
+    private var lyricsGate = LyricsRequestGate()
 
-    private let driftThreshold: TimeInterval = 0.6
+    /// In-process AppleEvent resync state (no subprocesses). Polling piggybacks on `syncTimer`,
+    /// so it only exists while playing with lyrics visible, and stops with it.
+    private var resyncInFlight = false
+    private var resyncWorkItems: [DispatchWorkItem] = []
+    private var automationDenied = false
+    private var ticksSinceResync = 0
+    /// `syncTimer` ticks every 0.25 s; 16 ticks ≈ one lightweight drift check every 4 s.
+    private let driftCheckEveryTicks = 16
+    /// Off in unit tests: no AppleEvents, no network.
+    private var sideEffectsEnabled = true
+
     private let controlGracePeriod: TimeInterval = 1.5
 
     public init(lyricsClient: LRCLIBClient = LRCLIBClient()) {
@@ -107,6 +135,7 @@ public final class NowPlayingMonitor {
         }
         observers.removeAll()
         stopSyncTimer()
+        cancelScheduledResyncs()
         lyricsDebounceTask?.cancel()
         lyricsDebounceTask = nil
         artworkTask?.cancel()
@@ -123,19 +152,40 @@ public final class NowPlayingMonitor {
             : "tell application \"Music\" to set player position to \(formatted)"
         runAppleScript(command, bundleID: bundleID(for: track.source))
 
-        state.anchorPosition = clamped
-        state.anchorDate = Date()
+        state = state.reanchored(to: clamped)
         currentPosition = clamped
         updateActiveLyric(at: clamped)
+        scheduleResync(after: [0.3])
     }
 
     /// Deterministic state injection helper for unit testing lyrics sync timer lifecycle.
     public func applyStateForTesting(state: NowPlayingState, lyrics: LyricsLoadState = .idle) {
+        sideEffectsEnabled = false
         self.state = state
         self.lyricsState = lyrics
         self.currentPosition = state.anchorPosition
         self.updateActiveLyric(at: state.anchorPosition)
-        self.reconcileSyncTimer()
+        self.reconcileSyncTimer(now: state.anchorDate)
+    }
+
+    /// Feeds a player report (same shape as the Spotify / Music distributed notification) through the
+    /// real reconciliation path at a fixed `now`. AppleEvents and network fetches are disabled.
+    public func ingestPlayerReportForTesting(source: MediaSource, userInfo: [AnyHashable: Any], now: Date) {
+        sideEffectsEnabled = false
+        handleNotification(source: source, userInfo: userInfo, now: now)
+    }
+
+    /// Delivers a lyrics response through the race-guarded apply path. Returns whether it was applied.
+    @discardableResult
+    public func deliverLyricsForTesting(token: UInt64, trackKey: String, result: LyricsResult?, now: Date = Date()) -> Bool {
+        applyLyricsResponse(token: token, trackKey: trackKey, result: result, now: now)
+    }
+
+    /// Advances the clock to `now` and re-evaluates the active line, exactly like a sync-timer tick.
+    public func tickForTesting(now: Date) {
+        let pos = state.interpolatedPosition(at: now)
+        currentPosition = pos
+        updateActiveLyric(at: pos)
     }
 
     public func togglePlayPause() {
@@ -146,19 +196,16 @@ public final class NowPlayingMonitor {
             : "tell application \"Music\" to playpause"
         runAppleScript(command, bundleID: bundleID(for: source))
 
-        // Optimistic toggle
+        // Optimistic toggle: freeze on pause, resume from the frozen point (pause gap never counted).
         if state.playbackState == .playing {
-            let pos = state.interpolatedPosition()
-            state.anchorPosition = pos
-            state.anchorDate = Date()
-            state.playbackState = .paused
-            currentPosition = pos
+            state = state.pausing()
+            currentPosition = state.anchorPosition
             reconcileSyncTimer()
         } else if state.playbackState == .paused {
-            state.anchorDate = Date()
-            state.playbackState = .playing
+            state = state.resuming()
             reconcileSyncTimer()
         }
+        scheduleResync(after: [0.3])
     }
 
     public func nextTrack() {
@@ -168,6 +215,7 @@ public final class NowPlayingMonitor {
             ? "tell application \"Spotify\" to next track"
             : "tell application \"Music\" to next track"
         runAppleScript(command, bundleID: bundleID(for: source))
+        scheduleResync(after: [0.3, 1.0])
     }
 
     public func previousTrack() {
@@ -177,9 +225,11 @@ public final class NowPlayingMonitor {
             ? "tell application \"Spotify\" to previous track"
             : "tell application \"Music\" to previous track"
         runAppleScript(command, bundleID: bundleID(for: source))
+        // Back at >3 s restarts the same track; Spotify often sends no notification for that.
+        scheduleResync(after: [0.25, 1.0])
     }
 
-    private func handleNotification(source: MediaSource, userInfo: [AnyHashable: Any]?) {
+    private func handleNotification(source: MediaSource, userInfo: [AnyHashable: Any]?, now: Date = Date()) {
         guard let info = userInfo else { return }
 
         let rawState = (info["Player State"] as? String ?? "").lowercased()
@@ -191,14 +241,18 @@ public final class NowPlayingMonitor {
         }
 
         if playbackState == .stopped {
-            state = NowPlayingState(track: nil, playbackState: .stopped, anchorPosition: 0, anchorDate: Date())
+            state = NowPlayingState(track: nil, playbackState: .stopped, anchorPosition: 0, anchorDate: now)
             currentPosition = 0
+            lyricCursor.reset()
             activeLyricIndex = nil
+            lyricsDebounceTask?.cancel()
+            lyricsGate.invalidate()
             lyricsState = .idle
             artworkImage = nil
             dominantHue = nil
             lastFetchedTrackKey = nil
-            reconcileSyncTimer()
+            cancelScheduledResyncs()
+            reconcileSyncTimer(now: now)
             return
         }
 
@@ -223,43 +277,50 @@ public final class NowPlayingMonitor {
             title: title,
             artist: artist,
             album: album,
-            duration: durationSeconds,
+            duration: durationSeconds > 0 ? durationSeconds : (isSameTrack ? existingTrack?.duration ?? 0 : 0),
             artworkURL: artworkURL,
             source: source
         )
 
-        let now = Date()
-        let resolvedPosition: TimeInterval
-        if let notificationPosition {
-            let currentEstimated = state.interpolatedPosition(at: now)
-            if isSameTrack && abs(notificationPosition - currentEstimated) < driftThreshold && now.timeIntervalSince(lastControlDate) < controlGracePeriod {
-                resolvedPosition = currentEstimated
-            } else {
-                resolvedPosition = notificationPosition
-            }
-        } else if isSameTrack {
-            resolvedPosition = state.interpolatedPosition(at: now)
-        } else {
-            resolvedPosition = 0
-        }
+        // Right after our own control command (seek / Back / play-pause) Spotify may echo a stale
+        // position from before the command. Keep our optimistic anchor and let the in-process
+        // resync read the real position instead of jumping back to stale data.
+        let withinControlGrace = now.timeIntervalSince(lastControlDate) < controlGracePeriod
+        let trustedPosition: TimeInterval? =
+            (isSameTrack && withinControlGrace && playbackState == state.playbackState) ? nil : notificationPosition
+
+        let decision = PlaybackClockReconciler.reconcile(
+            current: state,
+            reportedPosition: trustedPosition,
+            reportedPlayback: playbackState,
+            isSameTrack: isSameTrack,
+            now: now
+        )
 
         state = NowPlayingState(
             track: track,
             playbackState: playbackState,
-            anchorPosition: resolvedPosition,
+            anchorPosition: decision.position,
             anchorDate: now
         )
-        currentPosition = resolvedPosition
-        updateActiveLyric(at: resolvedPosition)
-        reconcileSyncTimer()
+        currentPosition = decision.position
 
         if !isSameTrack {
+            // Atomic reset: no lyric, line index or artwork from the previous track may leak.
+            lyricCursor.reset()
+            activeLyricIndex = nil
             artworkImage = nil
             dominantHue = nil
-            if playbackState == .playing && !title.isEmpty && !TrackNormalizer.isAdvertisement(title: title, artist: artist) {
+            if sideEffectsEnabled && playbackState == .playing && !title.isEmpty && !TrackNormalizer.isAdvertisement(title: title, artist: artist) {
                 onTrackStarted?(track)
             }
         }
+
+        scheduleLyricsFetchIfNeeded(for: track)
+        updateActiveLyric(at: decision.position)
+        reconcileSyncTimer(now: now)
+
+        guard sideEffectsEnabled else { return }
 
         if let artworkURL {
             loadArtworkIfNeeded(from: artworkURL, expectedKey: track.identityKey)
@@ -268,13 +329,12 @@ public final class NowPlayingMonitor {
         if !isSameTrack || (source == .spotify && track.artworkURL == nil) || notificationPosition == nil {
             enrichMetadataIfRunning(source: source, expectedKey: track.identityKey)
         }
-
-        scheduleLyricsFetchIfNeeded(for: track)
     }
 
     private func scheduleLyricsFetchIfNeeded(for track: NowPlayingTrack) {
         if TrackNormalizer.isAdvertisement(title: track.title, artist: track.artist) {
             lyricsDebounceTask?.cancel()
+            lyricsGate.invalidate()
             lyricsState = .unavailable
             activeLyricIndex = nil
             lastFetchedTrackKey = track.identityKey
@@ -284,11 +344,15 @@ public final class NowPlayingMonitor {
         guard track.identityKey != lastFetchedTrackKey else { return }
         lastFetchedTrackKey = track.identityKey
 
+        // Cancel the previous track's fetch and bump the gate so any late response is discarded.
         lyricsDebounceTask?.cancel()
+        let key = track.identityKey
+        let token = lyricsGate.begin(trackKey: key)
         lyricsState = .loading
         activeLyricIndex = nil
 
-        let key = track.identityKey
+        guard sideEffectsEnabled else { return }
+
         let client = lyricsClient
         lyricsDebounceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 400_000_000)
@@ -302,35 +366,47 @@ public final class NowPlayingMonitor {
             guard !Task.isCancelled else { return }
 
             await MainActor.run { [weak self] in
-                guard let self, self.state.track?.identityKey == key else { return }
-                if let result {
-                    self.lyricsState = .loaded(result)
-                    self.updateActiveLyric(at: self.state.interpolatedPosition())
-                } else {
-                    self.lyricsState = .unavailable
-                    self.activeLyricIndex = nil
-                }
+                self?.applyLyricsResponse(token: token, trackKey: key, result: result, now: Date())
             }
         }
     }
 
-    private func reconcileSyncTimer() {
+    @discardableResult
+    private func applyLyricsResponse(token: UInt64, trackKey: String, result: LyricsResult?, now: Date) -> Bool {
+        guard lyricsGate.accepts(token: token, trackKey: trackKey, activeTrackKey: state.track?.identityKey) else {
+            return false
+        }
+        if let result {
+            lyricsState = .loaded(result)
+            let pos = state.interpolatedPosition(at: now)
+            currentPosition = pos
+            updateActiveLyric(at: pos)
+        } else {
+            lyricsState = .unavailable
+            updateActiveLyric(at: currentPosition)
+        }
+        reconcileSyncTimer(now: now)
+        return true
+    }
+
+    private func reconcileSyncTimer(now: Date = Date()) {
         // Run lyrics sync timer whenever media is Playing and lyrics sync is enabled
         // (both in compact 34pt live strip and Expanded panel).
         // Immediately stop when Paused, Stopped, or lyrics sync is disabled.
         guard state.playbackState == .playing && isLyricsSyncEnabled else {
             stopSyncTimer()
-            let pos = state.interpolatedPosition()
+            let pos = state.interpolatedPosition(at: now)
             currentPosition = pos
             updateActiveLyric(at: pos)
             return
         }
 
-        let pos = state.interpolatedPosition()
+        let pos = state.interpolatedPosition(at: now)
         currentPosition = pos
         updateActiveLyric(at: pos)
 
         guard syncTimer == nil else { return }
+        ticksSinceResync = 0
         let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.tickLyricsSync()
@@ -344,6 +420,7 @@ public final class NowPlayingMonitor {
     private func stopSyncTimer() {
         syncTimer?.invalidate()
         syncTimer = nil
+        ticksSinceResync = 0
     }
 
     private func tickLyricsSync() {
@@ -354,15 +431,110 @@ public final class NowPlayingMonitor {
         let pos = state.interpolatedPosition()
         currentPosition = pos
         updateActiveLyric(at: pos)
+
+        // Lightweight drift check: only while playing, lyrics visible, synced lyrics loaded.
+        // Catches Back / seek / restart done in Spotify itself or via media keys, which Spotify
+        // frequently does not announce with a fresh PlaybackStateChanged.
+        ticksSinceResync += 1
+        if ticksSinceResync >= driftCheckEveryTicks {
+            ticksSinceResync = 0
+            if case .loaded(let result) = lyricsState, result.hasSyncedLyrics {
+                resyncFromPlayer()
+            }
+        }
     }
 
     private func updateActiveLyric(at position: TimeInterval) {
         guard case .loaded(let result) = lyricsState, result.hasSyncedLyrics else {
-            activeLyricIndex = nil
+            lyricCursor.update(trackKey: state.track?.identityKey, lines: [], position: position)
+            if activeLyricIndex != nil { activeLyricIndex = nil }
             return
         }
-        let adjustedPosition = max(0, position + lyricOffsetSeconds)
-        activeLyricIndex = LRCParser.activeLineIndex(in: result.syncedLines, at: adjustedPosition)
+        lyricCursor.update(
+            trackKey: state.track?.identityKey,
+            lines: result.syncedLines,
+            position: position,
+            offset: lyricOffsetSeconds
+        )
+        // Assign only on change so per-tick updates do not invalidate lyric views.
+        if activeLyricIndex != lyricCursor.lineIndex {
+            activeLyricIndex = lyricCursor.lineIndex
+        }
+    }
+
+    // MARK: - In-process resync (AppleEvent via NSAppleScript, never a subprocess)
+
+    private func cancelScheduledResyncs() {
+        resyncWorkItems.forEach { $0.cancel() }
+        resyncWorkItems.removeAll()
+    }
+
+    private func scheduleResync(after delays: [TimeInterval]) {
+        guard sideEffectsEnabled else { return }
+        cancelScheduledResyncs()
+        for delay in delays {
+            let item = DispatchWorkItem { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.resyncFromPlayer()
+                }
+            }
+            resyncWorkItems.append(item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+        }
+    }
+
+    /// Reads the real player state/position off the main thread and feeds it through the same
+    /// reconciliation path as a notification. Coalesced; disabled for good if Automation is denied.
+    private func resyncFromPlayer() {
+        guard sideEffectsEnabled, !automationDenied, !resyncInFlight,
+              let source = state.track?.source, source != .none,
+              isAppRunning(bundleID: bundleID(for: source)) else { return }
+
+        let appName = source == .spotify ? "Spotify" : "Music"
+        let script = """
+        tell application "\(appName)"
+            with timeout of 2 seconds
+                if player state is stopped then return "STOPPED"
+                set t to current track
+                return (player state as string) & "||" & (name of t) & "||" & (artist of t) & "||" & (album of t) & "||" & ((duration of t) as string) & "||" & ((player position) as string)
+            end timeout
+        end tell
+        """
+
+        resyncInFlight = true
+        appleScriptQueue.async { [weak self] in
+            var errorDict: NSDictionary?
+            let output = NSAppleScript(source: script)?.executeAndReturnError(&errorDict).stringValue
+            let errorNumber = errorDict?[NSAppleScript.errorNumber] as? Int
+
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.resyncInFlight = false
+                if errorNumber == -1743 { // errAEEventNotPermitted: stop asking.
+                    self.automationDenied = true
+                    return
+                }
+                guard let output else { return }
+                if output == "STOPPED" {
+                    self.handleNotification(source: source, userInfo: ["Player State": "Stopped"])
+                    return
+                }
+                let parts = output.components(separatedBy: "||")
+                guard parts.count >= 6 else { return }
+                let rawDur = Double(parts[4].replacingOccurrences(of: ",", with: ".")) ?? 0
+                guard let pos = Double(parts[5].replacingOccurrences(of: ",", with: ".")) else { return }
+                // Bypass the control-grace filter: this read is authoritative.
+                self.lastControlDate = .distantPast
+                self.handleNotification(source: source, userInfo: [
+                    "Player State": parts[0].lowercased().contains("play") ? "Playing" : "Paused",
+                    "Name": parts[1],
+                    "Artist": parts[2],
+                    "Album": parts[3],
+                    "Duration": NSNumber(value: rawDur),
+                    "Playback Position": NSNumber(value: pos)
+                ])
+            }
+        }
     }
 
     private func loadArtworkIfNeeded(from url: URL, expectedKey: String) {

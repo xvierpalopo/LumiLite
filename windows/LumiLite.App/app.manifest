@@ -3,8 +3,10 @@
   <assemblyIdentity version="1.0.0.0" name="LumiLite.App"/>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
-      <!-- Windows 10 / 11 -->
+      <!-- Windows 10 and Windows 11 share this GUID; Windows 11 has no separate supportedOS id. -->
       <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}" />
+      <!-- Report the real Windows 11 build to APIs that consult the tested version. -->
+      <maxversiontested Id="10.0.26100.0" />
     </application>
   </compatibility>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">

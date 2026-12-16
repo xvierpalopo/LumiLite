@@ -38,6 +38,7 @@ public struct SocialHubView: View {
     @State private var password: String = ""
     @State private var newGroupName: String = ""
     @State private var joinCode: String = ""
+    @State private var isEditingProfile: Bool = false
 
     public init(
         coordinator: SocialCoordinator,
@@ -70,6 +71,16 @@ public struct SocialHubView: View {
             }
 
             Group {
+                if coordinator.isSignedIn && activeTab != .stats
+                    && (coordinator.needsProfileSetup || isEditingProfile) {
+                    ProfileSetupView(
+                        coordinator: coordinator,
+                        palette: palette,
+                        isID: isID,
+                        isEditing: !coordinator.needsProfileSetup,
+                        onDone: { isEditingProfile = false }
+                    )
+                } else {
                 switch activeTab {
                 case .stats:
                     StudyStatsView(
@@ -104,6 +115,7 @@ public struct SocialHubView: View {
                         authGateView
                     }
                 }
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
@@ -126,11 +138,20 @@ public struct SocialHubView: View {
             if case .signedIn(_, let signedEmail) = coordinator.accountMode,
                let handle = coordinator.currentProfile?.username ?? signedEmail,
                !handle.isEmpty {
-                Text(handle.hasPrefix("@") ? handle : (coordinator.currentProfile != nil ? "@\(handle)" : handle))
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(palette.text3)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                Button {
+                    if !coordinator.needsProfileSetup {
+                        if activeTab == .stats { activeTab = .friends }
+                        isEditingProfile.toggle()
+                    }
+                } label: {
+                    Text(handle.hasPrefix("@") ? handle : (coordinator.currentProfile != nil ? "@\(handle)" : handle))
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(palette.text3)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .buttonStyle(.plain)
+                .help(isID ? "Edit profil" : "Edit profile")
             }
 
             Spacer(minLength: 4)
@@ -176,13 +197,17 @@ public struct SocialHubView: View {
             case .signedIn:
                 switch coordinator.realtimeClient.connectionState {
                 case .connected:
-                    return (ThemePalette.charge, isID ? "Terhubung" : "Live")
+                    return (ThemePalette.charge, "Live")
                 case .connecting:
                     return (ThemePalette.warn, isID ? "Menyambung..." : "Connecting")
+                case .reconnecting:
+                    return (ThemePalette.warn, isID ? "Menyambung ulang..." : "Reconnecting")
                 case .pausedForSleep:
-                    return (palette.text3, isID ? "Tidur" : "Paused")
+                    return (palette.text3, isID ? "Jeda" : "Paused")
                 case .disconnected:
-                    return (ThemePalette.info, isID ? "Masuk" : "Signed in")
+                    return (palette.text3, isID ? "Terputus" : "Disconnected")
+                case .error:
+                    return (ThemePalette.danger, isID ? "Galat" : "Error")
                 }
             case .localStudyOnly:
                 return (ThemePalette.warn, isID ? "Lokal saja" : "Local only")
@@ -301,7 +326,9 @@ public struct SocialHubView: View {
                             HStack(spacing: 5) {
                                 Image(systemName: "globe")
                                     .font(.system(size: 10.5, weight: .semibold))
-                                Text(isID ? "Lanjut dengan Google" : "Continue with Google")
+                                Text(coordinator.googleRetryableError != nil
+                                     ? (isID ? "Coba lagi" : "Retry")
+                                     : (isID ? "Lanjut dengan Google" : "Continue with Google"))
                                     .font(.system(size: 11, weight: .semibold))
                             }
                             .foregroundStyle(palette.foreground)
@@ -316,6 +343,26 @@ public struct SocialHubView: View {
                         .buttonStyle(.plain)
                         .disabled(coordinator.isBusy)
                     }
+                }
+
+                if coordinator.isAwaitingGoogle {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.mini)
+                        Text(isID
+                             ? "Selesaikan login Google di browser (maks. 5 menit)..."
+                             : "Finish Google sign-in in your browser (up to 5 min)...")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(palette.text2)
+                        Spacer(minLength: 4)
+                        Button(isID ? "Batal" : "Cancel") {
+                            coordinator.cancelGoogleSignIn()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(ThemePalette.danger)
+                    }
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.raised))
                 }
 
                 if let err = coordinator.errorMessage {

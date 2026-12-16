@@ -250,6 +250,13 @@ public struct NotchSurfaceBackground: View {
             / (LumiSettings.maxLiquidGlassTransparency - LumiSettings.minLiquidGlassTransparency)
         let lightFrostedScrimAlpha = (isExpanded ? 0.52 : 0.46) + (1.0 - normalizedT) * 0.20
         let effectiveVeilAlpha = palette.isLight ? max(spec.veilAlpha, lightFrostedScrimAlpha) : spec.veilAlpha
+        // Readability scrim (dark glass): busy/bright windows behind the notch were bleeding through
+        // the expanded panel. Scales with the user's Transparency slider (density = 1 - normalizedT)
+        // so Frosted/Clear/Crystal presets still differ, but never drops below a legible floor.
+        let density = 1.0 - normalizedT
+        let darkReadabilityScrimAlpha: Double = palette.isLight
+            ? 0
+            : (isExpanded ? (0.34 + density * 0.26) : (0.12 + density * 0.18))
 
         return ZStack {
             LiquidGlassBackdropView(
@@ -259,6 +266,17 @@ public struct NotchSurfaceBackground: View {
             )
 
             baseVeil.opacity(effectiveVeilAlpha)
+
+            // Vertical falloff keeps the glass feel at the rim while the content area stays crisp.
+            LinearGradient(
+                colors: [
+                    Color(red: 0.02, green: 0.025, blue: 0.045).opacity(darkReadabilityScrimAlpha * 0.85),
+                    Color(red: 0.02, green: 0.025, blue: 0.045).opacity(darkReadabilityScrimAlpha)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .allowsHitTesting(false)
 
             (tintColor ?? .clear).opacity(tintColor != nil ? spec.customTintAlpha : 0)
 
