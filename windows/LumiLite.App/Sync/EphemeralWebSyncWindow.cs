@@ -121,15 +121,15 @@ public sealed class EphemeralWebSyncWindow
             controllerOptions.ProfileName = "lumi-sync";
             await _webView.EnsureCoreWebView2Async(_environment, controllerOptions);
         }
-        catch (WebView2RuntimeNotFoundException ex)
+        catch (Exception ex) when ((_windowClosed || _closed.IsCancellationRequested) && ex is InvalidOperationException or ObjectDisposedException or System.Runtime.InteropServices.COMException)
+        {
+            throw new OperationCanceledException(_closed.Token);
+        }
+        catch (Exception ex) when (IsWebView2RuntimeMissing(ex))
         {
             throw new InvalidOperationException(
                 "Microsoft Edge WebView2 Runtime is required for campus sign-in. Install it from https://developer.microsoft.com/microsoft-edge/webview2/ and try again.",
                 ex);
-        }
-        catch (Exception ex) when ((_windowClosed || _closed.IsCancellationRequested) && ex is InvalidOperationException or ObjectDisposedException or System.Runtime.InteropServices.COMException)
-        {
-            throw new OperationCanceledException(_closed.Token);
         }
 
         _closed.Token.ThrowIfCancellationRequested();
@@ -571,6 +571,37 @@ public sealed class EphemeralWebSyncWindow
             if (TryDelete(_userDataFolder)) break;
             await Task.Delay(TimeSpan.FromMilliseconds(400));
         }
+    }
+
+    private static bool IsWebView2RuntimeMissing(Exception ex)
+    {
+        const int hrFileNotFound = unchecked((int)0x80070002);
+        const int hrPathNotFound = unchecked((int)0x80070003);
+        for (var current = ex; current is not null; current = current.InnerException)
+        {
+            if (current is FileNotFoundException)
+            {
+                return true;
+            }
+
+            if (current is System.Runtime.InteropServices.COMException comEx)
+            {
+                if (comEx.HResult == hrFileNotFound || comEx.HResult == hrPathNotFound)
+                {
+                    return true;
+                }
+
+                var msg = comEx.Message;
+                if (!string.IsNullOrEmpty(msg) &&
+                    (msg.Contains("WebView2", StringComparison.OrdinalIgnoreCase) ||
+                     msg.Contains("runtime", StringComparison.OrdinalIgnoreCase)))
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static bool TryDelete(string dir)

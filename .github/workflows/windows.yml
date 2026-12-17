@@ -53,9 +53,9 @@ jobs:
           if-no-files-found: ignore
 
   installer:
-    # Same artifact as release.yml: framework-dependent win-x64 publish (EnableMsixTooling=true in the
-    # csproj), Windows App SDK version check across csproj/Program.cs/LumiLite.iss, then iscc.
-    name: Installer (win-x64, framework-dependent)
+    # Same artifact as release.yml: self-contained win-x64 publish (EnableMsixTooling=true and
+    # WindowsAppSDKSelfContained=true), pre-flight checks, then offline 1-click Inno Setup via iscc.
+    name: Installer (win-x64, self-contained)
     runs-on: windows-latest
     needs: core-tests
     defaults:
@@ -78,7 +78,7 @@ jobs:
 
       - name: Build LumiLite-Setup.exe
         run: |
-          # Tests already ran in core-tests; the script still checks the Windows App SDK version match.
+          # Tests already ran in core-tests; the script runs self-contained win-x64 publish, checks artifacts, and builds the offline installer.
           ./windows/scripts/build-installer.ps1 -Version 0.0.0 -InformationalVersion "0.0.0-ci.${{ github.run_number }}" -SkipTests
 
       - name: Verify installer
@@ -88,7 +88,7 @@ jobs:
           if (-not (Test-Path "$setup.sha256")) { throw "Missing $setup.sha256" }
           $mb = (Get-Item $setup).Length / 1MB
           Write-Host ("LumiLite-Setup.exe size: {0:N2} MB" -f $mb)
-          if ($mb -gt 40) { Write-Host "::warning::LumiLite-Setup.exe is $([math]::Round($mb,1)) MB; expected well under 40 MB for a framework-dependent build." }
+          if ($mb -gt 180) { Write-Host "::warning::LumiLite-Setup.exe is $([math]::Round($mb,1)) MB; expected under 180 MB for a compressed self-contained build." }
 
       - name: Upload installer
         uses: actions/upload-artifact@v4

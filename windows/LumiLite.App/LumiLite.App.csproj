@@ -11,20 +11,18 @@
     <RuntimeIdentifiers>win-x64;win-arm64</RuntimeIdentifiers>
     <UseWinUI>true</UseWinUI>
     <!--
-      Unpackaged, framework-dependent build that ships inside LumiLite-Setup.exe (installer/LumiLite.iss).
-      The installer puts the .NET 9 Desktop Runtime and Windows App Runtime 1.8 (x64) on the machine;
-      Program.cs bootstraps that runtime itself, so a missing or too-old runtime shows a dialog and
-      writes %LOCALAPPDATA%\LumiLite\crash.log instead of exiting without a trace.
+      Unpackaged, 100% self-contained build that ships inside LumiLite-Setup.exe (installer/LumiLite.iss).
+      Bundles both the .NET 9 runtime and Windows App SDK 1.8 side-by-side so setup needs zero downloads
+      and zero admin UAC prompts. Program.cs installs CrashGuard before starting WinUI 3 so any startup
+      failure shows a native dialog and writes %LOCALAPPDATA%\LumiLite\crash.log.
     -->
     <WindowsPackageType>None</WindowsPackageType>
-    <SelfContained>false</SelfContained>
-    <WindowsAppSDKSelfContained>false</WindowsAppSDKSelfContained>
-    <!-- Generates LumiLite.pri. Without it XamlControlsResources cannot load and the app dies before any window. -->
     <EnableMsixTooling>true</EnableMsixTooling>
-    <!-- Program.Main runs Bootstrap.TryInitialize itself (the SDK's module initializer exits silently on failure). -->
+    <SelfContained>true</SelfContained>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
     <WindowsAppSdkBootstrapInitialize>false</WindowsAppSdkBootstrapInitialize>
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
-    <!-- A WinUI 3 app needs its .pri, .xbf and native DLLs as loose files next to the exe. -->
+    <!-- A WinUI 3 app needs its resources.pri, .xbf and native DLLs as loose files next to the exe. -->
     <PublishSingleFile>false</PublishSingleFile>
     <PublishTrimmed>false</PublishTrimmed>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
@@ -33,7 +31,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- Version bump: update the 1.8 / 8000.994.2142.0 constants in Program.cs and installer/LumiLite.iss too. -->
+    <!-- Version bump: keep WindowsAppSdkLabel in Program.cs in sync with the major.minor below. -->
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="1.8.260921001" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.9457" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="9.0.23" />

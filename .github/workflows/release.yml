@@ -103,7 +103,7 @@ jobs:
           retention-days: 7
 
   build-windows:
-    name: Windows (x64 installer)
+    name: Windows (x64 self-contained installer)
     runs-on: windows-latest
     defaults:
       run:
@@ -133,7 +133,7 @@ jobs:
           $tag = $env:RELEASE_TAG
           $numeric = if ($tag -match '^v(\d+\.\d+\.\d+)') { $Matches[1] } else { '0.0.0' }
           $informational = if ($tag -like 'v*') { $tag.Substring(1) } else { $numeric }
-          # Framework-dependent win-x64 publish + Inno Setup (installs Inno via winget/choco only if iscc is missing).
+          # Self-contained win-x64 publish + offline Inno Setup (installs Inno via winget/choco only if iscc is missing).
           ./windows/scripts/build-installer.ps1 -Version $numeric -InformationalVersion $informational -SkipTests
 
       - name: Verify installer
@@ -143,7 +143,7 @@ jobs:
           if (-not (Test-Path "$setup.sha256")) { throw "Missing $setup.sha256" }
           $mb = (Get-Item $setup).Length / 1MB
           Write-Host ("LumiLite-Setup.exe size: {0:N2} MB" -f $mb)
-          if ($mb -gt 40) { Write-Host "::warning::LumiLite-Setup.exe is $([math]::Round($mb,1)) MB; expected well under 40 MB for a framework-dependent build." }
+          if ($mb -gt 180) { Write-Host "::warning::LumiLite-Setup.exe is $([math]::Round($mb,1)) MB; expected under 180 MB for a compressed self-contained build." }
           Push-Location windows/dist
           "$((Get-FileHash LumiLite-Setup.exe -Algorithm SHA256).Hash.ToLower())  LumiLite-Setup.exe" | Set-Content -Encoding ascii SHA256SUMS-windows.txt
           Get-Content SHA256SUMS-windows.txt
@@ -196,7 +196,7 @@ jobs:
             The app is open source and not signed with a paid certificate, so the OS will warn you the first time:
 
             - **macOS:** drag `LumiLite.app` to Applications. If macOS says the app is damaged or from an unidentified developer, run `xattr -cr /Applications/LumiLite.app` in Terminal, then open it again.
-            - **Windows:** run `LumiLite-Setup.exe` and click through (one UAC prompt). Setup downloads the .NET 9 Desktop Runtime and Windows App Runtime 1.8 from Microsoft if they are missing. If SmartScreen appears, click **More info → Run anyway**. Campus sign-in needs the WebView2 Runtime (already on Windows 11).
+            - **Windows:** run `LumiLite-Setup.exe` (100% offline 1-click per-user installer — no admin UAC prompt and no runtime downloads; .NET 9 and Windows App SDK 1.8 are bundled inside). If SmartScreen appears, click **More info → Run anyway**. Campus sign-in needs the WebView2 Runtime (already on Windows 11).
 
             The macOS build has been tested on real hardware. The Windows build compiles and passes its unit tests in CI but has not yet been tested live on a Windows desktop, so treat it as a preview.
           files: |
