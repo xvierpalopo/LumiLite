@@ -383,11 +383,12 @@ public enum NavGroup: String, CaseIterable, Codable, Equatable, Sendable, Identi
 
     public func title(language: AppLanguage) -> String {
         switch self {
-        case .home: return language == .id ? "Hari Ini" : "Today"
-        case .campus: return language == .id ? "Akademik" : "Academic"
-        case .focus: return language == .id ? "Fokus" : "Focus"
-        case .social: return language == .id ? "Sosial" : "Social"
-        case .files: return language == .id ? "Berkas" : "Files"
+        // Lumi `_N` group titles (+ its id translations).
+        case .home: return language == .id ? "Hari ini" : "Today"
+        case .campus: return language == .id ? "Kampus" : "Campus"
+        case .focus: return "Focus"
+        case .social: return language == .id ? "Orang" : "People"
+        case .files: return language == .id ? "File" : "Files"
         case .settings: return language == .id ? "Pengaturan" : "Settings"
         }
     }
@@ -420,13 +421,31 @@ public enum LumiPage: String, CaseIterable, Codable, Equatable, Sendable, Identi
     case clipboard
     case deadlist
     case prompter
-    case social
+    // People (Lumi `social` group): four real pages.
+    case friends
+    case groups
+    case ranks
+    case profile
     case shelf
     case apps
     case lumi
     case settings
 
     public var id: String { rawValue }
+
+    /// Pre-5D single "Social" page; kept as an alias so older call sites and saved state land on Friends.
+    public static let social: LumiPage = .friends
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        if raw == "social" { self = .friends; return }
+        guard let page = LumiPage(rawValue: raw) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Unknown page \(raw)"))
+        }
+        self = page
+    }
+
+    public var isPeoplePage: Bool { group == .social }
 
     public var group: NavGroup {
         switch self {
@@ -436,7 +455,7 @@ public enum LumiPage: String, CaseIterable, Codable, Equatable, Sendable, Identi
             return .campus
         case .todo, .timer, .study, .notes, .clipboard, .deadlist, .prompter:
             return .focus
-        case .social:
+        case .friends, .groups, .ranks, .profile:
             return .social
         case .shelf, .apps:
             return .files
@@ -464,7 +483,10 @@ public enum LumiPage: String, CaseIterable, Codable, Equatable, Sendable, Identi
         case .clipboard: return "doc.on.clipboard"
         case .deadlist: return "calendar.badge.exclamationmark"
         case .prompter: return "text.alignleft"
-        case .social: return "person.2.fill"
+        case .friends: return "person.2.fill"
+        case .groups: return "person.3.fill"
+        case .ranks: return "trophy.fill"
+        case .profile: return "person.crop.circle.fill"
         case .shelf: return "tray.full.fill"
         case .apps: return "square.grid.2x2.fill"
         case .lumi: return "sparkles"
@@ -487,7 +509,11 @@ public enum LumiPage: String, CaseIterable, Codable, Equatable, Sendable, Identi
         case .clipboard: return "Clipboard"
         case .deadlist: return language == .id ? "Tenggat" : "Deadlist"
         case .prompter: return "Prompter"
-        case .social: return language == .id ? "Sosial" : "Social"
+        // Lumi `vN` titles: Friends, Groups, "Study ranks", Profile.
+        case .friends: return language == .id ? "Teman" : "Friends"
+        case .groups: return language == .id ? "Grup" : "Groups"
+        case .ranks: return language == .id ? "Peringkat belajar" : "Study ranks"
+        case .profile: return language == .id ? "Profil" : "Profile"
         case .shelf: return "Shelf"
         case .apps: return "Apps"
         case .lumi: return "Lumi"
@@ -525,12 +551,28 @@ public enum LumiPage: String, CaseIterable, Codable, Equatable, Sendable, Identi
 
     public func dockTitle(language: AppLanguage, campus: CampusProfile, uiFacultyMode: UIFacultyMode) -> String {
         switch self {
+        // Lumi `bN` dock labels.
+        case .media:
+            return language == .id ? "Diputar" : "Playing"
+        case .todo:
+            return "To-do"
+        case .ranks:
+            return language == .id ? "Peringkat" : "Ranks"
         case .classes, .deadlines:
             return language == .id ? "Akademik" : "Academic"
         default:
             return title(language: language, campus: campus, uiFacultyMode: uiFacultyMode)
         }
     }
+}
+
+/// Lumi Motion › Chat animation: how a new chat bubble enters.
+public enum ChatAnimationStyle: String, CaseIterable, Codable, Equatable, Sendable, Identifiable {
+    case slide
+    case pop
+    case rise
+    public var id: String { rawValue }
+    public var title: String { rawValue.capitalized }
 }
 
 // MARK: - Complete Non-Social LumiSettings (1:1 with lumi-ui-spec.md)
@@ -561,8 +603,12 @@ public struct LumiSettings: Codable, Equatable, Sendable {
     // 2.1 Appearance
     public var theme: ThemeMode = .dark
     public var glassTint: GlassTint = .auto
-    public var glassOpacity: Double = 0.80
-    public var liquidGlassTransparency: Double = LumiSettings.defaultLiquidGlassTransparency
+    /// Lumi's Glass "Transparency" (0.70–0.95). Derived from `liquidGlassTransparency` (the one Glass control since 5E);
+    /// kept only so Lumi-shaped settings still decode/encode.
+    public var glassOpacity: Double = GlassTransparency.lumiOpacity(forTransparency: LumiSettings.defaultLiquidGlassTransparency)
+    public var liquidGlassTransparency: Double = LumiSettings.defaultLiquidGlassTransparency {
+        didSet { glassOpacity = GlassTransparency.lumiOpacity(forTransparency: liquidGlassTransparency) }
+    }
     public var glassColor: GlassColorMode = .none
     public var glassCustomHex: String = "#60a5fa"
     public var glassShine: Double = 1.0
@@ -651,6 +697,20 @@ public struct LumiSettings: Codable, Equatable, Sendable {
     public var weatherAuto: Bool = false
     public var monitor: Int = 0
 
+    // 2.12 Chat & Calls (read by People; Settings toggles arrive in Batch 5E)
+    /// Motion › Chat animation (Lumi `chatAnim`, default slide).
+    public var chatAnim: ChatAnimationStyle = .slide
+    /// Sound › Message sound (Lumi `messageSound`, default on).
+    public var messageSound: Bool = true
+    /// Chat privacy › Read receipts (Lumi `readReceipts`, default on).
+    public var readReceipts: Bool = true
+    /// Profile › Share what I'm doing (Lumi `shareActivity`, default off).
+    public var shareActivity: Bool = false
+    /// Calls › Microphone device id ("" = System default).
+    public var callMicId: String = ""
+    /// Calls › Speaker device id ("" = System default).
+    public var callSpeakerId: String = ""
+
     // 2.11 Internal
     public var keepOpen: Bool = false
     public var lumiLook: LumiLook = .classicDefault
@@ -663,12 +723,13 @@ public struct LumiSettings: Codable, Equatable, Sendable {
         let d = LumiSettings()
         self.theme = try c.decodeIfPresent(ThemeMode.self, forKey: .theme) ?? d.theme
         self.glassTint = try c.decodeIfPresent(GlassTint.self, forKey: .glassTint) ?? d.glassTint
-        self.glassOpacity = try c.decodeIfPresent(Double.self, forKey: .glassOpacity) ?? d.glassOpacity
-        if let decodedTransparency = try c.decodeIfPresent(Double.self, forKey: .liquidGlassTransparency) {
-            self.liquidGlassTransparency = LumiSettings.clampedLiquidGlassTransparency(decodedTransparency)
-        } else {
-            self.liquidGlassTransparency = d.liquidGlassTransparency
-        }
+        // Glass + Liquid Glass are one control: a saved Liquid Glass value wins, a Lumi-only `glassOpacity` is converted.
+        let unifiedTransparency = GlassTransparency.migrated(
+            storedTransparency: try? c.decodeIfPresent(Double.self, forKey: .liquidGlassTransparency),
+            storedLumiOpacity: try? c.decodeIfPresent(Double.self, forKey: .glassOpacity)
+        )
+        self.liquidGlassTransparency = unifiedTransparency
+        self.glassOpacity = GlassTransparency.lumiOpacity(forTransparency: unifiedTransparency)
         self.glassColor = try c.decodeIfPresent(GlassColorMode.self, forKey: .glassColor) ?? d.glassColor
         self.glassCustomHex = try c.decodeIfPresent(String.self, forKey: .glassCustomHex) ?? d.glassCustomHex
         self.glassShine = try c.decodeIfPresent(Double.self, forKey: .glassShine) ?? d.glassShine
@@ -726,6 +787,12 @@ public struct LumiSettings: Codable, Equatable, Sendable {
         self.uiSounds = try c.decodeIfPresent(Bool.self, forKey: .uiSounds) ?? d.uiSounds
         self.soundPack = try c.decodeIfPresent(SoundPack.self, forKey: .soundPack) ?? d.soundPack
         self.soundVolume = try c.decodeIfPresent(Double.self, forKey: .soundVolume) ?? d.soundVolume
+        self.chatAnim = (try? c.decodeIfPresent(ChatAnimationStyle.self, forKey: .chatAnim)) ?? d.chatAnim
+        self.messageSound = try c.decodeIfPresent(Bool.self, forKey: .messageSound) ?? d.messageSound
+        self.readReceipts = try c.decodeIfPresent(Bool.self, forKey: .readReceipts) ?? d.readReceipts
+        self.shareActivity = try c.decodeIfPresent(Bool.self, forKey: .shareActivity) ?? d.shareActivity
+        self.callMicId = try c.decodeIfPresent(String.self, forKey: .callMicId) ?? d.callMicId
+        self.callSpeakerId = try c.decodeIfPresent(String.self, forKey: .callSpeakerId) ?? d.callSpeakerId
         self.typingSounds = try c.decodeIfPresent(Bool.self, forKey: .typingSounds) ?? d.typingSounds
         self.hiddenPages = try c.decodeIfPresent([String].self, forKey: .hiddenPages) ?? d.hiddenPages
         self.focusMute = try c.decodeIfPresent(Bool.self, forKey: .focusMute) ?? d.focusMute

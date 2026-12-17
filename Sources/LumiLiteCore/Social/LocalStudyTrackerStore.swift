@@ -121,6 +121,16 @@ public final class LocalStudyTrackerStore {
 
     public var storageFileURL: URL { fileURL }
 
+    /// Lumi keeps up to 1000 finished sessions (`di.study.history`, `Yc = 1e3`).
+    public static let historyLimit = 1000
+
+    /// Study › History `Clear`: drops the session list; day totals, streak and charts stay.
+    public func clearHistory() {
+        guard !sessions.isEmpty else { return }
+        sessions = []
+        persistToDisk()
+    }
+
     public func updatePrivacy(_ update: (inout SocialPrivacySettings) -> Void) {
         var next = privacy
         update(&next)
@@ -131,6 +141,10 @@ public final class LocalStudyTrackerStore {
 
     public func setShareStudy(_ enabled: Bool) {
         updatePrivacy { $0.shareStudy = enabled }
+    }
+
+    public func setReadReceipts(_ enabled: Bool) {
+        updatePrivacy { $0.readReceipts = enabled }
     }
 
     public func setShareSsoName(_ enabled: Bool) {
@@ -248,8 +262,8 @@ public final class LocalStudyTrackerStore {
                 note: note
             )
             sessions.insert(record, at: 0)
-            if sessions.count > 200 {
-                sessions = Array(sessions.prefix(200))
+            if sessions.count > Self.historyLimit {
+                sessions = Array(sessions.prefix(Self.historyLimit))
             }
             completedRecord = record
         }
@@ -283,8 +297,8 @@ public final class LocalStudyTrackerStore {
             minutes: minutes
         )
         sessions.insert(session, at: 0)
-        if sessions.count > 200 {
-            sessions = Array(sessions.prefix(200))
+        if sessions.count > Self.historyLimit {
+            sessions = Array(sessions.prefix(Self.historyLimit))
         }
         persistToDisk()
 

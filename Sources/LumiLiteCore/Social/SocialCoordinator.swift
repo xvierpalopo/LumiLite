@@ -11,7 +11,11 @@ public final class SocialCoordinator {
     public let realtimeClient: SeeLumiRealtimeClient
     public let studyTracker: LocalStudyTrackerStore
 
-    public private(set) var accountMode: SocialAccountMode = .signedOut
+    public private(set) var accountMode: SocialAccountMode = .signedOut {
+        didSet { if oldValue != accountMode { onAccountModeChanged?(accountMode) } }
+    }
+    /// People layer hook: starts/stops chat, calls and the 60 s fallback refresh with the account.
+    @ObservationIgnored public var onAccountModeChanged: ((SocialAccountMode) -> Void)?
     public private(set) var currentProfile: SocialProfile?
     public private(set) var friends: [FriendEntry] = []
     public private(set) var groups: [StudyGroup] = []
@@ -30,6 +34,8 @@ public final class SocialCoordinator {
     public private(set) var profileStatus: ProfileStatus = .unknown
     public private(set) var isSavingProfile: Bool = false
     public private(set) var profileError: String?
+    /// Live `study-<gid>` presence keyed by user id (friends and group members).
+    public private(set) var studyPresences: [String: FriendPresence] = [:]
 
     public enum ProfileStatus: Equatable, Sendable {
         case unknown
@@ -86,10 +92,14 @@ public final class SocialCoordinator {
         userId: String,
         activeSession: ActiveLocalStudySession?,
         shareStudy: Bool,
-        todayMinutes: Int
+        todayMinutes: Int,
+        timerState: StudyPresenceState? = nil
     ) -> [String: SocialJSONValue] {
         let state: String
-        if let activeSession {
+        if let timerState {
+            // Lumi `Wr`: studying (session runs) / resting (break, paused, stopwatch just stopped) / here.
+            state = timerState.rawValue
+        } else if let activeSession {
             state = activeSession.isPaused ? "resting" : "studying"
         } else {
             state = "here"
@@ -270,6 +280,33 @@ public final class SocialCoordinator {
 
     // MARK: - Study Presence
 
+    /// Timer stack state (Pomodoro break → `resting`); set by the app's `FocusSessionCoordinator`.
+    public var presenceStateProvider: (@MainActor () -> StudyPresenceState)?
+
+    /// Who is studying right now for the Study page card (Lumi `I` memo): friends with a live
+    /// `studying` presence plus group members that are not friends. Excludes the current user.
+    public func studyingNowSummary() -> StudyingNowSummary {
+        Self.studyingNowSummary(
+            presences: studyPresences,
+            friendIds: Set(friends.filter { $0.status == .accepted }.compactMap { entry in
+                currentUserId.map { entry.peerId(for: $0) }
+            }),
+            currentUserId: currentUserId
+        )
+    }
+
+    public nonisolated static func studyingNowSummary(
+        presences: [String: FriendPresence],
+        friendIds: Set<String>,
+        currentUserId: String?
+    ) -> StudyingNowSummary {
+        let studying = presences.values.filter { $0.id != currentUserId && $0.state.lowercased() == "studying" }
+        let friends = studying.filter { friendIds.contains($0.id) }
+        let others = studying.filter { !friendIds.contains($0.id) }
+        let faces = (friends + others).map(\.id)
+        return StudyingNowSummary(faceIds: faces, friendCount: friends.count, groupOnlyCount: others.count)
+    }
+
     /// Pushes the current timer/study state to friends on `study-<gid>` presence.
     public func publishStudyPresence() {
         guard let uid = currentUserId else {
@@ -281,7 +318,8 @@ public final class SocialCoordinator {
             userId: uid,
             activeSession: studyTracker.activeSession,
             shareStudy: studyTracker.privacy.shareStudy,
-            todayMinutes: studyTracker.daysByKey[todayKey]?.minutes ?? 0
+            todayMinutes: studyTracker.daysByKey[todayKey]?.minutes ?? 0,
+            timerState: presenceStateProvider?()
         )
         realtimeClient.updateStudyPresence(payload)
     }
@@ -312,6 +350,7 @@ public final class SocialCoordinator {
         profileStatus = .unknown
         profileError = nil
         friends = []
+        studyPresences = [:]
         groups = []
         leaderboard = []
         directMessages = [:]
@@ -354,6 +393,21 @@ public final class SocialCoordinator {
             errorMessage = error.localizedDescription
         }
     }
+
+    /// Settings › Chat privacy › Read receipts: stored locally and synced to `user_settings.data.readReceipts`.
+    public func setReadReceipts(_ enabled: Bool, sync: Bool = true) async {
+        studyTracker.setReadReceipts(enabled)
+        guard sync, let session = try? await authClient.validSession() else { return }
+        do {
+            try await socialClient.syncPrivacySettings(studyTracker.privacy, userId: session.userId, accessToken: session.accessToken)
+        } catch let err as SocialError {
+            handleSocialError(err)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public var readReceiptsEnabled: Bool { studyTracker.privacy.readReceipts }
 
     // MARK: - Social Data Refresh, Friends, Groups & Chat
 
@@ -613,7 +667,9 @@ public final class SocialCoordinator {
         }
 
         realtimeClient.onPresenceUpdated = { [weak self] presences in
-            guard let self, let uid = self.currentUserId else { return }
+            guard let self else { return }
+            self.studyPresences = presences
+            guard let uid = self.currentUserId else { return }
             self.friends = self.mergePresences(into: self.friends, presences: presences, userId: uid)
         }
 

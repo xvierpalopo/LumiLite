@@ -1,117 +1,91 @@
 import LumiLiteCore
 import SwiftUI
 
-/// "Make your account" step (Lumi: "Pick a username so friends can find you. (3–20 letters, numbers or _)").
-/// Shown as a gate right after sign-in when `profiles.username` is empty, and reused to edit the profile later.
+/// Live availability line under the username field (`checking` / `available` / `already taken` / invalid).
+struct UsernameAvailabilityLine: View {
+    let state: UsernameAvailability
+    let palette: ThemePalette
+    let isID: Bool
+
+    var body: some View {
+        let (text, color, icon): (String, Color, String?) = {
+            switch state {
+            case .idle: return ("", palette.text3, nil)
+            case .invalid(let m): return (m, palette.dangerColor, "exclamationmark.circle")
+            case .checking: return (isID ? "Mengecek…" : "Checking…", palette.text3, nil)
+            case .available: return (isID ? "Tersedia" : "Available", palette.chargeColor, "checkmark.circle.fill")
+            case .taken: return (isID ? "Sudah dipakai" : "Already taken", palette.dangerColor, "xmark.circle.fill")
+            case .unchanged: return (isID ? "Username kamu sekarang" : "Your current username", palette.text3, nil)
+            case .failed(let m): return (m, palette.warnColor, "wifi.exclamationmark")
+            }
+        }()
+        HStack(spacing: 4) {
+            if state == .checking { ProgressView().controlSize(.mini) }
+            if let icon { Image(systemName: icon).font(.system(size: 10)) }
+            Text(text).font(.system(size: 10.5, weight: .medium))
+        }
+        .foregroundStyle(color)
+        .frame(height: text.isEmpty ? 0 : 14)
+    }
+}
+
+/// "Make your account" (Lumi: "Pick a username so friends can find you. (3–20 letters, numbers or _)").
+/// Gate right after sign-in when `profiles.username` is empty; Profile reuses the same live check for edits.
 struct ProfileSetupView: View {
-    @Bindable var coordinator: SocialCoordinator
+    let people: PeopleCoordinator
     let palette: ThemePalette
     let isID: Bool
     let isEditing: Bool
     var onDone: (() -> Void)? = nil
 
-    @State private var username: String = ""
-    @State private var displayName: String = ""
+    @State private var username = ""
+    @State private var displayName = ""
+    @State private var checker: UsernameAvailabilityChecker?
 
-    private var localProblem: String? {
-        username.isEmpty ? nil : SocialCoordinator.usernameProblem(username)
-    }
+    private var social: SocialCoordinator { people.social }
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(alignment: .leading, spacing: 8) {
-                Text(isEditing
-                     ? (isID ? "Edit profil" : "Edit profile")
-                     : (isID ? "Buat akunmu" : "Make your account"))
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(palette.foreground)
-
-                Text(isID
-                     ? "Pilih username supaya teman bisa menemukanmu. (3–20 huruf, angka, atau _)"
-                     : "Pick a username so friends can find you. (3–20 letters, numbers or _)")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(palette.text2)
+                Text(isID ? "Buat akunmu" : "Make your account")
+                    .font(.system(size: 13, weight: .bold)).foregroundStyle(palette.foreground)
+                Text(isID ? "Pilih username supaya teman bisa menemukanmu. (3–20 huruf, angka, atau _)"
+                          : "Pick a username so friends can find you. (3–20 letters, numbers or _)")
+                    .font(.system(size: 10.5)).foregroundStyle(palette.text2)
                     .fixedSize(horizontal: false, vertical: true)
-
-                field(prefix: "@", placeholder: "username", text: $username)
-                    .onSubmit(save)
-                field(prefix: nil, placeholder: isID ? "Nama tampilan (opsional)" : "Display name (optional)", text: $displayName)
-                    .onSubmit(save)
-
-                if let problem = localProblem ?? coordinator.profileError {
-                    Text(problem)
-                        .font(.system(size: 10.5, weight: .medium))
-                        .foregroundStyle(ThemePalette.danger)
+                PeopleField(palette: palette, prefix: "@", placeholder: "username", text: $username, onSubmit: save)
+                    .onChange(of: username) { _, v in checker?.update(v, currentUsername: social.currentProfile?.username) }
+                if let checker { UsernameAvailabilityLine(state: checker.state, palette: palette, isID: isID) }
+                PeopleField(palette: palette, placeholder: isID ? "Nama tampilan (opsional)" : "Display name (optional)", text: $displayName, onSubmit: save)
+                if let err = social.profileError {
+                    Text(err).font(.system(size: 10.5, weight: .medium)).foregroundStyle(palette.dangerColor)
                 }
-
-                HStack(spacing: 6) {
-                    Button(action: save) {
-                        HStack(spacing: 5) {
-                            if coordinator.isSavingProfile {
-                                ProgressView().controlSize(.mini)
-                            }
-                            Text(isID ? "Simpan" : "Save")
-                                .font(.system(size: 11.5, weight: .semibold))
-                        }
-                        .foregroundStyle(palette.onAccent)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(palette.accent))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(coordinator.isSavingProfile || SocialCoordinator.usernameProblem(username) != nil)
-
-                    if isEditing {
-                        Button(isID ? "Batal" : "Cancel") { onDone?() }
-                            .buttonStyle(.plain)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(palette.text2)
-                    } else {
-                        Spacer(minLength: 4)
-                        Button(isID ? "Keluar" : "Sign out") {
-                            Task { await coordinator.signOut() }
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(palette.text3)
-                    }
+                HStack {
+                    PeopleButton(palette: palette, title: isID ? "Buat profil" : "Create profile", kind: .primary,
+                                 busy: social.isSavingProfile, disabled: !(checker?.state.allowsSave ?? false), action: save)
+                    Spacer()
+                    Button(isID ? "Keluar" : "Sign out") { Task { await people.signOut() } }
+                        .buttonStyle(.plain).font(.system(size: 10.5, weight: .semibold)).foregroundStyle(palette.dangerColor)
                 }
             }
             .padding(.bottom, 10)
         }
         .onAppear {
-            if let profile = coordinator.currentProfile {
-                username = profile.username
-                displayName = profile.displayName
+            if checker == nil { checker = people.usernameChecker() }
+            if username.isEmpty, let p = social.currentProfile {
+                username = p.username
+                displayName = p.displayName
             }
         }
-    }
-
-    private func field(prefix: String?, placeholder: String, text: Binding<String>) -> some View {
-        HStack(spacing: 2) {
-            if let prefix {
-                Text(prefix)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(palette.text3)
-            }
-            TextField(placeholder, text: text)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12))
-                .foregroundStyle(palette.foreground)
-        }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.raised))
+        .onDisappear { checker?.cancel() }
     }
 
     private func save() {
-        guard SocialCoordinator.usernameProblem(username) == nil, !coordinator.isSavingProfile else { return }
-        let name = username
-        let display = displayName
+        guard checker?.state.allowsSave ?? false else { return }
+        let u = username, d = displayName
         Task {
-            if await coordinator.saveProfile(username: name, displayName: display) {
-                onDone?()
-            }
+            // Final server-side validation still applies (409 / 23505 → "already taken").
+            if await social.saveProfile(username: u, displayName: d) { onDone?() }
         }
     }
 }

@@ -70,6 +70,17 @@ public struct PhoenixFrame: Equatable, Sendable {
         )
     }
 
+    /// realtime-js `channel.send({type:"broadcast", event, payload})`.
+    public static func broadcast(topic: String, ref: String, event: String, payload: [String: SocialJSONValue]) -> PhoenixFrame {
+        PhoenixFrame(
+            topic: topic,
+            event: "broadcast",
+            payload: ["type": .string("broadcast"), "event": .string(event), "payload": .object(payload)],
+            ref: ref,
+            joinRef: nil
+        )
+    }
+
     public static func presenceUntrack(topic: String, ref: String) -> PhoenixFrame {
         PhoenixFrame(
             topic: topic,
@@ -95,7 +106,13 @@ public struct PhoenixFrame: Equatable, Sendable {
             changes = [("*", "groups"), ("*", "group_members"), ("INSERT", "group_messages")]
             presenceKey = ""
             presenceEnabled = false
+        } else if sub.hasPrefix("call-") {
+            // 1:1 call signalling: broadcast only (`{config:{broadcast:{self:false}}}`).
+            changes = []
+            presenceKey = ""
+            presenceEnabled = false
         } else {
+            // `study-<gid>` and `voice-<gid>`: presence keyed by the user id.
             // `study-<gid>`: presence keyed by the user id so friends see one entry per person.
             changes = []
             presenceKey = userId
@@ -247,6 +264,20 @@ public final class SeeLumiRealtimeClient {
     public var onLastSeenTick: (@Sendable (_ userId: String, _ accessToken: String) async -> Void)?
     public var onRealtimeEvent: ((PhoenixFrame) -> Void)?
     public var onPresenceUpdated: (([String: FriendPresence]) -> Void)?
+    /// Second listener for every inbound frame (People: new messages, group changes).
+    public var auxiliaryEventHandler: ((PhoenixFrame) -> Void)?
+    /// `broadcast` on a generic channel: (sub-topic e.g. "call-<uid>", event, payload).
+    public var onBroadcast: ((String, String, [String: SocialJSONValue]) -> Void)?
+    /// `broadcast` on `study-<gid>` (nudges): (gid, event, payload).
+    public var onStudyBroadcast: ((String, String, [String: SocialJSONValue]) -> Void)?
+    /// Full presence state of a generic channel (e.g. "voice-<gid>"): key → first meta.
+    public var onChannelPresence: ((String, [String: [String: SocialJSONValue]]) -> Void)?
+
+    /// Generic channels ("call-…", "voice-…") rejoined after reconnects until `leaveChannel`.
+    public private(set) var extraChannels: Set<String> = []
+    private var channelPresence: [String: [String: [String: SocialJSONValue]]] = [:]
+    private var channelTracks: [String: [String: SocialJSONValue]] = [:]
+    private var joinWaiters: [String: [CheckedContinuation<Bool, Never>]] = [:]
 
     private let config: SeeLumiAPIConfig
     private let socketFactory: @Sendable (URL) -> any RealtimeWebSocketTask
@@ -351,9 +382,106 @@ public final class SeeLumiRealtimeClient {
     public func disconnect() {
         activeSession = nil
         studyPresence = nil
+        extraChannels.removeAll()
+        channelTracks.removeAll()
         reconnectAttempt = 0
         teardownSocketAndTimers()
         connectionState = .disconnected
+    }
+
+    // MARK: - Generic channels (calls & voice rooms)
+
+    /// Joins `realtime:<sub>` now (or on the next connect) and keeps it across reconnects.
+    public func joinChannel(_ sub: String) {
+        guard !sub.isEmpty else { return }
+        extraChannels.insert(sub)
+        let topic = "realtime:\(sub)"
+        guard socketTask != nil, !joinedTopics.contains(topic), let session = activeSession else { return }
+        sendJoin(topic: topic, session: session)
+    }
+
+    public func leaveChannel(_ sub: String) {
+        extraChannels.remove(sub)
+        channelTracks.removeValue(forKey: sub)
+        let topic = "realtime:\(sub)"
+        channelPresence.removeValue(forKey: topic)
+        resumeWaiters(topic, ok: false)
+        guard joinedTopics.contains(topic) else { return }
+        joinedTopics.remove(topic)
+        confirmedTopics.remove(topic)
+        pendingJoins.removeValue(forKey: topic)
+        guard let socket = socketTask, let encoded = try? PhoenixFrame.phxLeave(topic: topic, ref: nextRef()).encode() else { return }
+        Task { try? await socket.sendText(encoded) }
+    }
+
+    public func isChannelLive(_ sub: String) -> Bool { confirmedTopics.contains("realtime:\(sub)") }
+
+    /// Waits for the join ack (max `timeout`), like realtime-js waiting for `SUBSCRIBED` before `send`.
+    public func waitUntilJoined(_ sub: String, timeout: TimeInterval = 8) async -> Bool {
+        let topic = "realtime:\(sub)"
+        if confirmedTopics.contains(topic) { return true }
+        guard extraChannels.contains(sub) || joinedTopics.contains(topic) else { return false }
+        let timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            self?.resumeWaiters(topic, ok: false)
+        }
+        defer { timeoutTask.cancel() }
+        return await withCheckedContinuation { cont in
+            joinWaiters[topic, default: []].append(cont)
+        }
+    }
+
+    public func sendBroadcast(_ sub: String, event: String, payload: [String: SocialJSONValue]) async throws {
+        let topic = "realtime:\(sub)"
+        guard confirmedTopics.contains(topic), let socket = socketTask else {
+            throw SocialError.offline("Signalling unavailable")
+        }
+        let encoded = try PhoenixFrame.broadcast(topic: topic, ref: nextRef(), event: event, payload: payload).encode()
+        try await socket.sendText(encoded)
+    }
+
+    /// Broadcast on a joined `study-<gid>` channel (Lumi nudge `{from,to}`).
+    public func sendStudyBroadcast(groupId: String, event: String, payload: [String: SocialJSONValue]) async throws {
+        let topic = "realtime:study-\(groupId)"
+        guard confirmedTopics.contains(topic), let socket = socketTask else { throw SocialError.offline("Not connected") }
+        try await socket.sendText(try PhoenixFrame.broadcast(topic: topic, ref: nextRef(), event: event, payload: payload).encode())
+    }
+
+    /// Tracks presence on a generic channel; re-sent after rejoin.
+    public func trackChannelPresence(_ sub: String, payload: [String: SocialJSONValue]) {
+        channelTracks[sub] = payload
+        let topic = "realtime:\(sub)"
+        guard confirmedTopics.contains(topic), let socket = socketTask,
+              let encoded = try? PhoenixFrame.presenceTrack(topic: topic, ref: nextRef(), payload: payload).encode() else { return }
+        Task { try? await socket.sendText(encoded) }
+    }
+
+    private func resumeWaiters(_ topic: String, ok: Bool) {
+        let waiters = joinWaiters.removeValue(forKey: topic) ?? []
+        for w in waiters { w.resume(returning: ok) }
+    }
+
+    private func genericSub(_ topic: String) -> String? {
+        let sub = topic.hasPrefix("realtime:") ? String(topic.dropFirst("realtime:".count)) : topic
+        return extraChannels.contains(sub) ? sub : nil
+    }
+
+    private func applyChannelPresence(topic: String, sub: String, state: [String: SocialJSONValue]?, diff: [String: SocialJSONValue]?) {
+        var current = channelPresence[topic] ?? [:]
+        func firstMeta(_ v: SocialJSONValue) -> [String: SocialJSONValue]? {
+            v.objectValue?["metas"]?.arrayValue?.first?.objectValue ?? v.objectValue
+        }
+        if let state {
+            current = [:]
+            for (k, v) in state { if let m = firstMeta(v) { current[k] = m } }
+        }
+        if let diff {
+            for k in (diff["leaves"]?.objectValue ?? [:]).keys { current.removeValue(forKey: k) }
+            for (k, v) in diff["joins"]?.objectValue ?? [:] { if let m = firstMeta(v) { current[k] = m } }
+        }
+        channelPresence[topic] = current
+        onChannelPresence?(sub, current)
     }
 
     // MARK: - Sleep / Screen Lock Auto-Disconnect (Battery Guard)
@@ -394,11 +522,29 @@ public final class SeeLumiRealtimeClient {
                 joinedTopics.remove(frame.topic)
             }
         } else if frame.event == "presence_state" {
-            parsePresenceState(frame.payload, topic: frame.topic)
+            if let sub = genericSub(frame.topic) {
+                applyChannelPresence(topic: frame.topic, sub: sub, state: frame.payload, diff: nil)
+            } else {
+                parsePresenceState(frame.payload, topic: frame.topic)
+            }
         } else if frame.event == "presence_diff" {
-            parsePresenceDiff(frame.payload, topic: frame.topic)
+            if let sub = genericSub(frame.topic) {
+                applyChannelPresence(topic: frame.topic, sub: sub, state: nil, diff: frame.payload)
+            } else {
+                parsePresenceDiff(frame.payload, topic: frame.topic)
+            }
+        } else if frame.event == "broadcast", let gid = extractGroupId(from: frame.topic), !frame.topic.contains("voice-") {
+            if let event = frame.payload["event"]?.stringValue {
+                onStudyBroadcast?(gid, event, frame.payload["payload"]?.objectValue ?? [:])
+            }
+        } else if frame.event == "broadcast", let sub = genericSub(frame.topic) {
+            let inner = frame.payload
+            if let event = inner["event"]?.stringValue {
+                onBroadcast?(sub, event, inner["payload"]?.objectValue ?? [:])
+            }
         }
         onRealtimeEvent?(frame)
+        auxiliaryEventHandler?(frame)
     }
 
     // MARK: - Private Socket & Timer Management
@@ -416,6 +562,9 @@ public final class SeeLumiRealtimeClient {
         sendJoin(topic: "realtime:groups-\(session.userId)", session: session)
         for gid in studyGroupIds {
             sendJoin(topic: "realtime:study-\(gid)", session: session)
+        }
+        for sub in extraChannels {
+            sendJoin(topic: "realtime:\(sub)", session: session)
         }
 
         startHeartbeatTimer()
@@ -479,8 +628,13 @@ public final class SeeLumiRealtimeClient {
             if frame.topic.contains(":study-"), studyPresence != nil {
                 sendPresence(on: frame.topic)
             }
+            if let sub = genericSub(frame.topic), let track = channelTracks[sub] {
+                trackChannelPresence(sub, payload: track)
+            }
+            resumeWaiters(frame.topic, ok: true)
         } else {
             joinedTopics.remove(frame.topic)
+            resumeWaiters(frame.topic, ok: false)
             guard isSocial, let session = activeSession else { return }
             let reason = frame.payload["response"]?.objectValue?["reason"]?.stringValue ?? "Realtime join rejected."
             teardownSocketAndTimers()
@@ -581,6 +735,8 @@ public final class SeeLumiRealtimeClient {
         joinTimeoutTask = nil
         pendingJoins.removeAll()
         confirmedTopics.removeAll()
+        channelPresence.removeAll()
+        for topic in Array(joinWaiters.keys) { resumeWaiters(topic, ok: false) }
 
         socketTask?.cancel(with: .goingAway, reason: nil)
         socketTask = nil

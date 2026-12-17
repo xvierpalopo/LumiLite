@@ -15,6 +15,16 @@ public final class NotchViewModel {
     public let nowPlayingMonitor: NowPlayingMonitor
     public let weatherMonitor: WeatherMonitor
     public let pomodoroTimer: PomodoroTimer
+    /// Timer | Pomodoro | Stopwatch + Study sessions, mutually exclusive like Lumi.
+    public let focusSession: FocusSessionCoordinator
+    /// People pages: E2EE chat, groups, invites, profile edits, calls (Batch 5D).
+    public let peopleCoordinator: PeopleCoordinator
+    let peopleSounds = PeopleSoundPlayer()
+
+    /// Settings › Sound › Message sound preview (same ping as an incoming message).
+    public func previewMessageSound() {
+        peopleSounds.message(volume: settings.soundVolume)
+    }
     public let fileShelfStore: FileShelfStore
     public let pinnedAppsStore: PinnedAppsStore
     public let clipboardStore: ClipboardHistoryStore
@@ -24,6 +34,8 @@ public final class NotchViewModel {
     public let soundPlayer: SoundEffectPlayer
     public let socialCoordinator: SocialCoordinator
     public let unifiedSSOSyncService: UnifiedCampusSSOSyncService
+    /// Campus tab state beyond deadlines/schedule: SIBANGKU, Inbox, grades, forum, rename, TA.
+    public let campusHub: CampusHubStore
     public let idleEyeMicroAnimator: LumiIdleEyeMicroAnimator
     public var studyTracker: LocalStudyTrackerStore { socialCoordinator.studyTracker }
     public var socialAuthClient: SeeLumiAuthClient { socialCoordinator.authClient }
@@ -43,10 +55,24 @@ public final class NotchViewModel {
         if let itbLMSProvider { return itbLMSProvider.isConnected }
         return moodleLMSProvider?.isConnected ?? false
     }
-    public var activeLMSDeadlines: [AcademicDeadline] {
+    /// All LMS deadlines as synced (including TA courses and items removed from Due).
+    public var rawLMSDeadlines: [AcademicDeadline] {
         if let uiLMSProvider { return uiLMSProvider.deadlines }
         if let itbLMSProvider { return itbLMSProvider.deadlines }
         return moodleLMSProvider?.deadlines ?? []
+    }
+    /// Same as `activeClassSessions` / `activeLMSDeadlines` with renamed courses (Today, Calendar, To-Do, reminders).
+    public var displayClassSessions: [ClassSession] { campusHub.customization.state.aliased(activeClassSessions) }
+    public var displayLMSDeadlines: [AcademicDeadline] { campusHub.customization.state.aliased(activeLMSDeadlines) }
+    public var lmsProviderLastSyncedAt: Date? {
+        if let uiLMSProvider { return uiLMSProvider.lastSyncedAt }
+        if let itbLMSProvider { return itbLMSProvider.lastSyncedAt }
+        return moodleLMSProvider?.lastSyncedAt
+    }
+    /// Student-facing deadlines: TA courses, hidden courses and "Remove from Due" items are excluded,
+    /// so they never reach Today, briefings, the pill or `DeadlineAlertState`.
+    public var activeLMSDeadlines: [AcademicDeadline] {
+        campusHub.studentDeadlines(rawLMSDeadlines)
     }
     public var activeLMSAccountFullName: String? {
         if let uiLMSProvider { return uiLMSProvider.accountFullName }
@@ -55,11 +81,16 @@ public final class NotchViewModel {
     }
 
     public private(set) var scheduleProvider: any ScheduleProvider
-    public var activeClassSessions: [ClassSession] {
+    /// Weekly schedule as synced from SLCM / SIMASTER / SIX.
+    public var rawClassSessions: [ClassSession] {
         if let identifiable = scheduleProvider as? any CampusIdentifiable {
             return identifiable.cachedSessions
         }
         return cachedClassSessions
+    }
+    /// Schedule after "Not my class", parallel-class picks, hidden courses and manual classes.
+    public var activeClassSessions: [ClassSession] {
+        campusHub.effectiveSessions(rawClassSessions)
     }
     public var isScheduleSynced: Bool {
         if case .connected = scheduleProvider.connectionState {
@@ -251,7 +282,10 @@ public final class NotchViewModel {
         self.deadlineStore = deadlineStore ?? DeadlineStore()
         self.soundPlayer = soundPlayer ?? SoundEffectPlayer()
         self.socialCoordinator = socialCoordinator ?? SocialCoordinator()
+        self.peopleCoordinator = PeopleCoordinator(social: self.socialCoordinator)
+        self.focusSession = FocusSessionCoordinator(pomodoro: self.pomodoroTimer, tracker: self.socialCoordinator.studyTracker)
         self.unifiedSSOSyncService = unifiedSSOSyncService ?? UnifiedCampusSSOSyncService()
+        self.campusHub = CampusHubStore(campus: store.settings.campusProfile)
         self.idleEyeMicroAnimator = LumiIdleEyeMicroAnimator()
 
         let initialCampus = store.settings.campusProfile
@@ -274,9 +308,35 @@ public final class NotchViewModel {
         self.scheduleProvider = Self.makeScheduleProvider(for: initialCampus)
 
         bindMonitorEvents()
+        bindPeople()
         bindActiveLMSProvider()
         applySettingsToSubsystems(store.settings)
         syncIdleEyeMicroAnimator()
+    }
+
+    private func bindPeople() {
+        peopleCoordinator.settings = { [weak self] in self?.settings ?? LumiSettings() }
+        peopleCoordinator.playMessageSound = { [weak self] in
+            guard let self else { return }
+            self.peopleSounds.message(volume: self.settings.soundVolume)
+        }
+        peopleCoordinator.ringtone = { [weak self] on in
+            guard let self else { return }
+            on ? self.peopleSounds.startRinging(volume: self.settings.soundVolume) : self.peopleSounds.stopRinging()
+        }
+        peopleCoordinator.calls.onJoinSound = { [weak self] in self?.peopleSounds.joined() }
+        peopleCoordinator.calls.onLeaveSound = { [weak self] in self?.peopleSounds.left() }
+        if socialCoordinator.readReceiptsEnabled != settings.readReceipts {
+            let value = settings.readReceipts
+            Task { await socialCoordinator.setReadReceipts(value, sync: false) }
+        }
+        // Settings › Calls: saved CoreAudio UIDs → device names the WebRTC engine matches; unplugged → system default.
+        peopleCoordinator.calls.deviceIds = { [weak self] in
+            guard let self else { return (nil, nil) }
+            let mic = CallDeviceSelection.resolve(savedUID: self.settings.callMicId, in: AudioDeviceCatalog.devices(.input))
+            let speaker = CallDeviceSelection.resolve(savedUID: self.settings.callSpeakerId, in: AudioDeviceCatalog.devices(.output))
+            return (mic.engineLabel, speaker.engineLabel)
+        }
     }
 
     private static func makeScheduleProvider(for campus: CampusProfile) -> any ScheduleProvider {
@@ -330,6 +390,8 @@ public final class NotchViewModel {
         nowPlayingMonitor.stop()
         weatherMonitor.stop()
         stopActiveLMSBackgroundSync()
+        peopleCoordinator.shutdown()
+        peopleSounds.stopRinging()
         socialCoordinator.realtimeClient.disconnect()
         pomodoroTimer.stop()
         clipboardStore.stop()
@@ -347,8 +409,42 @@ public final class NotchViewModel {
     /// 2. Urgent deadline (-30m..+3h) if enabled
     /// 3. Active Playing Music / Live Synced Lyrics
     /// 4. Weather (if idle == .weather and snapshot available)
+    /// Countdown or Pomodoro holds the shared timer slot (running or paused).
+    public var isTimedSessionActive: Bool {
+        focusSession.hasTimedSession
+    }
+
+    /// Something is actively counting study time (mutes alerts while focusing).
+    public var isFocusing: Bool {
+        focusSession.countdown.isRunning || pomodoroTimer.isRunning || focusSession.stopwatch.isRunning
+    }
+
+    /// Ring fraction for the 16 pt header ring (remaining / total).
+    public var timedSessionFraction: Double {
+        focusSession.countdown.isActive ? focusSession.countdown.fractionRemaining : pomodoroTimer.fractionRemaining
+    }
+
+    /// Lumi pill text parts: `Focus · {time} left`, `Break · …`, `Paused · …`, `Timer · …`.
+    public var timedSessionStripParts: (phase: String, remaining: String) {
+        let isID = settings.language == .id
+        let countdown = focusSession.countdown
+        let paused = countdown.isActive ? countdown.isPaused : pomodoroTimer.isPaused
+        let time = countdown.isActive ? countdown.formattedRemaining : pomodoroTimer.formattedRemaining
+        let phase: String
+        if paused {
+            phase = isID ? "Dijeda" : "Paused"
+        } else if countdown.isActive {
+            phase = "Timer"
+        } else if pomodoroTimer.phase == .focus {
+            phase = isID ? "Fokus" : "Focus"
+        } else {
+            phase = isID ? "Istirahat" : "Break"
+        }
+        return (phase, isID ? "sisa \(time)" : "\(time) left")
+    }
+
     public var hasActiveLiveStrip: Bool {
-        if pomodoroTimer.isRunning { return true }
+        if isTimedSessionActive { return true }
         if settings.deadlineAlert {
             if isLMSConnected,
                LMSDeadlineAlertEvaluator.urgentStripDeadline(from: activeLMSDeadlines, now: currentMinuteDate) != nil {
@@ -375,10 +471,13 @@ public final class NotchViewModel {
     /// place, while lyric slides fire only when `trackKey` + line index changes.
     public var liveStripContent: LiveStripContent {
         var input = LiveStripInput()
-        input.timerRunning = pomodoroTimer.isRunning
-        input.timerPhaseName = pomodoroTimer.phase.rawValue
-        input.timerRemainingText = pomodoroTimer.isRunning ? pomodoroTimer.formattedRemaining : ""
-        if settings.deadlineAlert && !pomodoroTimer.isRunning {
+        input.timerRunning = isTimedSessionActive
+        if isTimedSessionActive {
+            let parts = timedSessionStripParts
+            input.timerPhaseName = parts.phase
+            input.timerRemainingText = parts.remaining
+        }
+        if settings.deadlineAlert && !isTimedSessionActive {
             if isLMSConnected,
                let urgentLMS = LMSDeadlineAlertEvaluator.urgentStripDeadline(from: activeLMSDeadlines, now: currentMinuteDate) {
                 input.urgentDeadlineTitle = urgentLMS.title
@@ -450,7 +549,7 @@ public final class NotchViewModel {
             mode: presentationMode,
             hasActiveLiveStrip: hasActiveLiveStrip,
             liveText: currentLiveText,
-            isTimerRunning: pomodoroTimer.isRunning,
+            isTimerRunning: isTimedSessionActive,
             hasLumi: settings.lumi,
             fittedContentHeight: fittedContentHeight,
             screenWidth: currentScreenWidth
@@ -464,7 +563,7 @@ public final class NotchViewModel {
             mode: .expanded,
             hasActiveLiveStrip: hasActiveLiveStrip,
             liveText: currentLiveText,
-            isTimerRunning: pomodoroTimer.isRunning,
+            isTimerRunning: isTimedSessionActive,
             hasLumi: settings.lumi,
             fittedContentHeight: fittedContentHeight,
             screenWidth: currentScreenWidth
@@ -494,14 +593,14 @@ public final class NotchViewModel {
     }
 
     public var effectiveEqualizerColor: Color {
-        if settings.eqColor == "art", let hue = nowPlayingMonitor.dominantHue {
-            let rgb = RGBColorComponents.fromHSL(hue: hue, saturation: 0.90, lightness: 0.70)
-            return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
-        }
-        if settings.eqColor == "accent" || settings.eqColor == "art" {
-            return effectiveAccentColor
-        }
-        let rgb = RGBColorComponents.fromHex(settings.eqColor)
+        // Custom > Album (artwork hue) > Accent (follows music when "Match accent to music" is on).
+        let rgb = EqualizerColorResolver.resolve(
+            eqColor: settings.eqColor,
+            accentHex: settings.accentHex,
+            accentFromMusic: settings.accentFromMusic,
+            isMusicPlaying: isMusicPlaying,
+            dominantHue: nowPlayingMonitor.dominantHue
+        )
         return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
     }
 
@@ -558,6 +657,64 @@ public final class NotchViewModel {
         }
         reconcileLyricsSyncPolicy()
     }
+
+    /// Study › `Groups >`: open People on its Groups sub-tab.
+    public func openSocialGroups() {
+        selectPage(.groups)
+    }
+
+    // MARK: - Settings › General › Setup guide (Batch 5E)
+
+    /// Active tour (nil = none). Rendered as an overlay by `ExpandedNotchView`, so it survives page changes.
+    public var setupTour: SetupTourProgress?
+
+    /// `Set up`: show the campus/account onboarding again (it marks itself complete when finished).
+    public func startAccountSetup() {
+        setupTour = nil
+        settings.hasCompletedCampusOnboarding = false
+        soundPlayer.play(.tap, settings: settings)
+    }
+
+    /// `Tour`: walk through the island; each step opens its page live (skipped if the user hid that page).
+    public func startTour() {
+        setupTour = SetupTourProgress()
+        showTourStepPage()
+    }
+
+    public func advanceTour() {
+        guard var tour = setupTour else { return }
+        if tour.isLast { endTour(); return }
+        tour.next()
+        setupTour = tour
+        showTourStepPage()
+    }
+
+    public func backTour() {
+        guard var tour = setupTour else { return }
+        tour.back()
+        setupTour = tour
+        showTourStepPage()
+    }
+
+    public func endTour() {
+        setupTour = nil
+        SetupTourRecord.markCompleted()
+        selectPage(.settings, playSound: false)
+    }
+
+    private func showTourStepPage() {
+        guard let page = setupTour?.step.page, settings.isPageVisible(page) || page == .settings else { return }
+        selectPage(page)
+    }
+
+    // MARK: - Settings › Chat privacy (Batch 5E)
+
+    /// Read receipts: one switch for Settings and Profile; also synced to the server privacy flags.
+    public func setReadReceipts(_ enabled: Bool) {
+        settings.readReceipts = enabled
+        Task { await socialCoordinator.setReadReceipts(enabled) }
+    }
+
 
     public func selectAcademicHub(subTab: AcademicHubSubTab? = nil, playSound: Bool = true) {
         if let subTab {
@@ -685,7 +842,8 @@ public final class NotchViewModel {
             campus: campus,
             uiFacultyMode: settings.uiFacultyMode,
             includeUIEmas3: campus == .ui && (settings.uiFacultyMode == .nonFasilkom || settings.uiEmas3Enabled),
-            includeITBTeams: campus == .itb && (itbLMSProvider?.isTeamsEnabled ?? false)
+            includeITBTeams: campus == .itb && (itbLMSProvider?.isTeamsEnabled ?? false),
+            includeSIBANGKU: CampusExamsGate.isSibangkuAvailable(campus: campus, uiFacultyMode: settings.uiFacultyMode)
         )
     }
 
@@ -716,6 +874,7 @@ public final class NotchViewModel {
             cachedClassSessions = identifiable.cachedSessions
         }
 
+        campusHub.ingest(report: report)
         handleLMSDeadlinesUpdated(activeLMSDeadlines, notifyUrgent: false)
 
         if let existingBriefing = activeBriefing {
@@ -754,7 +913,7 @@ public final class NotchViewModel {
         soundPlayer.play(.toggle, settings: settings)
 
         let msg = settings.keepOpen
-            ? (settings.language == .id ? "Disematkan terbuka" : "Pinned open")
+            ? (settings.language == .id ? "Disematkan" : "Pinned open")
             : (settings.language == .id ? "Sematan dilepas" : "Unpinned")
         pinToastMessage = msg
 
@@ -885,7 +1044,7 @@ public final class NotchViewModel {
 
     public func showAlert(_ kind: NotchAlertKind, duration: TimeInterval = 2.6, bypassFocusMute: Bool = false) {
         guard !isExpanded else { return }
-        if settings.focusMute && pomodoroTimer.isRunning && !bypassFocusMute {
+        if settings.focusMute && isFocusing && !bypassFocusMute {
             return
         }
         pendingAlertWorkItem?.cancel()
@@ -1114,8 +1273,10 @@ public final class NotchViewModel {
             return cached.string(from: date)
         }
         let fmt = DateFormatter()
-        fmt.locale = settings.language.locale
-        fmt.dateFormat = "EEE, d MMM"
+        // Lumi: Intl.DateTimeFormat(locale, {weekday:"short", day:"numeric", month:"short"}).
+        // `en` follows the system region (`Thu 17 Dec` UK/ID, `Thu, Dec 17` US); `id` → `Kam, 17 Des`.
+        fmt.locale = settings.language == .id ? Locale(identifier: "id_ID") : Locale(identifier: Locale.preferredLanguages.first ?? "en_GB")
+        fmt.setLocalizedDateFormatFromTemplate("EEEdMMM")
         cachedShortDateFormatter = fmt
         cachedShortDateFormatterLanguage = settings.language
         return fmt.string(from: date)
@@ -1170,27 +1331,30 @@ public final class NotchViewModel {
             self.showAlert(.nowPlaying(title: track.title, artist: track.artist), duration: 2.6)
         }
 
-        pomodoroTimer.onPhaseCompleted = { [weak self] phase in
+        pomodoroTimer.onPhaseCompleted = { [weak self] _ in
             guard let self else { return }
             self.soundPlayer.play(.done, settings: self.settings)
-            self.showAlert(.pomodoroDone(phase: phase), duration: 2.8, bypassFocusMute: true)
         }
 
-        pomodoroTimer.onStudyTransition = { [weak self] transition, phase in
-            guard let self, phase == .focus else { return }
-            let uid = self.socialCoordinator.currentUserId ?? "local"
-            switch transition {
-            case .start:
-                self.socialCoordinator.studyTracker.startSession(mode: .pomodoro, label: "Focus", userId: uid)
-            case .pause:
-                self.socialCoordinator.studyTracker.pauseSession(userId: uid)
-            case .resume:
-                self.socialCoordinator.studyTracker.resumeSession(userId: uid)
-            case .finish:
-                _ = self.socialCoordinator.studyTracker.finishSession(userId: uid)
-            }
-            // Friends see "studying" / "resting" / "here" live on study-<gid> presence.
-            self.socialCoordinator.publishStudyPresence()
+        // Timer/Pomodoro/Stopwatch → Study log; friends see studying / resting / here on study-<gid>.
+        focusSession.userIdProvider = { [weak self] in self?.socialCoordinator.currentUserId ?? "local" }
+        focusSession.onPresenceChanged = { [weak self] in
+            self?.socialCoordinator.publishStudyPresence()
+        }
+        socialCoordinator.presenceStateProvider = { [weak self] in
+            self?.focusSession.presenceState() ?? .here
+        }
+        focusSession.onNotice = { [weak self] notice in
+            guard let self else { return }
+            let isID = self.settings.language == .id
+            if case .timesUp = notice { self.soundPlayer.play(.done, settings: self.settings) }
+            if case .timerDone = notice { self.soundPlayer.play(.done, settings: self.settings) }
+            if case .studySessionDone = notice { self.soundPlayer.play(.done, settings: self.settings) }
+            self.showAlert(
+                .status(title: notice.title(isID: isID), subtitle: notice.subtitle(isID: isID)),
+                duration: 2.8,
+                bypassFocusMute: true
+            )
         }
 
         weatherMonitor.upcomingClassProvider = { [weak self] in
@@ -1198,7 +1362,7 @@ public final class NotchViewModel {
             let now = Date()
             let cal = Calendar.current
             let todayWeekday = cal.component(.weekday, from: now)
-            let candidates: [(String, Date)] = self.activeClassSessions
+            let candidates: [(String, Date)] = self.displayClassSessions
                 .filter { $0.weekday == todayWeekday }
                 .compactMap { session in
                     var comps = cal.dateComponents([.year, .month, .day], from: now)
@@ -1241,11 +1405,12 @@ public final class NotchViewModel {
         let newPomoConfig = s.pomodoro.toPomodoroConfig(soundEnabled: s.uiSounds)
         if pomodoroTimer.config != newPomoConfig {
             pomodoroTimer.config = newPomoConfig
-            if !pomodoroTimer.isRunning {
+            if !pomodoroTimer.isActive {
                 pomodoroTimer.reset()
             }
         }
 
+        campusHub.switchCampus(s.campusProfile)
         if lmsProvider.campus != s.campusProfile {
             stopActiveLMSBackgroundSync()
             switch s.campusProfile {
@@ -1292,7 +1457,28 @@ public final class NotchViewModel {
         itbLMSProvider?.stopBackgroundSync()
     }
 
+    /// Re-evaluates the mascot deadline state after a Campus customization (TA, hide, Remove from Due).
+    public func refreshCampusDerivedState() {
+        handleLMSDeadlinesUpdated(rawLMSDeadlines, notifyUrgent: false)
+    }
+
+    /// Token-mode Inbox/Grades/Forum refresh, only when the cache is stale (or forced by the user).
+    public func refreshCampusExtrasIfNeeded(force: Bool = false) async {
+        guard force || campusHub.isExtrasStale() else { return }
+        await campusHub.refreshExtrasViaTokens(
+            moodle: uiLMSProvider?.scele ?? moodleLMSProvider,
+            emas3: (uiLMSProvider?.isEmas3SupplementEnabled ?? false) || settings.uiFacultyMode == .nonFasilkom ? uiLMSProvider?.emas3 : nil
+        )
+        refreshCampusDerivedState()
+    }
+
     private func bindActiveLMSProvider() {
+        let ingestExtras: (CampusExtrasSource, String) -> Void = { [weak self] source, raw in
+            self?.campusHub.ingestExtrasPayload(source: source, raw: raw)
+            self?.refreshCampusDerivedState()
+        }
+        uiLMSProvider?.scele.onCampusExtrasPayload = ingestExtras
+        moodleLMSProvider?.onCampusExtrasPayload = ingestExtras
         if let ui = uiLMSProvider {
             ui.onDeadlinesUpdated = { [weak self] deadlines in
                 self?.handleLMSDeadlinesUpdated(deadlines)
@@ -1312,8 +1498,10 @@ public final class NotchViewModel {
     }
 
     private func handleLMSDeadlinesUpdated(_ deadlines: [AcademicDeadline], notifyUrgent: Bool = true) {
+        // TA courses, hidden courses and items removed from Due never drive the mascot.
+        let studentDeadlines = campusHub.customization.state.aliased(campusHub.studentDeadlines(deadlines))
         let evaluated = LMSDeadlineAlertEvaluator.primaryAlert(
-            from: deadlines,
+            from: studentDeadlines,
             now: currentMinuteDate,
             language: settings.language,
             isConnected: isLMSConnected

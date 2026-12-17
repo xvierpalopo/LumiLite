@@ -12,7 +12,8 @@ struct LumiSettingsTests {
         // Appearance
         #expect(s.theme == .dark)
         #expect(s.glassTint == .auto)
-        #expect(abs(s.glassOpacity - 0.80) < 0.001)
+        // 5E: Lumi's glassOpacity is derived from the single Liquid Glass transparency.
+        #expect(abs(s.glassOpacity - GlassTransparency.lumiOpacity(forTransparency: LumiSettings.defaultLiquidGlassTransparency)) < 0.001)
         #expect(abs(s.liquidGlassTransparency - LumiSettings.defaultLiquidGlassTransparency) < 0.001)
         #expect(abs(LumiSettings.defaultLiquidGlassTransparency - 0.68) < 0.001)
         #expect(s.glassColor == .none)

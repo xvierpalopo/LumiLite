@@ -10,6 +10,7 @@ public enum UnifiedSyncServiceStepID: String, Equatable, Hashable, Sendable {
     case sixSchedule = "itb-six"
     case edunexLMS = "itb-edunex"
     case teamsLMS = "itb-teams"
+    case sibangkuExams = "ui-sibangku"
 
     public var displayName: String {
         switch self {
@@ -21,6 +22,7 @@ public enum UnifiedSyncServiceStepID: String, Equatable, Hashable, Sendable {
         case .sixSchedule: return "SIX"
         case .edunexLMS: return "Edunex"
         case .teamsLMS: return "MS Teams"
+        case .sibangkuExams: return "SIBANGKU"
         }
     }
 }
@@ -30,17 +32,22 @@ public struct UnifiedCampusSyncOptions: Equatable, Sendable {
     public let uiFacultyMode: UIFacultyMode
     public let includeUIEmas3: Bool
     public let includeITBTeams: Bool
+    /// Reads SIBANGKU exam seats in the same SSO UI session. Only honoured for Fasilkom UI
+    /// (`CampusExamsGate`); ignored for every other profile.
+    public let includeSIBANGKU: Bool
 
     public init(
         campus: CampusProfile,
         uiFacultyMode: UIFacultyMode = .fasilkom,
         includeUIEmas3: Bool = false,
-        includeITBTeams: Bool = false
+        includeITBTeams: Bool = false,
+        includeSIBANGKU: Bool = false
     ) {
         self.campus = campus
         self.uiFacultyMode = uiFacultyMode
         self.includeUIEmas3 = includeUIEmas3
         self.includeITBTeams = includeITBTeams
+        self.includeSIBANGKU = includeSIBANGKU
     }
 }
 
@@ -78,6 +85,10 @@ public struct UnifiedCampusSyncReport: Equatable, Sendable {
     public let stepErrors: [UnifiedSyncServiceStepID: String]
     public let usedMoodleDOMFallback: Bool
     public let syncedAt: Date
+    /// Raw Inbox/Grades/Forum/TA bundles captured per Moodle LMS in this session.
+    public let campusExtrasPayloads: [CampusExtrasSource: String]
+    /// SIBANGKU seats read in this session (Fasilkom UI only).
+    public let sibangkuSnapshot: SibangkuSnapshot?
 
     public init(
         campus: CampusProfile,
@@ -86,8 +97,12 @@ public struct UnifiedCampusSyncReport: Equatable, Sendable {
         completedStepIDs: [UnifiedSyncServiceStepID] = [],
         stepErrors: [UnifiedSyncServiceStepID: String] = [:],
         usedMoodleDOMFallback: Bool = false,
-        syncedAt: Date = Date()
+        syncedAt: Date = Date(),
+        campusExtrasPayloads: [CampusExtrasSource: String] = [:],
+        sibangkuSnapshot: SibangkuSnapshot? = nil
     ) {
+        self.campusExtrasPayloads = campusExtrasPayloads
+        self.sibangkuSnapshot = sibangkuSnapshot
         self.campus = campus
         self.syncedSessions = syncedSessions
         self.syncedDeadlines = syncedDeadlines
@@ -188,6 +203,13 @@ public final class UnifiedCampusSSOSyncService {
                 steps.append(emasStep)
                 stepIDs.append(.emas3LMS)
                 allowedHosts.formUnion(MoodleDashboardAJAXSource.emas3UI.ssoAllowedHosts)
+            }
+
+            if options.includeSIBANGKU && CampusExamsGate.isSibangkuAvailable(campus: .ui, uiFacultyMode: options.uiFacultyMode) {
+                // Last step: a slow or empty SIBANGKU never holds up schedule or deadlines.
+                steps.append(SibangkuSync.makeSequenceStep(id: UnifiedSyncServiceStepID.sibangkuExams.rawValue))
+                stepIDs.append(.sibangkuExams)
+                allowedHosts.formUnion(SibangkuSync.allowedHosts)
             }
 
         case .nonFasilkom:
@@ -361,6 +383,8 @@ public final class UnifiedCampusSSOSyncService {
             var completedStepIDs: [UnifiedSyncServiceStepID] = []
             var stepErrors: [UnifiedSyncServiceStepID: String] = [:]
             var usedDOMFallback = false
+            var extrasPayloads: [CampusExtrasSource: String] = [:]
+            var sibangkuSnapshot: SibangkuSnapshot? = nil
 
             for stepID in plan.stepIDs {
                 guard let outcome = outcomesByID[stepID.rawValue] else {
@@ -386,6 +410,28 @@ public final class UnifiedCampusSSOSyncService {
                 }
 
                 switch stepID {
+                case .sceleLMS, .emas3LMS, .elokLMS:
+                    if let extras = result.interceptedPayloads[CampusExtrasParser.ajaxPayloadKey] {
+                        let source: CampusExtrasSource = stepID == .sceleLMS ? .scele : (stepID == .emas3LMS ? .emas3 : .elok)
+                        extrasPayloads[source] = extras
+                    }
+                default:
+                    break
+                }
+
+                switch stepID {
+                case .sibangkuExams:
+                    do {
+                        guard let raw = SibangkuSync.payload(from: result.interceptedPayloads),
+                              let data = raw.data(using: .utf8) else {
+                            throw EphemeralWebSyncError.missingExpectedData("SIBANGKU did not return exam seats.")
+                        }
+                        sibangkuSnapshot = try SibangkuParser.parse(json: data, checkedAt: now)
+                        completedStepIDs.append(stepID)
+                    } catch {
+                        stepErrors[stepID] = error.localizedDescription
+                    }
+
                 case .slcmSchedule:
                     do {
                         guard let schedulePayload = result.interceptedPayloads.first(where: {
@@ -661,7 +707,9 @@ public final class UnifiedCampusSSOSyncService {
                 completedStepIDs: completedStepIDs,
                 stepErrors: stepErrors,
                 usedMoodleDOMFallback: usedDOMFallback,
-                syncedAt: now
+                syncedAt: now,
+                campusExtrasPayloads: extrasPayloads,
+                sibangkuSnapshot: sibangkuSnapshot
             )
             lastReport = report
             if !stepErrors.isEmpty {

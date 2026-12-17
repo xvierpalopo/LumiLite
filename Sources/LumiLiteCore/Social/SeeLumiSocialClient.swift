@@ -3,7 +3,7 @@ import Foundation
 /// PostgREST client for SeeLumi (`https://api.seelumi.dev/rest/v1/*`) matching `lumi-social-spec.md` §3.
 public struct SeeLumiSocialClient: Sendable {
     public let config: SeeLumiAPIConfig
-    private let transport: any SocialHTTPTransport
+    let transport: any SocialHTTPTransport
 
     public init(
         config: SeeLumiAPIConfig = SeeLumiAPIConfig(),
@@ -611,7 +611,7 @@ public struct SeeLumiSocialClient: Sendable {
         return map
     }
 
-    private func buildURL(path: String, query: [URLQueryItem] = []) -> URL {
+    func buildURL(path: String, query: [URLQueryItem] = []) -> URL {
         let base = config.restURL.appendingPathComponent(path)
         guard !query.isEmpty, var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
             return base
@@ -620,7 +620,7 @@ public struct SeeLumiSocialClient: Sendable {
         return comps.url ?? base
     }
 
-    private func request(
+    func request(
         url: URL,
         method: String,
         body: Data? = nil,
@@ -658,7 +658,7 @@ public struct SeeLumiSocialClient: Sendable {
         return data
     }
 
-    private func decodeList<T: Decodable>(_ type: T.Type, from data: Data) -> [T] {
+    func decodeList<T: Decodable>(_ type: T.Type, from data: Data) -> [T] {
         guard !data.isEmpty else { return [] }
         let decoder = JSONDecoder()
         if let list = try? decoder.decode([T].self, from: data) {

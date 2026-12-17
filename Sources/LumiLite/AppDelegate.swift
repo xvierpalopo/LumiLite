@@ -8,6 +8,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
         viewModel.startMonitors()
+        FocusExtras.shared.attach(viewModel: viewModel)
 
         let controller = NotchWindowController(viewModel: viewModel)
         controller.show()

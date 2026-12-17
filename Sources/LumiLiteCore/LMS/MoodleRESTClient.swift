@@ -280,7 +280,7 @@ public struct MoodleRESTClient: Sendable {
 
     // MARK: - Transport Helpers
 
-    private func callWS(token: String, function: String, params: [(String, String)]) async throws -> Data {
+    func callWS(token: String, function: String, params: [(String, String)]) async throws -> Data {
         let endpoint = baseURL.appendingPathComponent("webservice/rest/server.php")
         var fields: [(String, String)] = [
             ("wstoken", token),

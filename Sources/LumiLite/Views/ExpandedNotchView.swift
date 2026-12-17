@@ -10,6 +10,7 @@ public struct ExpandedNotchView: View {
 
     @Namespace private var dockNamespace
     @State private var isDraggingTopBar = false
+    @State private var pinRipple = true
 
     private let onDragBegan: ((CGPoint) -> Void)?
     private let onDragChanged: ((CGPoint) -> Void)?
@@ -48,6 +49,18 @@ public struct ExpandedNotchView: View {
                     CampusOnboardingView(viewModel: viewModel, palette: palette)
                         .transition(.opacity)
                 } else {
+                    // People: persistent call / voice bar on every page while live (Batch 5D)
+                    CallStatusBar(people: viewModel.peopleCoordinator, palette: palette, isID: viewModel.settings.language == .id) {
+                        if let gid = viewModel.peopleCoordinator.calls.room.groupId {
+                            viewModel.selectPage(.groups)
+                            Task { await viewModel.peopleCoordinator.open(.group(gid)) }
+                        } else if let peer = viewModel.peopleCoordinator.calls.call.peer {
+                            viewModel.selectPage(.friends)
+                            Task { await viewModel.peopleCoordinator.open(.direct(peer)) }
+                        }
+                    }
+                    .padding(.horizontal, 18)
+
                     // Layer 2: Body Area (.xbody) with all 10 Tab Transitions
                     bodyArea
 
@@ -61,8 +74,13 @@ public struct ExpandedNotchView: View {
                 dropOverlay
                     .transition(.opacity)
             }
+
+            // Settings › Setup guide › Tour (Batch 5E): floats above whichever page the step opened.
+            SetupTourOverlay(viewModel: viewModel, palette: palette)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         }
         .animation(.easeInOut(duration: 0.16), value: viewModel.isFileDropOverlayVisible)
+        .animation(.easeInOut(duration: 0.16), value: viewModel.setupTour)
     }
 
     // MARK: - Layer 1: Top Bar (.xtop)
@@ -93,28 +111,22 @@ public struct ExpandedNotchView: View {
                         .background(Capsule().fill(palette.raised))
                     }
                     .buttonStyle(.plain)
-                    .help("Open Media Player")
+                    .help(nowPlayingTooltip)
                 }
 
-                if viewModel.pomodoroTimer.isRunning {
+                // Lumi `oN`: a bare 16 pt ring (stroke 2.5) while the timer/pomodoro runs, no digits.
+                if viewModel.isTimedSessionActive {
                     Button {
                         withAnimation(TabTransitions.animation(for: viewModel.settings.tabAnim)) {
                             viewModel.selectPage(.timer)
                         }
                     } label: {
-                        HStack(spacing: 4) {
-                            MiniTimerRing(progress: viewModel.pomodoroTimer.progress, accent: palette.legibleColor(palette.accent))
-                            Text(viewModel.pomodoroTimer.formattedRemaining)
-                                .font(.system(size: 11, weight: .semibold))
-                                .monospacedDigit()
-                                .foregroundStyle(palette.foreground)
-                        }
-                        .padding(.horizontal, 6)
-                        .frame(height: 22)
-                        .background(Capsule().fill(palette.raised))
+                        MiniTimerRing(progress: viewModel.timedSessionFraction, accent: palette.legibleColor(palette.accent))
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("Open Focus Timer")
+                    .help(viewModel.timedSessionStripParts.phase + " · " + viewModel.timedSessionStripParts.remaining)
                 }
 
                 Text(viewModel.formattedClock(viewModel.currentMinuteDate))
@@ -162,6 +174,13 @@ public struct ExpandedNotchView: View {
                 viewModel.resetPositionToNotch()
             }
         }
+    }
+
+    /// Lumi: `Now playing: {title} · {artist}`.
+    private var nowPlayingTooltip: String {
+        guard let track = viewModel.nowPlayingMonitor.state.track else { return "Now playing" }
+        let prefix = viewModel.settings.language == .id ? "Sedang diputar" : "Now playing"
+        return track.artist.isEmpty ? "\(prefix): \(track.title)" : "\(prefix): \(track.title) · \(track.artist)"
     }
 
     // MARK: - Layer 2: Body Area (.xbody)
@@ -240,25 +259,27 @@ public struct ExpandedNotchView: View {
         case .classes, .deadlines:
             AcademicHubView(viewModel: viewModel, palette: palette)
         case .todo:
-            TodoTabView(store: viewModel.todoStore, palette: palette, soundPlayer: viewModel.soundPlayer, settings: viewModel.settings)
+            TodoTabView(viewModel: viewModel, palette: palette)
         case .timer:
-            PomodoroTabView(timer: viewModel.pomodoroTimer, palette: palette, settingsStore: viewModel.settingsStore)
+            FocusTimerTabView(viewModel: viewModel, palette: palette)
         case .study:
-            StudyTabView(viewModel: viewModel, palette: palette)
+            StudyPageView(viewModel: viewModel, palette: palette)
         case .notes:
-            NotesTabView(store: viewModel.notesStore, palette: palette, soundPlayer: viewModel.soundPlayer, settings: viewModel.settings)
+            NotesTabView(viewModel: viewModel, palette: palette)
         case .clipboard:
             ClipboardTabView(viewModel: viewModel, palette: palette)
         case .deadlist:
             DeadlineListTabView(store: viewModel.deadlineStore, palette: palette)
         case .prompter:
-            PrompterTabView(store: viewModel.notesStore, palette: palette)
-        case .social:
-            SocialHubView(
-                coordinator: viewModel.socialCoordinator,
-                palette: palette,
-                language: viewModel.settings.language
-            )
+            PrompterTabView(viewModel: viewModel, palette: palette)
+        case .friends:
+            FriendsPageView(viewModel: viewModel, palette: palette)
+        case .groups:
+            GroupsPageView(viewModel: viewModel, palette: palette)
+        case .ranks:
+            RanksPageView(viewModel: viewModel, palette: palette)
+        case .profile:
+            ProfilePageView(viewModel: viewModel, palette: palette)
         case .shelf:
             FileShelfTabView(store: viewModel.fileShelfStore, palette: palette, soundPlayer: viewModel.soundPlayer, settings: viewModel.settings)
         case .apps:
@@ -277,6 +298,7 @@ public struct ExpandedNotchView: View {
         let activeGroup = viewModel.selectedPage.group
 
         return HStack(spacing: 6) {
+            ScrollViewReader { railProxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 2) {
                     ForEach(visibleGroups) { group in
@@ -323,11 +345,20 @@ public struct ExpandedNotchView: View {
                                                 viewModel.selectPage(page)
                                             }
                                         } label: {
-                                            Text(page.dockTitle(
-                                                language: viewModel.settings.language,
-                                                campus: viewModel.settings.campusProfile,
-                                                uiFacultyMode: viewModel.settings.uiFacultyMode
-                                            ))
+                                            HStack(spacing: 4) {
+                                                Text(page.dockTitle(
+                                                    language: viewModel.settings.language,
+                                                    campus: viewModel.settings.campusProfile,
+                                                    uiFacultyMode: viewModel.settings.uiFacultyMode
+                                                ))
+                                                // Lumi `rail-pg-count`.
+                                                if let count = pageBadgeCount(page), count > 0 {
+                                                    Text(count > 9 ? "9+" : "\(count)")
+                                                        .font(.system(size: 8.5, weight: .bold))
+                                                        .monospacedDigit()
+                                                        .foregroundStyle(isSelected ? palette.foreground : palette.text3)
+                                                }
+                                            }
                                                 .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
                                                 .foregroundStyle(isSelected ? palette.foreground : palette.text2)
                                                 .padding(.horizontal, 8)
@@ -341,6 +372,7 @@ public struct ExpandedNotchView: View {
                                                 }
                                         }
                                         .buttonStyle(.plain)
+                                        .id(page)
                                     }
                                 }
                                 .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .leading)))
@@ -349,6 +381,14 @@ public struct ExpandedNotchView: View {
                     }
                 }
                 .padding(3)
+            }
+            // Lumi keeps the active page in view (`rail` auto-scroll with margin).
+            .onAppear { railProxy.scrollTo(viewModel.selectedPage, anchor: .center) }
+            .onChange(of: viewModel.selectedPage) { _, page in
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.85)) {
+                    railProxy.scrollTo(page, anchor: .center)
+                }
+            }
             }
             .background(Capsule().fill(palette.raised))
             .overlay(Capsule().stroke(palette.rim, lineWidth: palette.isLight ? 0.65 : 0))
@@ -373,9 +413,20 @@ public struct ExpandedNotchView: View {
                         .transition(.opacity.combined(with: .offset(y: 4)))
                 }
 
+                // Lumi ripple when pinning on: one-shot ring, never a loop.
+                Circle()
+                    .stroke(palette.accent.opacity(pinRipple ? 0 : 0.55), lineWidth: 2)
+                    .frame(width: 34, height: 34)
+                    .scaleEffect(pinRipple ? 1.6 : 1)
+                    .allowsHitTesting(false)
+
                 Button {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.76)) {
                         viewModel.togglePinOpen()
+                    }
+                    if viewModel.settings.keepOpen {
+                        pinRipple = false
+                        withAnimation(.easeOut(duration: 0.55)) { pinRipple = true }
                     }
                 } label: {
                     let pinned = viewModel.settings.keepOpen
@@ -392,7 +443,8 @@ public struct ExpandedNotchView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .help(viewModel.settings.keepOpen ? "Unpin panel" : "Pin panel open")
+                .help(pinHelpText)
+                .accessibilityLabel(pinHelpText)
             }
         }
         .padding(.top, 4)
@@ -400,6 +452,28 @@ public struct ExpandedNotchView: View {
         .padding(.bottom, 12)
         .animation(.spring(response: 0.34, dampingFraction: 0.80), value: viewModel.selectedPage)
         .animation(.easeInOut(duration: 0.2), value: viewModel.pinToastMessage)
+    }
+
+    /// Lumi `zL` aria-label / tooltip.
+    private var pinHelpText: String {
+        let isID = viewModel.settings.language == .id
+        if viewModel.settings.keepOpen {
+            return isID ? "Lepas sematan: biarkan Island menutup sendiri" : "Unpin: let the island close by itself"
+        }
+        return isID ? "Biarkan Island tetap terbuka" : "Keep the island open"
+    }
+
+    private func pageBadgeCount(_ page: LumiPage) -> Int? {
+        switch page {
+        case .todo:
+            let count = viewModel.todoStore.incompleteCount
+            return count > 0 ? count : nil
+        case .shelf:
+            let count = viewModel.fileShelfStore.items.count
+            return count > 0 ? count : nil
+        default:
+            return nil
+        }
     }
 
     private func groupBadgeCount(_ group: NavGroup) -> Int? {

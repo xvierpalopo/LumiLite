@@ -146,6 +146,25 @@ public enum MoodleDashboardAJAXHelper {
             }
           }
 
+          \(MoodleCampusExtrasScript.makeCollectorJS())
+
+          // Inbox, grades, forum and TA roles ride along in the same signed-in page, then the
+          // deadline payload is posted last so the ephemeral WebView only closes once both are in.
+          function sendMainAfterExtras(mainBody) {
+            var sendMain = function() {
+              sendHTML();
+              postMessage('intercept', '\(escapedKey)', endpoint, mainBody);
+            };
+            try {
+              lumiCollectCampusExtras(sesskey, function(extras) {
+                postMessage('intercept', '\(CampusExtrasParser.ajaxPayloadKey)', 'lumi://moodle/campus-extras', extras);
+                sendMain();
+              });
+            } catch (_) {
+              sendMain();
+            }
+          }
+
           fetch(endpoint, {
             method: 'POST',
             credentials: 'same-origin',
@@ -156,12 +175,10 @@ public enum MoodleDashboardAJAXHelper {
             body: JSON.stringify(batchBody)
           }).then(function(response) {
             return response.text().then(function(txt) {
-              sendHTML();
-              postMessage('intercept', '\(escapedKey)', endpoint, txt || '[{"error":true}]');
+              sendMainAfterExtras(txt || '[{"error":true}]');
             });
           }).catch(function() {
-            sendHTML();
-            postMessage('intercept', '\(escapedKey)', endpoint, '[{"error":true}]');
+            sendMainAfterExtras('[{"error":true}]');
           });
         })();
         """

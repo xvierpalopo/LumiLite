@@ -81,6 +81,10 @@ open class MoodleLMSProvider: LMSProvider {
     public private(set) var activeAuthMode: MoodleSessionAuthMode? = nil
 
     public var onDeadlinesUpdated: (([AcademicDeadline]) -> Void)?
+    /// Raw Inbox/Grades/Forum/TA bundle captured by the dashboard script during an ephemeral SSO sync.
+    public var onCampusExtrasPayload: ((CampusExtrasSource, String) -> Void)?
+
+    public var campusExtrasSource: CampusExtrasSource { campus == .ugm ? .elok : .scele }
 
     private let client: MoodleRESTClient
     private let tokenStore: any LMSTokenStore
@@ -215,6 +219,9 @@ open class MoodleLMSProvider: LMSProvider {
             )
             let displayName = MoodleDashboardAJAXHelper.extractDisplayName(from: result.pageHTML)
             let label = displayName ?? (campus == .ugm ? "SSO UGM" : "SSO UI")
+            if let extras = result.interceptedPayloads[CampusExtrasParser.ajaxPayloadKey] {
+                onCampusExtrasPayload?(campusExtrasSource, extras)
+            }
             applyEphemeralSSOSync(
                 deadlines: parsed.deadlines,
                 accountLabel: label,
@@ -328,6 +335,27 @@ open class MoodleLMSProvider: LMSProvider {
             lastError = error.localizedDescription
             throw error
         }
+    }
+
+    /// Inbox, grades, forum posts and TA roles via the stored Moodle token (REST mode only).
+    /// Returns nil when there is no token (ephemeral SSO mode gets extras from the WebView bundle).
+    public func fetchCampusExtrasWithToken(since: Date?, now: Date = Date()) async -> CampusExtrasSnapshot? {
+        guard let stored = try? tokenStore.load(for: campus), !stored.token.isEmpty else { return nil }
+        let userID: Int
+        if let cached = stored.userId {
+            userID = cached
+        } else if let info = try? await client.fetchSiteInfo(token: stored.token) {
+            userID = info.userId
+        } else {
+            return nil
+        }
+        return await client.fetchCampusExtras(
+            token: stored.token,
+            userID: userID,
+            source: campusExtrasSource,
+            updatesSince: since,
+            now: now
+        )
     }
 
     public func syncIfConnected(force: Bool = false) async {

@@ -10,20 +10,9 @@ public struct AcademicHubView: View {
     let palette: ThemePalette
 
     @State private var initialSubTab: AcademicHubSubTab?
-    @State private var scheduleScope: ScheduleViewScope = .today
-    @State private var selectedWeekday: Int? = Calendar.current.component(.weekday, from: Date())
     @State private var showAdvancedTokenFallback: Bool = false
     @State private var manualTokenInput: String = ""
     @State private var manualTokenTarget: UILMSSource = .scele
-
-    private static let orderedWeekdays: [(id: Int, en: String, idLabel: String)] = [
-        (2, "Mon", "Sen"),
-        (3, "Tue", "Sel"),
-        (4, "Wed", "Rab"),
-        (5, "Thu", "Kam"),
-        (6, "Fri", "Jum"),
-        (7, "Sat", "Sab")
-    ]
 
     public init(
         viewModel: NotchViewModel,
@@ -54,12 +43,21 @@ public struct AcademicHubView: View {
                     .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(palette.dangerColor.opacity(0.12)))
             }
 
-            if hasAnyData {
-                switch viewModel.selectedAcademicSubTab {
-                case .schedule:
-                    scheduleContent(isID: isID)
-                case .tasks:
-                    tasksContent(isID: isID)
+            if hasAnyData || viewModel.campusHub.lastExtrasSyncedAt != nil || viewModel.campusHub.sibangku != nil {
+                subPageBar(isID: isID)
+                switch currentPage {
+                case .classes:
+                    CampusClassesPage(viewModel: viewModel, palette: palette)
+                case .due:
+                    CampusDuePage(viewModel: viewModel, palette: palette)
+                case .exams:
+                    CampusExamsPage(viewModel: viewModel, palette: palette)
+                case .inbox:
+                    CampusInboxPage(viewModel: viewModel, palette: palette)
+                case .grades:
+                    CampusGradesPage(viewModel: viewModel, palette: palette)
+                case .forum:
+                    CampusForumPage(viewModel: viewModel, palette: palette)
                 }
             } else {
                 unifiedConnectPanel(campus: campus, isID: isID)
@@ -69,8 +67,71 @@ public struct AcademicHubView: View {
         .onAppear {
             if let initialSubTab {
                 viewModel.selectedAcademicSubTab = initialSubTab
+                viewModel.campusHub.selectedPage = CampusSubPage(academicSubTab: initialSubTab)
                 self.initialSubTab = nil
             }
+            Task { await viewModel.refreshCampusExtrasIfNeeded() }
+        }
+        .onChange(of: viewModel.selectedAcademicSubTab) { _, tab in
+            // Dock/page shortcuts (Classes, Deadlines) still drive the legacy sub-tab value.
+            if CampusSubPage(academicSubTab: tab) != viewModel.campusHub.selectedPage,
+               viewModel.campusHub.selectedPage.academicSubTab != nil {
+                viewModel.campusHub.selectedPage = CampusSubPage(academicSubTab: tab)
+            }
+        }
+    }
+
+    private var visiblePages: [CampusSubPage] {
+        CampusSubPage.visiblePages(campus: viewModel.settings.campusProfile, uiFacultyMode: viewModel.settings.uiFacultyMode, hiddenPages: viewModel.settings.hiddenPages)
+    }
+
+    /// Falls back to Due when the stored page isn't offered for this campus (e.g. Exams after leaving Fasilkom).
+    private var currentPage: CampusSubPage {
+        let page = viewModel.campusHub.selectedPage
+        return visiblePages.contains(page) ? page : (visiblePages.contains(.due) ? .due : visiblePages.first ?? .due)
+    }
+
+    // MARK: - Sub-page bar (Classes · Due · Exams · Inbox · Grades · Forum)
+
+    private func subPageBar(isID: Bool) -> some View {
+        let now = viewModel.currentMinuteDate
+        let hub = viewModel.campusHub
+        let period = hub.examPeriod(now: now)?.kind
+        let unread = hub.inboxUnreadCount(now: now)
+        let dueCount = CampusDueSections.build(viewModel.activeLMSDeadlines, now: now).sections
+            .filter { $0.bucket == .overdue || $0.bucket == .today }
+            .reduce(0) { $0 + $1.items.count }
+        return HStack(spacing: 3) {
+            ForEach(visiblePages) { page in
+                let active = currentPage == page
+                Button {
+                    hub.selectedPage = page
+                    if let legacy = page.academicSubTab { viewModel.selectedAcademicSubTab = legacy }
+                    if page == .inbox || page == .grades || page == .forum {
+                        Task { await viewModel.refreshCampusExtrasIfNeeded() }
+                    }
+                } label: {
+                    HStack(spacing: 3) {
+                        Text(page.title(isID: isID, examPeriod: page == .exams ? period : nil))
+                            .font(.system(size: 10, weight: active ? .semibold : .medium))
+                        let badge = page == .inbox ? unread : (page == .due ? dueCount : 0)
+                        if badge > 0 {
+                            Text(badge > 99 ? "99+" : "\(badge)")
+                                .font(.system(size: 8.5, weight: .heavy))
+                                .foregroundStyle(active ? palette.accent : palette.onAccent)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(active ? palette.onAccent : (page == .due ? palette.dangerColor : palette.accent)))
+                        }
+                    }
+                    .foregroundStyle(active ? palette.onAccent : palette.text2)
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 3.5)
+                    .background(Capsule().fill(active ? palette.accent : palette.raised))
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer(minLength: 0)
         }
     }
 
@@ -135,20 +196,6 @@ public struct AcademicHubView: View {
                 .disabled(viewModel.unifiedSSOSyncService.isSyncing)
                 .help(isID ? "Sinkron ulang via SSO" : "Re-sync via SSO")
 
-                HStack(spacing: 3) {
-                    ForEach(AcademicHubSubTab.allCases) { tab in
-                        let active = viewModel.selectedAcademicSubTab == tab
-                        Button(tab.title(isID: isID)) {
-                            viewModel.selectedAcademicSubTab = tab
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 10, weight: active ? .semibold : .medium))
-                        .foregroundStyle(active ? palette.onAccent : palette.text2)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3.5)
-                        .background(Capsule().fill(active ? palette.accent : palette.raised))
-                    }
-                }
             }
         }
     }
@@ -345,289 +392,6 @@ public struct AcademicHubView: View {
         }
     }
 
-    // MARK: - Schedule Sub-Tab
-
-    private func scheduleContent(isID: Bool) -> some View {
-        let sessions = viewModel.activeClassSessions
-        let today = Calendar.current.component(.weekday, from: Date())
-        let displayState = WeeklyScheduleDisplayState(
-            scope: scheduleScope,
-            selectedWeekday: selectedWeekday,
-            todayWeekday: today,
-            sessions: sessions,
-            isSynced: viewModel.isScheduleSynced,
-            lastSyncedAt: viewModel.scheduleLastSyncedAt,
-            campusName: viewModel.settings.campusProfile.shortName,
-            providerName: viewModel.scheduleProviderName,
-            semesterLabel: viewModel.scheduleParseDiagnostics?.semesterLabel,
-            diagnostics: viewModel.scheduleParseDiagnostics
-        )
-        let filtered = displayState.filteredSessions
-
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 4) {
-                scopePill(
-                    label: isID ? "Hari Ini" : "Today",
-                    isSelected: scheduleScope == .today
-                ) {
-                    scheduleScope = .today
-                    selectedWeekday = today
-                }
-                scopePill(
-                    label: isID ? "Mingguan" : "Week",
-                    isSelected: scheduleScope == .week && selectedWeekday == nil
-                ) {
-                    scheduleScope = .week
-                    selectedWeekday = nil
-                }
-
-                Divider()
-                    .frame(height: 12)
-                    .overlay(palette.rim)
-                    .padding(.horizontal, 2)
-
-                ForEach(Self.orderedWeekdays, id: \.id) { day in
-                    dayChip(
-                        label: isID ? day.idLabel : day.en,
-                        isSelected: selectedWeekday == day.id,
-                        isToday: today == day.id
-                    ) {
-                        scheduleScope = .today
-                        selectedWeekday = day.id
-                    }
-                }
-                Spacer(minLength: 0)
-            }
-
-            scheduleSyncSummaryBar(state: displayState, isID: isID)
-
-            if filtered.isEmpty {
-                VStack(spacing: 5) {
-                    Spacer(minLength: 6)
-                    Image(systemName: viewModel.isScheduleSynced ? "checkmark.circle.fill" : "calendar.badge.clock")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundStyle(viewModel.isScheduleSynced ? palette.chargeColor : palette.text3)
-
-                    Text(sessions.isEmpty
-                         ? (viewModel.isScheduleSynced
-                            ? (isID ? "Tersinkronisasi (0 kelas di semester aktif)" : "Synced (0 classes in active semester)")
-                            : (isID ? "Jadwal belum tersinkron." : "Schedule not synced yet."))
-                         : (isID ? "Tidak ada kelas di hari ini." : "No classes on this day."))
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(palette.foreground)
-                        .multilineTextAlignment(.center)
-
-                    if sessions.isEmpty && viewModel.isScheduleSynced {
-                        Text(isID
-                             ? "Jadwal mingguan sudah terhubung penuh. Tidak ada mata kuliah aktif yang tercatat."
-                             : "Weekly schedule is fully synced. No active classes were found.")
-                            .font(.system(size: 10))
-                            .foregroundStyle(palette.text2)
-                            .multilineTextAlignment(.center)
-                    } else if !sessions.isEmpty && selectedWeekday != nil {
-                        Button(isID ? "Lihat Mingguan" : "View Full Week") {
-                            scheduleScope = .week
-                            selectedWeekday = nil
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(palette.legibleAccent)
-                    }
-
-                    if sessions.isEmpty,
-                       !viewModel.isScheduleSynced,
-                       let schedErr = viewModel.scheduleSyncError,
-                       viewModel.unifiedSSOSyncService.lastError == nil {
-                        Text(schedErr)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(palette.dangerColor)
-                            .multilineTextAlignment(.center)
-                            .lineLimit(2)
-                            .padding(.horizontal, 10)
-                    }
-                    Spacer(minLength: 6)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(spacing: 5) {
-                        ForEach(filtered) { session in
-                            HStack(alignment: .top, spacing: 8) {
-                                Text(session.formattedTimeRange)
-                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(palette.legibleAccent)
-                                    .frame(width: 82, alignment: .leading)
-
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(session.courseName)
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundStyle(palette.foreground)
-                                        .lineLimit(1)
-                                    if !session.location.isEmpty {
-                                        Text(session.location)
-                                            .font(.system(size: 10))
-                                            .foregroundStyle(palette.text2)
-                                            .lineLimit(1)
-                                    }
-                                }
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 6)
-                            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(palette.raised))
-                        }
-                    }
-                    .padding(.bottom, 10)
-                }
-            }
-        }
-    }
-
-    private func scheduleSyncSummaryBar(state: WeeklyScheduleDisplayState, isID: Bool) -> some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(state.isSynced ? palette.chargeColor : palette.text3)
-                .frame(width: 5.5, height: 5.5)
-
-            VStack(alignment: .leading, spacing: 1) {
-                Text(state.statusSummaryText(isID: isID))
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(palette.foreground)
-                    .lineLimit(1)
-
-                HStack(spacing: 4) {
-                    if let syncedAt = state.lastSyncedAt {
-                        Text(formattedScheduleSyncTime(syncedAt, isID: isID))
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(palette.text2)
-                    }
-                    if state.sessions.isEmpty, let diagText = state.diagnosticsSummaryText(isID: isID) {
-                        Text("· \(diagText)")
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(palette.text3)
-                    }
-                }
-                .lineLimit(1)
-            }
-
-            Spacer(minLength: 4)
-
-            Button {
-                triggerUnifiedSync()
-            } label: {
-                Text(isID ? "Sinkron" : "Sync Now")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(palette.onAccent)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3.5)
-                    .background(Capsule().fill(palette.accent))
-            }
-            .buttonStyle(.plain)
-            .disabled(viewModel.unifiedSSOSyncService.isSyncing)
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(palette.raised)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .stroke(palette.rim, lineWidth: 0.6)
-                )
-        )
-    }
-
-    private func scopePill(label: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(label)
-                .font(.system(size: 10, weight: isSelected ? .bold : .medium))
-                .foregroundStyle(isSelected ? palette.onAccent : palette.text2)
-                .padding(.horizontal, 7.5)
-                .padding(.vertical, 3)
-                .background(Capsule().fill(isSelected ? palette.accent : palette.raised))
-        }
-        .buttonStyle(.plain)
-    }
-
-    private func formattedScheduleSyncTime(_ date: Date, isID: Bool) -> String {
-        let fmt = DateFormatter()
-        fmt.dateStyle = .short
-        fmt.timeStyle = .short
-        let stamp = fmt.string(from: date)
-        return isID ? "Sync: \(stamp)" : "Synced: \(stamp)"
-    }
-
-    private func dayChip(label: String, isSelected: Bool, isToday: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(label)
-                .font(.system(size: 10, weight: isSelected ? .bold : .medium))
-                .foregroundStyle(isSelected ? palette.onAccent : (isToday ? palette.legibleAccent : palette.text2))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(Capsule().fill(isSelected ? palette.accent : palette.raised))
-        }
-        .buttonStyle(.plain)
-    }
-
-    // MARK: - Tasks Sub-Tab
-
-    private func tasksContent(isID: Bool) -> some View {
-        let deadlines = viewModel.activeLMSDeadlines
-
-        return VStack(alignment: .leading, spacing: 6) {
-            if deadlines.isEmpty {
-                VStack(spacing: 4) {
-                    Spacer(minLength: 8)
-                    Text(isID ? "Tidak ada tenggat aktif saat ini." : "No active deadlines right now.")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(palette.foreground)
-                    Spacer(minLength: 8)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView(.vertical, showsIndicators: false) {
-                    LazyVStack(spacing: 5) {
-                        ForEach(deadlines) { item in
-                            HStack(spacing: 8) {
-                                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                                    .fill(item.isSubmitted ? palette.chargeColor : palette.infoColor)
-                                    .frame(width: 3, height: 26)
-
-                                VStack(alignment: .leading, spacing: 1.5) {
-                                    Text(item.title)
-                                        .font(.system(size: 11.5, weight: .semibold))
-                                        .foregroundStyle(item.isSubmitted ? palette.text2 : palette.foreground)
-                                        .lineLimit(1)
-                                    Text(item.courseCode.isEmpty ? item.courseName : item.courseCode)
-                                        .font(.system(size: 10))
-                                        .foregroundStyle(palette.text3)
-                                        .lineLimit(1)
-                                }
-
-                                Spacer(minLength: 4)
-
-                                if let url = item.sourceURL {
-                                    Button {
-                                        NSWorkspace.shared.open(url)
-                                    } label: {
-                                        Image(systemName: "arrow.up.right.square")
-                                            .font(.system(size: 11.5))
-                                            .foregroundStyle(palette.text2)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 6)
-                            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(palette.raised))
-                        }
-                    }
-                    .padding(.bottom, 10)
-                }
-            }
-        }
-    }
-
     // MARK: - Actions
 
     private func currentSyncOptions(for campus: CampusProfile) -> UnifiedCampusSyncOptions {
@@ -635,7 +399,8 @@ public struct AcademicHubView: View {
             campus: campus,
             uiFacultyMode: viewModel.settings.uiFacultyMode,
             includeUIEmas3: viewModel.settings.uiEmas3Enabled,
-            includeITBTeams: viewModel.itbLMSProvider?.isTeamsEnabled ?? false
+            includeITBTeams: viewModel.itbLMSProvider?.isTeamsEnabled ?? false,
+            includeSIBANGKU: CampusExamsGate.isSibangkuAvailable(campus: campus, uiFacultyMode: viewModel.settings.uiFacultyMode)
         )
     }
 

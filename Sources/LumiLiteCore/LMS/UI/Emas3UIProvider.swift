@@ -564,6 +564,20 @@ public final class Emas3UIProvider: LMSProvider {
         _ = try await fetchDeadlinesWithToken(creds)
     }
 
+    /// Inbox, grades, forum posts and TA roles via the stored EMAS 3 token (REST mode only).
+    public func fetchCampusExtrasWithToken(since: Date?, now: Date = Date()) async -> CampusExtrasSnapshot? {
+        guard let stored = loadStoredCredentials(), !stored.token.isEmpty else { return nil }
+        let userID: Int
+        if let cached = stored.userId {
+            userID = cached
+        } else if let info = try? await client.fetchSiteInfo(token: stored.token) {
+            userID = info.userId
+        } else {
+            return nil
+        }
+        return await client.fetchCampusExtras(token: stored.token, userID: userID, source: .emas3, updatesSince: since, now: now)
+    }
+
     private func fetchDeadlinesWithToken(_ stored: LMSStoredCredentials) async throws -> [AcademicDeadline] {
         isSyncing = true
         lastError = nil

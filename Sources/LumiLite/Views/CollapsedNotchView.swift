@@ -110,7 +110,7 @@ public struct CollapsedNotchView: View {
 
     private var sideDockedIdleView: some View {
         let showEyes = viewModel.settings.lumi
-        let showTimer = viewModel.pomodoroTimer.isRunning
+        let showTimer = viewModel.isTimedSessionActive
         let showEq = !showTimer && viewModel.isMusicPlaying && viewModel.settings.idleBars
         let showClock = !showTimer && !showEq && (!viewModel.settings.lumi || viewModel.settings.lumiClock)
         let hasSecondary = showTimer || showEq || showClock
@@ -141,7 +141,7 @@ public struct CollapsedNotchView: View {
             }
 
             if showTimer {
-                MiniTimerRing(progress: viewModel.pomodoroTimer.progress, accent: palette.legibleColor(palette.accent))
+                MiniTimerRing(progress: 1 - viewModel.timedSessionFraction, accent: palette.legibleColor(palette.accent))
                     .frame(maxWidth: .infinity, alignment: .center)
             } else if showEq {
                 EqualizerView(
@@ -265,7 +265,7 @@ public struct CollapsedNotchView: View {
                 }
                 .frame(width: 22, height: 22)
             }
-        } else if viewModel.pomodoroTimer.isRunning {
+        } else if viewModel.isTimedSessionActive {
             Image(systemName: "timer")
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(palette.legibleColor(palette.accent))
@@ -294,8 +294,8 @@ public struct CollapsedNotchView: View {
 
     private var liveTrailZone: some View {
         HStack(spacing: 6) {
-            if viewModel.pomodoroTimer.isRunning {
-                MiniTimerRing(progress: viewModel.pomodoroTimer.progress, accent: palette.legibleColor(palette.accent))
+            if viewModel.isTimedSessionActive {
+                MiniTimerRing(progress: 1 - viewModel.timedSessionFraction, accent: palette.legibleColor(palette.accent))
             }
             if viewModel.isMusicPlaying && viewModel.settings.idleBars {
                 EqualizerView(
@@ -308,7 +308,7 @@ public struct CollapsedNotchView: View {
     }
 
     private var isUrgentDeadlineActive: Bool {
-        guard !viewModel.pomodoroTimer.isRunning, viewModel.settings.deadlineAlert else { return false }
+        guard !viewModel.isTimedSessionActive, viewModel.settings.deadlineAlert else { return false }
         if viewModel.isLMSConnected,
            LMSDeadlineAlertEvaluator.urgentStripDeadline(from: viewModel.activeLMSDeadlines, now: viewModel.currentMinuteDate) != nil {
             return true
