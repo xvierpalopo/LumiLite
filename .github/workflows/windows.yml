@@ -53,8 +53,8 @@ jobs:
           if-no-files-found: ignore
 
   installer:
-    # Same artifact as release.yml: self-contained win-x64 publish (EnableMsixTooling=true and
-    # WindowsAppSDKSelfContained=true), pre-flight checks, then offline 1-click Inno Setup via iscc.
+    # Same artifact as release.yml: self-contained win-x64 publish (WindowsAppSDKSelfContained=true),
+    # pre-flight checks, then offline 1-click Inno Setup via iscc.
     name: Installer (win-x64, self-contained)
     runs-on: windows-latest
     needs: core-tests

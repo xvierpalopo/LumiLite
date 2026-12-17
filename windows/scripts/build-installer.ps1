@@ -72,12 +72,21 @@ if (-not $SkipTests) {
 if (Test-Path $publishDir) { Remove-Item $publishDir -Recurse -Force }
 Invoke-Checked 'dotnet publish' {
     dotnet publish $appProj --configuration Release -r win-x64 -p:Platform=x64 `
-        --self-contained true -p:EnableMsixTooling=true -p:WindowsAppSDKSelfContained=true `
+        --self-contained true -p:WindowsAppSDKSelfContained=true `
         -p:PublishSingleFile=false -p:PublishTrimmed=false `
         -p:Version=$Version -p:InformationalVersion=$InformationalVersion -o $publishDir
 }
 foreach ($required in 'LumiLite.exe', 'LumiLite.dll', 'resources.pri', 'Microsoft.WindowsAppRuntime.dll', 'Assets\AppIcon.ico') {
-    if (-not (Test-Path (Join-Path $publishDir $required))) { throw "Publish output is missing $required." }
+    if (-not (Test-Path (Join-Path $publishDir $required))) {
+        if ($required -like '*.pri') {
+            $pubPri = @(Get-ChildItem -Path $publishDir -Recurse -Filter '*.pri' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+            $binDir = Join-Path $windowsDir 'LumiLite.App\bin'
+            $binPri = @(Get-ChildItem -Path $binDir -Recurse -Filter '*.pri' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+            Write-Host ("PRI files in {0}: {1}" -f $publishDir, ($(if ($pubPri.Count) { $pubPri -join ', ' } else { '(none)' })))
+            Write-Host ("PRI files in {0}: {1}" -f $binDir, ($(if ($binPri.Count) { $binPri -join ', ' } else { '(none)' })))
+        }
+        throw "Publish output is missing $required."
+    }
 }
 $payload = (Get-ChildItem $publishDir -Recurse -File | Measure-Object Length -Sum).Sum
 Write-Host ("Publish payload (self-contained): {0:N1} MB in {1}" -f ($payload / 1MB), $publishDir)
