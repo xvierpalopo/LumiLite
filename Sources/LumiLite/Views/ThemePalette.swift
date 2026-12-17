@@ -238,7 +238,7 @@ public struct NotchSurfaceBackground: View {
             liquidGlassTransparency: settings.liquidGlassTransparency,
             glassShine: settings.glassShine,
             hasCustomTint: tintColor != nil,
-            isNativeGlassAvailable: false,
+            isNativeGlassAvailable: LiquidGlassBackdropView.isNativeLiquidGlassAvailable,
             isExpanded: isExpanded
         )
 
@@ -366,7 +366,7 @@ public struct LiquidGlassRimOverlay: View {
             liquidGlassTransparency: transparency,
             glassShine: shine,
             hasCustomTint: false,
-            isNativeGlassAvailable: true,
+            isNativeGlassAvailable: LiquidGlassBackdropView.isNativeLiquidGlassAvailable,
             isExpanded: isExpanded
         )
 

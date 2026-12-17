@@ -36,6 +36,16 @@ public final class SocialCoordinator {
     public private(set) var profileError: String?
     /// Live `study-<gid>` presence keyed by user id (friends and group members).
     public private(set) var studyPresences: [String: FriendPresence] = [:]
+    /// Latest debounced `"{name} started studying"` notification (for Gelombang 2 NotchViewModel wiring).
+    public private(set) var lastStudyStartNotification: String?
+    /// Fires when a friend/group member starts studying (1.5s debounce, 30m per-person cooldown).
+    @ObservationIgnored public var onFriendStartedStudying: ((_ userId: String, _ message: String) -> Void)?
+    /// Optional profile-name resolver (wired by PeopleCoordinator to include group-only members).
+    @ObservationIgnored public var resolveDisplayName: ((String) -> String?)?
+    public nonisolated static let studyStartDebounce: TimeInterval = 1.5
+    public nonisolated static let studyStartCooldown: TimeInterval = 1800
+    @ObservationIgnored public var studyStartDebounceInterval: TimeInterval = SocialCoordinator.studyStartDebounce
+    @ObservationIgnored public var studyStartCooldownInterval: TimeInterval = SocialCoordinator.studyStartCooldown
 
     public enum ProfileStatus: Equatable, Sendable {
         case unknown
@@ -43,14 +53,32 @@ public final class SocialCoordinator {
         case ready
     }
 
+    /// `.immediate` reads the stored session inside `init` (tests, in-memory stores).
+    /// `.background` reads it off the main thread after launch so a Keychain prompt never blocks the UI.
+    public enum SessionRestoreMode: Sendable {
+        case immediate
+        case background
+    }
+
+    /// Pending launch-time session read (`.background` mode); nil once done.
+    private var sessionRestoreTask: Task<Void, Never>?
     private var googleSignInTask: Task<Void, Never>?
     private var realtimeRefreshTask: Task<Void, Never>?
+    private var inFlightRefreshAllTask: Task<Void, Never>?
+    /// Monotonic session epoch: guards background restore, bootstrap, and refresh against overwriting newer sign-in/sign-out.
+    private var sessionGeneration: UInt64 = 0
+    /// Monotonic leaderboard request id so slower responses never overwrite newer filter selections.
+    private var leaderboardRequestGeneration: UInt64 = 0
+    private var studyStartDebounceTasks: [String: Task<Void, Never>] = [:]
+    private var studyStartCooldownByUser: [String: Date] = [:]
+    private var hasReceivedInitialPresence: Bool = false
 
     public init(
-        authClient: SeeLumiAuthClient = SeeLumiAuthClient(),
+        authClient: SeeLumiAuthClient = SeeLumiAuthClient(sessionStore: GatedSocialSessionStore()),
         socialClient: SeeLumiSocialClient = SeeLumiSocialClient(),
         realtimeClient: SeeLumiRealtimeClient? = nil,
-        studyTracker: LocalStudyTrackerStore? = nil
+        studyTracker: LocalStudyTrackerStore? = nil,
+        sessionRestore: SessionRestoreMode = .immediate
     ) {
         self.authClient = authClient
         self.socialClient = socialClient
@@ -58,7 +86,10 @@ public final class SocialCoordinator {
         self.studyTracker = studyTracker ?? LocalStudyTrackerStore()
 
         wireCallbacks()
-        restoreSessionIfAvailable()
+        switch sessionRestore {
+        case .immediate: restoreSessionIfAvailable()
+        case .background: restoreSessionInBackground()
+        }
     }
 
     public var currentUserId: String? {
@@ -129,10 +160,23 @@ public final class SocialCoordinator {
     }
 
     public func connectRealtimeIfSignedIn() {
+        if let pending = sessionRestoreTask {
+            Task { [weak self] in
+                await pending.value
+                guard let self, self.isSignedIn else { return }
+                await self.bootstrapSignedInSession()
+            }
+            return
+        }
         guard isSignedIn else { return }
         Task { [weak self] in
             await self?.bootstrapSignedInSession()
         }
+    }
+
+    /// Waits for the launch-time session read (no-op in `.immediate` mode).
+    public func waitForSessionRestore() async {
+        await sessionRestoreTask?.value
     }
 
     public func clearNotice() {
@@ -154,6 +198,7 @@ public final class SocialCoordinator {
         } catch let err as SocialError {
             handleSocialError(err)
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -175,6 +220,7 @@ public final class SocialCoordinator {
         } catch let err as SocialError {
             handleSocialError(err)
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -221,6 +267,7 @@ public final class SocialCoordinator {
                 handleSocialError(err)
             }
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -266,6 +313,7 @@ public final class SocialCoordinator {
             profileError = Self.profileSaveMessage(for: err)
             return false
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled { return false }
             profileError = error.localizedDescription
             return false
         }
@@ -325,6 +373,11 @@ public final class SocialCoordinator {
     }
 
     public func continueLocalOnly(reason: String = "Local Study Tracking Only mode active.") {
+        sessionGeneration &+= 1
+        sessionRestoreTask?.cancel()
+        sessionRestoreTask = nil
+        inFlightRefreshAllTask?.cancel()
+        inFlightRefreshAllTask = nil
         realtimeClient.disconnect()
         accountMode = .localStudyOnly(reason: reason)
         statusMessage = reason
@@ -335,9 +388,15 @@ public final class SocialCoordinator {
         isBusy = true
         defer { isBusy = false }
 
+        sessionGeneration &+= 1
+        sessionRestoreTask?.cancel()
+        sessionRestoreTask = nil
         cancelGoogleSignIn()
         realtimeRefreshTask?.cancel()
         realtimeRefreshTask = nil
+        inFlightRefreshAllTask?.cancel()
+        inFlightRefreshAllTask = nil
+        cancelStudyStartNotifications()
         realtimeClient.updateStudyPresence(nil)
         realtimeClient.disconnect()
         let client = socialClient
@@ -355,6 +414,7 @@ public final class SocialCoordinator {
         leaderboard = []
         directMessages = [:]
         searchResults = []
+        lastStudyStartNotification = nil
         errorMessage = nil
         statusMessage = nil
     }
@@ -390,6 +450,7 @@ public final class SocialCoordinator {
         } catch let err as SocialError {
             handleSocialError(err)
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -403,6 +464,7 @@ public final class SocialCoordinator {
         } catch let err as SocialError {
             handleSocialError(err)
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -411,8 +473,28 @@ public final class SocialCoordinator {
 
     // MARK: - Social Data Refresh, Friends, Groups & Chat
 
+    /// Coalesced coordinator-owned refresh: detached from view `.task` cancellation so switching
+    /// tabs never aborts an in-flight token refresh or triggers false offline errors.
     public func refreshAll() async {
         guard isSignedIn else { return }
+        if let existing = inFlightRefreshAllTask {
+            await existing.value
+            return
+        }
+        let gen = sessionGeneration
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performRefreshAll(expectedGeneration: gen)
+        }
+        inFlightRefreshAllTask = task
+        await task.value
+        if inFlightRefreshAllTask == task {
+            inFlightRefreshAllTask = nil
+        }
+    }
+
+    private func performRefreshAll(expectedGeneration gen: UInt64) async {
+        guard isSignedIn, gen == sessionGeneration else { return }
         isBusy = true
         errorMessage = nil
         defer { isBusy = false }
@@ -426,13 +508,16 @@ public final class SocialCoordinator {
                 // Only a definite answer moves the gate: a failed fetch keeps the previous status.
                 let fetchedProfile: SocialProfile??
                 do { fetchedProfile = .some(try await profileTask) } catch { fetchedProfile = .none }
+                guard gen == self.sessionGeneration, self.isSignedIn else { return }
                 if case .some(let prof) = fetchedProfile {
                     self.currentProfile = prof
                     self.profileStatus = (prof?.username.isEmpty ?? true) ? .missing : .ready
                 }
                 let fetchedFriends = try await friendsTask
+                guard gen == self.sessionGeneration, self.isSignedIn else { return }
                 self.friends = mergePresences(into: fetchedFriends, presences: realtimeClient.friendPresences, userId: session.userId)
                 if let fetchedGroups = try? await groupsTask {
+                    guard gen == self.sessionGeneration, self.isSignedIn else { return }
                     self.groups = fetchedGroups
                     for group in fetchedGroups {
                         realtimeClient.joinStudyGroup(group.id)
@@ -441,9 +526,15 @@ public final class SocialCoordinator {
 
                 await refreshLeaderboard(window: selectedLeaderboardWindow, groupId: selectedLeaderboardGroupId)
             }
+            if gen == sessionGeneration && isSignedIn {
+                errorMessage = nil
+            }
         } catch let err as SocialError {
+            guard gen == sessionGeneration else { return }
             handleSocialError(err)
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled { return }
+            guard gen == sessionGeneration else { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -458,10 +549,13 @@ public final class SocialCoordinator {
         do {
             let session = try await authClient.validSession()
             let results = try await socialClient.searchProfiles(query: cleaned, accessToken: session.accessToken)
+            guard !Task.isCancelled else { return }
             searchResults = results.filter { $0.id != session.userId }
+            errorMessage = nil
         } catch let err as SocialError {
             handleSocialError(err)
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -485,9 +579,11 @@ public final class SocialCoordinator {
             }
             searchResults.removeAll { $0.id == targetUserId }
             statusMessage = "Friend request sent."
+            errorMessage = nil
         } catch let err as SocialError {
             handleSocialError(err)
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -505,9 +601,11 @@ public final class SocialCoordinator {
             }
             friends.removeAll { $0.peerId(for: uid) == peerId }
             directMessages.removeValue(forKey: peerId)
+            errorMessage = nil
         } catch let err as SocialError {
             handleSocialError(err)
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -520,9 +618,11 @@ public final class SocialCoordinator {
             if let idx = friends.firstIndex(where: { $0.id == friendshipId }) {
                 friends[idx].status = .accepted
             }
+            errorMessage = nil
         } catch let err as SocialError {
             handleSocialError(err)
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -536,10 +636,13 @@ public final class SocialCoordinator {
                 peerId: peerId,
                 accessToken: session.accessToken
             )
+            guard !Task.isCancelled else { return }
             directMessages[peerId] = msgs
+            errorMessage = nil
         } catch let err as SocialError {
             handleSocialError(err)
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -556,9 +659,11 @@ public final class SocialCoordinator {
                 accessToken: session.accessToken
             )
             directMessages[peerId, default: []].append(sent)
+            errorMessage = nil
         } catch let err as SocialError {
             handleSocialError(err)
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -573,9 +678,11 @@ public final class SocialCoordinator {
             } else {
                 groups = try await socialClient.fetchGroups(userId: session.userId, accessToken: session.accessToken)
             }
+            errorMessage = nil
         } catch let err as SocialError {
             handleSocialError(err)
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -586,9 +693,11 @@ public final class SocialCoordinator {
             let session = try await authClient.validSession()
             try await socialClient.joinGroup(inviteCode: inviteCode, accessToken: session.accessToken)
             groups = try await socialClient.fetchGroups(userId: session.userId, accessToken: session.accessToken)
+            errorMessage = nil
         } catch let err as SocialError {
             handleSocialError(err)
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -598,8 +707,16 @@ public final class SocialCoordinator {
         selectedLeaderboardGroupId = groupId
 
         guard isSignedIn else { return }
+        leaderboardRequestGeneration &+= 1
+        let reqGen = leaderboardRequestGeneration
+        let sessGen = sessionGeneration
+        let requestedWindow = selectedLeaderboardWindow
+        let requestedGroupId = selectedLeaderboardGroupId
+
         do {
             let session = try await authClient.validSession()
+            guard !Task.isCancelled, reqGen == leaderboardRequestGeneration, sessGen == sessionGeneration, isSignedIn else { return }
+
             var profilesById: [String: SocialProfile] = [:]
             if let currentProfile {
                 profilesById[session.userId] = currentProfile
@@ -611,30 +728,49 @@ public final class SocialCoordinator {
                 )
             }
 
+            let acceptedFriends = friends.filter { $0.status == .accepted }
+            for friend in acceptedFriends {
+                let pid = friend.peerId(for: session.userId)
+                if let prof = friend.peerProfile {
+                    profilesById[pid] = prof
+                }
+            }
+
             let participantIds: [String]
-            if let groupId, let group = groups.first(where: { $0.id == groupId }) {
+            if let requestedGroupId, let group = groups.first(where: { $0.id == requestedGroupId && !$0.pendingInvite }) {
                 participantIds = Array(Set(group.memberIds + [session.userId]))
             } else {
-                let acceptedFriends = friends.filter { $0.status == .accepted }
-                for friend in acceptedFriends {
-                    let pid = friend.peerId(for: session.userId)
-                    if let prof = friend.peerProfile {
-                        profilesById[pid] = prof
-                    }
+                if requestedGroupId != nil {
+                    selectedLeaderboardGroupId = nil
                 }
                 participantIds = Array(Set(acceptedFriends.map { $0.peerId(for: session.userId) } + [session.userId]))
             }
 
-            leaderboard = try await socialClient.fetchLeaderboard(
-                window: selectedLeaderboardWindow,
+            let missingProfileIds = participantIds.filter { profilesById[$0] == nil }
+            if !missingProfileIds.isEmpty,
+               let fetchedProfiles = try? await socialClient.fetchProfiles(ids: missingProfileIds, accessToken: session.accessToken) {
+                for (id, profile) in fetchedProfiles {
+                    profilesById[id] = profile
+                }
+            }
+
+            guard !Task.isCancelled, reqGen == leaderboardRequestGeneration, sessGen == sessionGeneration, isSignedIn else { return }
+            let computed = try await socialClient.fetchLeaderboard(
+                window: requestedWindow,
                 userIds: participantIds,
                 profiles: profilesById,
                 currentUserId: session.userId,
                 accessToken: session.accessToken
             )
+            guard !Task.isCancelled, reqGen == leaderboardRequestGeneration, sessGen == sessionGeneration, isSignedIn else { return }
+            leaderboard = computed
+            errorMessage = nil
         } catch let err as SocialError {
+            guard !Task.isCancelled, reqGen == leaderboardRequestGeneration, sessGen == sessionGeneration else { return }
             handleSocialError(err)
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled { return }
+            guard reqGen == leaderboardRequestGeneration, sessGen == sessionGeneration else { return }
             errorMessage = error.localizedDescription
         }
     }
@@ -647,7 +783,20 @@ public final class SocialCoordinator {
 
         auth.onSessionRefreshed = { [weak self] refreshed in
             Task { @MainActor [weak self] in
-                self?.realtimeClient.updateAccessToken(refreshed)
+                guard let self, self.isSignedIn, self.currentUserId == refreshed.userId else { return }
+                self.realtimeClient.updateAccessToken(refreshed)
+            }
+        }
+
+        realtimeClient.onTokenRefreshNeeded = { [weak self] in
+            guard let self, self.isSignedIn else { return nil }
+            let gen = self.sessionGeneration
+            do {
+                let refreshed = try await auth.refreshSession()
+                guard gen == self.sessionGeneration, self.isSignedIn else { return nil }
+                return refreshed
+            } catch {
+                return nil
             }
         }
 
@@ -668,7 +817,9 @@ public final class SocialCoordinator {
 
         realtimeClient.onPresenceUpdated = { [weak self] presences in
             guard let self else { return }
+            let previous = self.studyPresences
             self.studyPresences = presences
+            self.evaluateStudyStartNotifications(previous: previous, current: presences)
             guard let uid = self.currentUserId else { return }
             self.friends = self.mergePresences(into: self.friends, presences: presences, userId: uid)
         }
@@ -720,6 +871,76 @@ public final class SocialCoordinator {
         }
     }
 
+    private func cancelStudyStartNotifications() {
+        for task in studyStartDebounceTasks.values {
+            task.cancel()
+        }
+        studyStartDebounceTasks.removeAll()
+        studyStartCooldownByUser.removeAll()
+        hasReceivedInitialPresence = false
+    }
+
+    private func evaluateStudyStartNotifications(
+        previous: [String: FriendPresence],
+        current: [String: FriendPresence]
+    ) {
+        let me = currentUserId
+        if !hasReceivedInitialPresence {
+            hasReceivedInitialPresence = true
+            return
+        }
+        for (uid, presence) in current {
+            guard uid != me else { continue }
+            let wasStudying = previous[uid]?.state.lowercased() == "studying"
+            let isStudying = presence.state.lowercased() == "studying"
+            if isStudying && !wasStudying {
+                scheduleStudyStartNotification(for: uid)
+            } else if !isStudying {
+                studyStartDebounceTasks.removeValue(forKey: uid)?.cancel()
+            }
+        }
+        for uid in previous.keys where current[uid] == nil {
+            studyStartDebounceTasks.removeValue(forKey: uid)?.cancel()
+        }
+    }
+
+    private func scheduleStudyStartNotification(for userId: String) {
+        studyStartDebounceTasks[userId]?.cancel()
+        let debounce = studyStartDebounceInterval
+        let cooldown = studyStartCooldownInterval
+        let gen = sessionGeneration
+        studyStartDebounceTasks[userId] = Task { @MainActor [weak self] in
+            let nanos = UInt64(max(0, debounce) * 1_000_000_000)
+            if nanos > 0 {
+                try? await Task.sleep(nanoseconds: nanos)
+            }
+            guard !Task.isCancelled, let self, gen == self.sessionGeneration, self.isSignedIn else { return }
+            self.studyStartDebounceTasks.removeValue(forKey: userId)
+            guard self.studyPresences[userId]?.state.lowercased() == "studying" else { return }
+            let now = Date()
+            if let last = self.studyStartCooldownByUser[userId], now.timeIntervalSince(last) < cooldown {
+                return
+            }
+            self.studyStartCooldownByUser[userId] = now
+            let name = self.displayNameForNotification(userId)
+            let message = "\(name) started studying"
+            self.lastStudyStartNotification = message
+            self.onFriendStartedStudying?(userId, message)
+        }
+    }
+
+    private func displayNameForNotification(_ userId: String) -> String {
+        if let resolved = resolveDisplayName?(userId), !resolved.isEmpty {
+            return resolved
+        }
+        if let me = currentUserId,
+           let friend = friends.first(where: { $0.peerId(for: me) == userId }),
+           let prof = friend.peerProfile {
+            return prof.effectiveDisplayName
+        }
+        return "Someone"
+    }
+
     private func restoreSessionIfAvailable() {
         guard let session = authClient.loadStoredSession() else {
             accountMode = .signedOut
@@ -728,13 +949,29 @@ public final class SocialCoordinator {
         accountMode = .signedIn(userId: session.userId, email: session.email)
     }
 
+    private func restoreSessionInBackground() {
+        let auth = authClient
+        let gen = sessionGeneration
+        sessionRestoreTask = Task { [weak self] in
+            let session = await Task.detached(priority: .userInitiated) { auth.loadStoredSession() }.value
+            guard let self else { return }
+            self.sessionRestoreTask = nil
+            // A sign-in or sign-out that happened while we waited wins over the stored session.
+            guard !Task.isCancelled, gen == self.sessionGeneration, case .signedOut = self.accountMode, let session else { return }
+            self.accountMode = .signedIn(userId: session.userId, email: session.email)
+        }
+    }
+
     private func bootstrapSignedInSession() async {
+        let gen = sessionGeneration
         do {
             let session = try await authClient.validSession()
+            guard gen == sessionGeneration, isSignedIn else { return }
             realtimeClient.connect(session: session, studyGroupIds: groups.map(\.id))
             publishStudyPresence()
             await refreshAll()
         } catch let err as SocialError {
+            guard gen == sessionGeneration else { return }
             switch err {
             case .unauthorized, .invalidCredentials:
                 realtimeClient.disconnect()
@@ -743,27 +980,35 @@ public final class SocialCoordinator {
                 handleSocialError(err)
             }
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled { return }
+            guard gen == sessionGeneration else { return }
             errorMessage = error.localizedDescription
         }
     }
 
     private func withFreshSession<T>(_ operation: (SocialSession) async throws -> T) async throws -> T {
+        let gen = sessionGeneration
         let session = try await authClient.validSession()
         do {
             return try await operation(session)
         } catch let err as SocialError {
             if case .unauthorized = err {
                 do {
-                    let refreshed = try await authClient.refreshSession()
+                    let refreshed = try await authClient.refreshSession(force: true)
+                    guard gen == sessionGeneration else {
+                        throw SocialError.unauthorized("Session changed.")
+                    }
                     realtimeClient.updateAccessToken(refreshed)
                     return try await operation(refreshed)
                 } catch let refreshErr as SocialError {
-                    if case .unauthorized = refreshErr {
-                        realtimeClient.disconnect()
-                        accountMode = .signedOut
-                    } else if case .invalidCredentials = refreshErr {
-                        realtimeClient.disconnect()
-                        accountMode = .signedOut
+                    if gen == sessionGeneration {
+                        if case .unauthorized = refreshErr {
+                            realtimeClient.disconnect()
+                            accountMode = .signedOut
+                        } else if case .invalidCredentials = refreshErr {
+                            realtimeClient.disconnect()
+                            accountMode = .signedOut
+                        }
                     }
                     throw refreshErr
                 }
@@ -773,6 +1018,12 @@ public final class SocialCoordinator {
     }
 
     private func activateSignedInSession(_ session: SocialSession) async {
+        sessionGeneration &+= 1
+        sessionRestoreTask?.cancel()
+        sessionRestoreTask = nil
+        inFlightRefreshAllTask?.cancel()
+        inFlightRefreshAllTask = nil
+        cancelStudyStartNotifications()
         accountMode = .signedIn(userId: session.userId, email: session.email)
         errorMessage = nil
         statusMessage = nil
@@ -783,7 +1034,10 @@ public final class SocialCoordinator {
     }
 
     private func handleSocialError(_ error: SocialError) {
-        if error.shouldFallbackToLocalOnly {
+        // Only fall back to Local Study Tracking Only when not already signed in (e.g., offline or
+        // server-rejected during initial sign-in). Transient network/5xx errors while signed in must
+        // NEVER log the user out or tear down realtime/People state.
+        if error.shouldFallbackToLocalOnly && !isSignedIn {
             realtimeClient.disconnect()
             let reason = error.localizedDescription
             accountMode = .localStudyOnly(reason: reason)

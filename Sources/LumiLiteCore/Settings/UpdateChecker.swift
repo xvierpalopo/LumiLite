@@ -314,8 +314,10 @@ public final class UpdateChecker {
         } catch let error as UpdateCheckError {
             return (error.status, nil)
         } catch let error as URLError {
+            if error.code == .cancelled { return (status, availableRelease) }
             return (Self.isOffline(error) ? .offline : .failed("Couldn't check for updates"), nil)
         } catch {
+            if error is CancellationError { return (status, availableRelease) }
             return (.failed("Couldn't read the release info"), nil)
         }
     }

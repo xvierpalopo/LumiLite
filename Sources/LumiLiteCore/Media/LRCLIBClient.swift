@@ -31,12 +31,19 @@ public struct LRCLIBRecord: Codable, Equatable, Sendable {
 }
 
 public actor LRCLIBClient {
+    public static let defaultMaxMemoryCacheEntries = 64
+
     private let session: URLSession
+    private let maxMemoryCacheEntries: Int
     private var memoryCache: [String: LyricsResult] = [:]
+    private var memoryCacheOrder: [String] = []
     private let cacheDirectory: URL?
 
-    public init(session: URLSession = .shared) {
+    public var memoryCacheCount: Int { memoryCache.count }
+
+    public init(session: URLSession = .shared, maxMemoryCacheEntries: Int = LRCLIBClient.defaultMaxMemoryCacheEntries) {
         self.session = session
+        self.maxMemoryCacheEntries = max(1, maxMemoryCacheEntries)
         if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
             let dir = caches.appendingPathComponent("com.lumilite.app/lyrics", isDirectory: true)
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -53,10 +60,11 @@ public actor LRCLIBClient {
 
         let key = Self.cacheKey(artist: rawArtist, title: rawTitle)
         if let cached = memoryCache[key] {
+            touchMemoryCacheKey(key)
             return cached
         }
         if let diskCached = loadFromDisk(key: key) {
-            memoryCache[key] = diskCached
+            storeInMemoryCache(diskCached, forKey: key)
             return diskCached
         }
 
@@ -192,9 +200,40 @@ public actor LRCLIBClient {
             plainLyrics: record.plainLyrics,
             fetchedAt: Date()
         )
-        memoryCache[key] = result
+        storeInMemoryCache(result, forKey: key)
         saveToDisk(result, key: key)
         return result
+    }
+
+    /// Deterministic cache insertion helper for unit tests verifying LRU eviction bounds.
+    public func cacheResultForTesting(title: String, artist: String, result: LyricsResult) {
+        let key = Self.cacheKey(artist: artist, title: title)
+        storeInMemoryCache(result, forKey: key)
+    }
+
+    public func hasMemoryCached(title: String, artist: String) -> Bool {
+        memoryCache[Self.cacheKey(artist: artist, title: title)] != nil
+    }
+
+    private func touchMemoryCacheKey(_ key: String) {
+        if let idx = memoryCacheOrder.firstIndex(of: key) {
+            memoryCacheOrder.remove(at: idx)
+        }
+        memoryCacheOrder.append(key)
+    }
+
+    private func storeInMemoryCache(_ result: LyricsResult, forKey key: String) {
+        if memoryCache[key] != nil {
+            memoryCache[key] = result
+            touchMemoryCacheKey(key)
+            return
+        }
+        while memoryCache.count >= maxMemoryCacheEntries, let oldest = memoryCacheOrder.first {
+            memoryCacheOrder.removeFirst()
+            memoryCache.removeValue(forKey: oldest)
+        }
+        memoryCache[key] = result
+        memoryCacheOrder.append(key)
     }
 
     private static func cacheKey(artist: String, title: String) -> String {

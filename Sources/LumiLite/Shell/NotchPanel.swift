@@ -1,4 +1,5 @@
 import AppKit
+import LumiLiteCore
 import SwiftUI
 
 public final class NotchPanel: NSPanel {
@@ -32,9 +33,7 @@ public final class NotchPanel: NSPanel {
     }
 
     public func applyFullscreenBehavior(hideInFullscreen: Bool) {
-        // Always include .fullScreenAuxiliary alongside .canJoinAllSpaces so Space and Split-View
-        // transitions never drop the collapsed resting pill.
-        let desired: NSWindow.CollectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        let desired = NotchGeometryEngine.panelCollectionBehavior(hideInFullscreen: hideInFullscreen)
         if collectionBehavior != desired {
             collectionBehavior = desired
         }
@@ -53,14 +52,15 @@ public final class NotchPanel: NSPanel {
     }
 
     public override func keyDown(with event: NSEvent) {
-        // Escape key
-        if event.keyCode == 53 {
+        let isEditingText = firstResponder is NSTextView || firstResponder is NSText
+
+        // Escape key (only when not editing text)
+        if event.keyCode == 53, !isEditingText {
             onEscapePressed?()
             return
         }
 
         // ArrowLeft (123) / ArrowRight (124) when not typing inside a text field
-        let isEditingText = firstResponder is NSTextView
         if !isEditingText {
             if event.keyCode == 123 {
                 onArrowKey?(-1)

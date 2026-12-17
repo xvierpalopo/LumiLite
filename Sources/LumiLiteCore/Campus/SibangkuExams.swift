@@ -296,7 +296,9 @@ public enum SibangkuParser {
 // MARK: - Capture script & ephemeral requests
 
 public enum SibangkuSync {
-    public static let allowedHosts: Set<String> = ["ujian.cs.ui.ac.id", "sso.ui.ac.id", "login.ui.ac.id", "accounts.ui.ac.id"]
+    public static let allowedHosts: Set<String> = [
+        "ujian.cs.ui.ac.id", "sso.ui.ac.id", "login.ui.ac.id", "accounts.ui.ac.id", "cas.ui.ac.id", "academic.ui.ac.id"
+    ]
 
     /// Reads `.card` blocks on `/jadwal/` (going there at most twice after SSO lands on the
     /// home page) and posts `{ cards }` to the native handler. No cards is a valid answer.
@@ -328,6 +330,11 @@ public enum SibangkuSync {
           var read = function() {
             if (location.pathname.indexOf('/jadwal') !== 0) {
               if (/[?&]ticket=/.test(location.search)) return;
+              // Only hop from the signed-in home page. Never from a login page: leaving it
+              // mid-sign-in is what bounced users straight back to the login form.
+              var p = (location.pathname || '/').toLowerCase();
+              if (p !== '/' && p !== '') return;
+              if (document.querySelector('a[href*="sso.ui.ac.id"], a[href*="/login"], form[action*="login"]')) return;
               var tries = Number(session('lumi-sibangku-went') || 0);
               if (tries < 2) {
                 session('lumi-sibangku-went', String(tries + 1));
@@ -381,7 +388,13 @@ public enum SibangkuSync {
             title: "SIBANGKU · Sign in with SSO UI",
             startURL: SibangkuParser.scheduleURL,
             allowedHosts: allowedHosts,
-            userScripts: [EphemeralUserScript(source: makeCaptureScript(), injectionTime: .atDocumentEnd, forMainFrameOnly: true)],
+            userScripts: [
+                EphemeralUserScript(source: makeCaptureScript(), injectionTime: .atDocumentEnd, forMainFrameOnly: true),
+                EphemeralUserScript(
+                    source: UnifiedCampusSSOSyncService.ssoAutoContinueScript(portalHosts: ["ujian.cs.ui.ac.id"]),
+                    injectionTime: .atDocumentEnd
+                )
+            ],
             completionHostSuffixes: ["ujian.cs.ui.ac.id"],
             requiredPayloadKeys: [SibangkuParser.payloadKey],
             timeout: timeout

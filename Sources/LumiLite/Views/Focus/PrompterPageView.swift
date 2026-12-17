@@ -36,14 +36,16 @@ struct PrompterSurface: View {
     let isFullscreen: Bool
 
     @FocusState private var editorFocused: Bool
+    @FocusState private var readerFocused: Bool
 
     private var prompter: PrompterController { FocusExtras.shared.prompter }
     private var lang: AppLanguage { viewModel.settings.language }
     private var isID: Bool { lang.isID }
+    private var isReaderMode: Bool { !(prompter.isEditing || !prompter.hasScript) }
 
     var body: some View {
         VStack(spacing: 7) {
-            if prompter.isEditing || !prompter.hasScript {
+            if !isReaderMode {
                 editor
             } else {
                 reader
@@ -51,11 +53,18 @@ struct PrompterSurface: View {
             controls
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .focusable(!(prompter.isEditing || !prompter.hasScript))
+        .focusable(isReaderMode)
+        .focused($readerFocused)
         .focusEffectDisabled()
         .onKeyPress(phases: .down) { press in handleKey(press) }
-        .onAppear { prompter.setVisible(true) }
-        .onDisappear { prompter.setVisible(false) }
+        .onAppear {
+            prompter.beginVisible()
+            if isReaderMode { readerFocused = true }
+        }
+        .onDisappear { prompter.endVisible() }
+        .onChange(of: isReaderMode) { _, nowReader in
+            if nowReader { readerFocused = true }
+        }
     }
 
     // MARK: Editor
@@ -153,7 +162,10 @@ struct PrompterSurface: View {
             }
             .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(isFullscreen ? Color.black.opacity(0.0001) : palette.raised))
             .contentShape(Rectangle())
-            .onTapGesture { prompter.togglePlay() }
+            .onTapGesture {
+                readerFocused = true
+                prompter.togglePlay()
+            }
             .gesture(DragGesture(minimumDistance: 4).onChanged { value in
                 if !prompter.isPlaying { prompter.scrub(by: -value.velocity.height / 60) }
             })
@@ -169,6 +181,7 @@ struct PrompterSurface: View {
                 Button {
                     prompter.isEditing = false
                     prompter.play()
+                    readerFocused = true
                 } label: {
                     Label(isID ? "Mulai" : "Start", systemImage: "play.fill")
                         .font(.system(size: 11, weight: .semibold))
@@ -185,24 +198,45 @@ struct PrompterSurface: View {
                     prompter.isEditing = true
                     editorFocused = true
                 }
-                FocusIconButton(systemImage: "backward.end.fill", help: isID ? "Ulang dari awal (R)" : "Reset (R)", palette: palette) { prompter.reset() }
+                FocusIconButton(systemImage: "backward.end.fill", help: isID ? "Ulang dari awal (R)" : "Reset (R)", palette: palette) {
+                    prompter.reset()
+                    readerFocused = true
+                }
                 FocusIconButton(systemImage: prompter.isPlaying ? "pause.fill" : "play.fill",
                                 help: prompter.isPlaying ? (isID ? "Jeda (Spasi)" : "Pause (Space)") : (isID ? "Mulai (Spasi)" : "Start (Space)"),
-                                palette: palette, size: 28, isOn: true) { prompter.togglePlay() }
+                                palette: palette, size: 28, isOn: true) {
+                    prompter.togglePlay()
+                    readerFocused = true
+                }
                 Spacer(minLength: 2)
-                FocusIconButton(systemImage: "tortoise.fill", help: isID ? "Lebih lambat (↓)" : "Slower (↓)", palette: palette) { prompter.slower() }
+                FocusIconButton(systemImage: "tortoise.fill", help: isID ? "Lebih lambat (↓)" : "Slower (↓)", palette: palette) {
+                    prompter.slower()
+                    readerFocused = true
+                }
                 Text("\(prompter.speed)")
                     .font(.system(size: 11, weight: .semibold))
                     .monospacedDigit()
                     .foregroundStyle(palette.foreground)
                     .frame(width: 16)
                     .help(isID ? "Kecepatan" : "Speed")
-                FocusIconButton(systemImage: "hare.fill", help: isID ? "Lebih cepat (↑)" : "Faster (↑)", palette: palette) { prompter.faster() }
+                FocusIconButton(systemImage: "hare.fill", help: isID ? "Lebih cepat (↑)" : "Faster (↑)", palette: palette) {
+                    prompter.faster()
+                    readerFocused = true
+                }
                 Spacer(minLength: 2)
-                FocusIconButton(systemImage: "textformat.size.smaller", help: isID ? "Teks lebih kecil (−)" : "Smaller text (−)", palette: palette) { prompter.smallerText() }
-                FocusIconButton(systemImage: "textformat.size.larger", help: isID ? "Teks lebih besar (+)" : "Larger text (+)", palette: palette) { prompter.largerText() }
+                FocusIconButton(systemImage: "textformat.size.smaller", help: isID ? "Teks lebih kecil (−)" : "Smaller text (−)", palette: palette) {
+                    prompter.smallerText()
+                    readerFocused = true
+                }
+                FocusIconButton(systemImage: "textformat.size.larger", help: isID ? "Teks lebih besar (+)" : "Larger text (+)", palette: palette) {
+                    prompter.largerText()
+                    readerFocused = true
+                }
                 FocusIconButton(systemImage: "arrow.left.and.right.righttriangle.left.righttriangle.right",
-                                help: isID ? "Cerminkan teks (M)" : "Mirror text (M)", palette: palette, isOn: prompter.isMirrored) { prompter.toggleMirror() }
+                                help: isID ? "Cerminkan teks (M)" : "Mirror text (M)", palette: palette, isOn: prompter.isMirrored) {
+                    prompter.toggleMirror()
+                    readerFocused = true
+                }
             }
             FocusIconButton(systemImage: isFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
                             help: isFullscreen ? (isID ? "Keluar layar penuh (Esc)" : "Exit fullscreen (Esc)") : (isID ? "Layar penuh" : "Fullscreen"),

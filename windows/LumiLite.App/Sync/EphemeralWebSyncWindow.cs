@@ -88,9 +88,10 @@ public sealed class EphemeralWebSyncWindow
         }
     }
 
-    public static async Task<CampusSyncCapture> RunAsync(CampusSyncPlan plan, Action<string> progress)
+    public static async Task<CampusSyncCapture> RunAsync(CampusSyncPlan plan, Action<string> progress, CancellationToken ct = default)
     {
         var sync = new EphemeralWebSyncWindow(plan);
+        using var externalCancel = ct.Register(() => sync._closed.Cancel());
         try
         {
             await sync.RunCoreAsync(progress);
@@ -105,14 +106,34 @@ public sealed class EphemeralWebSyncWindow
 
     private async Task RunCoreAsync(Action<string> progress)
     {
+        _closed.Token.ThrowIfCancellationRequested();
         _window.Activate();
         SetStatus($"Sign in once. Lumi will sync {_plan.ServiceSummary} in this window, then close it and erase its data.");
         Directory.CreateDirectory(_userDataFolder);
-        _environment = await CoreWebView2Environment.CreateWithOptionsAsync(null, _userDataFolder, new CoreWebView2EnvironmentOptions());
-        var controllerOptions = _environment.CreateCoreWebView2ControllerOptions();
-        controllerOptions.IsInPrivateModeEnabled = true;
-        controllerOptions.ProfileName = "lumi-sync";
-        await _webView.EnsureCoreWebView2Async(_environment, controllerOptions);
+        try
+        {
+            _environment = await CoreWebView2Environment.CreateWithOptionsAsync(null, _userDataFolder, new CoreWebView2EnvironmentOptions());
+            _closed.Token.ThrowIfCancellationRequested();
+            if (_windowClosed) throw new OperationCanceledException(_closed.Token);
+
+            var controllerOptions = _environment.CreateCoreWebView2ControllerOptions();
+            controllerOptions.IsInPrivateModeEnabled = true;
+            controllerOptions.ProfileName = "lumi-sync";
+            await _webView.EnsureCoreWebView2Async(_environment, controllerOptions);
+        }
+        catch (WebView2RuntimeNotFoundException ex)
+        {
+            throw new InvalidOperationException(
+                "Microsoft Edge WebView2 Runtime is required for campus sign-in. Install it from https://developer.microsoft.com/microsoft-edge/webview2/ and try again.",
+                ex);
+        }
+        catch (Exception ex) when ((_windowClosed || _closed.IsCancellationRequested) && ex is InvalidOperationException or ObjectDisposedException or System.Runtime.InteropServices.COMException)
+        {
+            throw new OperationCanceledException(_closed.Token);
+        }
+
+        _closed.Token.ThrowIfCancellationRequested();
+        if (_windowClosed || _webView.CoreWebView2 is null) throw new OperationCanceledException(_closed.Token);
         var core = _webView.CoreWebView2;
         core.Settings.AreDevToolsEnabled = false;
         core.Settings.AreDefaultContextMenusEnabled = false;
@@ -266,17 +287,22 @@ public sealed class EphemeralWebSyncWindow
         using var reg = ct.Register(() => done.TrySetCanceled(ct));
 
         var contentWaiter = WaitForAsync(m =>
-            (m.Kind == "intercept" && m.Key.Contains("mhs_jadwal_kuliah/content", StringComparison.OrdinalIgnoreCase)) ||
-            (m.Kind == "html" && m.Key == SimasterPage.ScheduleContentPath), ct);
+            ((m.Kind == "intercept" && m.Key.Contains("mhs_jadwal_kuliah/content", StringComparison.OrdinalIgnoreCase)) ||
+             (m.Kind == "html" && m.Key == SimasterPage.ScheduleContentPath)) &&
+            !SimasterPage.HasLoginOrVerificationChallenge(SimasterPage.ScheduleContentPath, m.Body) &&
+            !SimasterPage.IsNotFoundPage(string.Empty, m.Body), ct);
         _ = contentWaiter.ContinueWith(t =>
         {
             if (t.IsCompletedSuccessfully)
             {
-                var html = t.Result.Body;
-                if (!SimasterPage.HasLoginOrVerificationChallenge(SimasterPage.ScheduleContentPath, html) && !SimasterPage.IsNotFoundPage(string.Empty, html))
+                try
                 {
-                    ApplySimaster(html);
+                    ApplySimaster(t.Result.Body);
                     done.TrySetResult(true);
+                }
+                catch (Exception ex)
+                {
+                    done.TrySetException(ex);
                 }
             }
         }, TaskScheduler.FromCurrentSynchronizationContext());
@@ -497,7 +523,10 @@ public sealed class EphemeralWebSyncWindow
         _waiters.Clear();
     }
 
-    private void SetStatus(string text) => _status.Text = text;
+    private void SetStatus(string text)
+    {
+        if (!_windowClosed) _status.Text = text;
+    }
 
     // MARK: - Teardown
 
@@ -519,7 +548,17 @@ public sealed class EphemeralWebSyncWindow
             // Already closed with the window.
         }
 
-        if (!_windowClosed) _window.Close();
+        if (!_windowClosed)
+        {
+            try
+            {
+                _window.Close();
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException)
+            {
+                // Window already closed.
+            }
+        }
         if (_environment is not null)
         {
             await Task.WhenAny(exited.Task, Task.Delay(TimeSpan.FromSeconds(6)));

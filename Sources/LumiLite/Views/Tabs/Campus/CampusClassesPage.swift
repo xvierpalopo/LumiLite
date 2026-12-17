@@ -381,7 +381,7 @@ struct CampusClassesPage: View {
                     title: isID ? "Bangku ujian SIBANGKU" : "SIBANGKU exam seats",
                     subtitle: sibangkuSubtitle(now: now),
                     action: (hub.sibangku == nil ? (isID ? "Hubungkan" : "Connect") : (isID ? "Baca lagi" : "Read again"), {
-                        Task { await hub.refreshSibangku() }
+                        viewModel.triggerUnifiedCampusSSOSync()
                     })
                 )
             }
@@ -540,7 +540,7 @@ struct CampusClassesPage: View {
                     }
                     if plan != nil {
                         Button(isID ? "Lupakan RPS" : "Forget course plan") {
-                            hub.customization.setRPSPlan(nil, forCourseKey: hub.rpsPlanKey(code: course.code, name: course.name))
+                            hub.customization.setRPSPlan(nil, code: course.code, name: course.name)
                         }
                     }
                 } label: {
@@ -565,14 +565,30 @@ struct CampusClassesPage: View {
         panel.canChooseDirectories = false
         panel.allowedContentTypes = [.pdf, .rtf, .plainText, UTType(filenameExtension: "docx") ?? .data, UTType(filenameExtension: "doc") ?? .data]
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let plan = try RPSDocumentLoader.plan(fromFile: url)
-            hub.customization.setRPSPlan(plan, forCourseKey: hub.rpsPlanKey(code: course.code, name: course.name))
-            rpsMessage = isID ? "Topik dari filemu “\(plan.sourceName)” · \(plan.entryCount) entri" : "Topics from your file “\(plan.sourceName)” · \(plan.entryCount) entries"
-        } catch {
-            rpsMessage = isID
-                ? (error as? RPSDocumentError == .noTopics ? "Tidak ada tanggal atau nomor minggu di file itu" : "Tidak bisa membaca file itu · coba PDF atau Word")
-                : error.localizedDescription
+        rpsMessage = isID ? "Membaca file RPS…" : "Reading course plan file…"
+        let courseCode = course.code
+        let courseName = course.name
+        let isIDCopy = isID
+        Task {
+            do {
+                let plan = try await RPSDocumentLoader.loadPlanAsync(fromFile: url)
+                hub.customization.setRPSPlan(plan, code: courseCode, name: courseName)
+                rpsMessage = isIDCopy
+                    ? "Topik dari filemu “\(plan.sourceName)” · \(plan.entryCount) entri"
+                    : "Topics from your file “\(plan.sourceName)” · \(plan.entryCount) entries"
+            } catch let docError as RPSDocumentError {
+                switch docError {
+                case .noTopics:
+                    rpsMessage = isIDCopy ? "Tidak ada tanggal atau nomor minggu di file itu" : docError.localizedDescription
+                case .fileTooLarge(let maxBytes):
+                    let mb = max(1, maxBytes / 1_048_576)
+                    rpsMessage = isIDCopy ? "File terlalu besar (maks \(mb) MB)" : docError.localizedDescription
+                case .unreadable, .unsupportedLink:
+                    rpsMessage = isIDCopy ? "Tidak bisa membaca file itu · coba PDF atau Word" : docError.localizedDescription
+                }
+            } catch {
+                rpsMessage = isIDCopy ? "Tidak bisa membaca file itu · coba PDF atau Word" : error.localizedDescription
+            }
         }
     }
 
@@ -589,12 +605,13 @@ struct CampusClassesPage: View {
                 Button(isID ? "Batal" : "Cancel") { rpsLinkCourse = nil }.keyboardShortcut(.cancelAction)
                 Button(isID ? "Baca" : "Read") {
                     guard let url = URL(string: rpsLinkText.trimmingCharacters(in: .whitespaces)) else { return }
-                    let key = hub.rpsPlanKey(code: course.code, name: course.name)
+                    let courseCode = course.code
+                    let courseName = course.name
                     rpsLinkCourse = nil
                     Task {
                         do {
                             let plan = try await RPSDocumentLoader.plan(fromGoogleDocsLink: url)
-                            hub.customization.setRPSPlan(plan, forCourseKey: key)
+                            hub.customization.setRPSPlan(plan, code: courseCode, name: courseName)
                             rpsMessage = isID ? "Topik dari “\(plan.sourceName)” · \(plan.entryCount) entri" : "Topics from “\(plan.sourceName)” · \(plan.entryCount) entries"
                         } catch {
                             rpsMessage = error.localizedDescription
@@ -617,6 +634,7 @@ struct AddManualClassForm: View {
     let onDone: () -> Void
 
     @State private var courseName = ""
+    @State private var courseCode = ""
     @State private var weekday = 2
     @State private var start = Calendar.current.date(bySettingHour: 8, minute: 0, second: 0, of: Date()) ?? Date()
     @State private var end = Calendar.current.date(bySettingHour: 9, minute: 40, second: 0, of: Date()) ?? Date()
@@ -640,7 +658,10 @@ struct AddManualClassForm: View {
                 if !courses.isEmpty {
                     Menu {
                         ForEach(courses) { course in
-                            Button(hub.displayName(code: course.code, name: course.name)) { courseName = course.name }
+                            Button(hub.displayName(code: course.code, name: course.name)) {
+                                courseName = course.name
+                                courseCode = course.code
+                            }
                         }
                     } label: {
                         Image(systemName: "list.bullet").font(.system(size: 10))
@@ -674,6 +695,7 @@ struct AddManualClassForm: View {
                     guard valid else { return }
                     hub.customization.addManualClass(
                         courseName: courseName,
+                        courseCode: courseCode,
                         weekday: weekday,
                         startHour: startMinutes / 60, startMinute: startMinutes % 60,
                         endHour: endMinutes / 60, endMinute: endMinutes % 60,

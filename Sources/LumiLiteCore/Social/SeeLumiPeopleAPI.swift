@@ -546,7 +546,15 @@ extension SeeLumiSocialClient {
         req.setValue(config.publishableKey, forHTTPHeaderField: "apikey")
         req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         req.httpBody = ciphertext
-        let (data, response) = try await transport.data(for: req)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await transport.data(for: req)
+        } catch {
+            if SocialError.isCancellation(error) { throw CancellationError() }
+            if let urlErr = error as? URLError { throw SocialError.offline("Offline: \(urlErr.localizedDescription)") }
+            throw SocialError.offline("Network unavailable.")
+        }
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw Self.classifyPostgRESTError(statusCode: http.statusCode, data: data)
         }
@@ -557,7 +565,15 @@ extension SeeLumiSocialClient {
         req.timeoutInterval = 30
         req.setValue(config.publishableKey, forHTTPHeaderField: "apikey")
         req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
-        let (data, response) = try await transport.data(for: req)
+        let data: Data
+        let response: URLResponse
+        do {
+            (data, response) = try await transport.data(for: req)
+        } catch {
+            if SocialError.isCancellation(error) { throw CancellationError() }
+            if let urlErr = error as? URLError { throw SocialError.offline("Offline: \(urlErr.localizedDescription)") }
+            throw SocialError.offline("Network unavailable.")
+        }
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw Self.classifyPostgRESTError(statusCode: http.statusCode, data: data)
         }

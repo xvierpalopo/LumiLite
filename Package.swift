@@ -22,7 +22,9 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("QuickLookThumbnailing"),
                 .linkedFramework("ServiceManagement"),
-                .linkedFramework("Security")
+                .linkedFramework("Security"),
+                .linkedFramework("WebKit"),
+                .linkedFramework("AVFoundation")
             ]
         ),
         .executableTarget(

@@ -9,11 +9,74 @@ import SwiftUI
 @MainActor
 public final class ShelfThumbnailCache {
     public static let shared = ShelfThumbnailCache()
+    public static let maxEntries = 64
+    public static let maxTotalBytes = 16 * 1024 * 1024
+
     private let cache = NSCache<NSString, NSImage>()
+    private var lruOrder: [String] = []
+    private var itemBytes: [String: Int] = [:]
+    private var totalBytes = 0
     private var inFlightPaths: Set<String> = []
 
+    public init() {
+        cache.countLimit = Self.maxEntries
+        cache.totalCostLimit = Self.maxTotalBytes
+    }
+
     public func cachedImage(for path: String) -> NSImage? {
-        cache.object(forKey: path as NSString)
+        if let img = cache.object(forKey: path as NSString) {
+            touch(path)
+            return img
+        }
+        if let staleBytes = itemBytes.removeValue(forKey: path) {
+            totalBytes = max(0, totalBytes - staleBytes)
+            lruOrder.removeAll { $0 == path }
+        }
+        return nil
+    }
+
+    public func clear() {
+        cache.removeAllObjects()
+        lruOrder.removeAll()
+        itemBytes.removeAll()
+        totalBytes = 0
+    }
+
+    private func touch(_ path: String) {
+        if let idx = lruOrder.firstIndex(of: path) {
+            lruOrder.remove(at: idx)
+            lruOrder.append(path)
+        }
+    }
+
+    private func store(_ image: NSImage, for path: String) {
+        let cost = Self.estimatedBytes(for: image)
+        if let oldBytes = itemBytes.removeValue(forKey: path) {
+            totalBytes = max(0, totalBytes - oldBytes)
+            lruOrder.removeAll { $0 == path }
+        }
+        cache.setObject(image, forKey: path as NSString, cost: cost)
+        itemBytes[path] = cost
+        totalBytes += cost
+        lruOrder.append(path)
+        while lruOrder.count > Self.maxEntries
+            || (totalBytes > Self.maxTotalBytes && lruOrder.count > 1)
+        {
+            let evicted = lruOrder.removeFirst()
+            cache.removeObject(forKey: evicted as NSString)
+            if let bytes = itemBytes.removeValue(forKey: evicted) {
+                totalBytes = max(0, totalBytes - bytes)
+            }
+        }
+    }
+
+    private static func estimatedBytes(for image: NSImage) -> Int {
+        if let rep = image.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            return max(1, rep.pixelsWide * rep.pixelsHigh * 4)
+        }
+        let width = max(1, Int(image.size.width.rounded()))
+        let height = max(1, Int(image.size.height.rounded()))
+        return max(1, width * height * 4)
     }
 
     public func prewarm(items: [ShelfItem], limit: Int = 12) {
@@ -30,7 +93,7 @@ public final class ShelfThumbnailCache {
     }
 
     public func loadThumbnail(for item: ShelfItem) async -> NSImage {
-        if let existing = cache.object(forKey: item.path as NSString) {
+        if let existing = cachedImage(for: item.path) {
             return existing
         }
 
@@ -46,7 +109,7 @@ public final class ShelfThumbnailCache {
         )
         if let rep = try? await QLThumbnailGenerator.shared.generateBestRepresentation(for: request) {
             let img = rep.nsImage
-            cache.setObject(img, forKey: item.path as NSString)
+            store(img, for: item.path)
             return img
         }
 
@@ -65,13 +128,13 @@ public final class ShelfThumbnailCache {
             }.value
             if let cgImage {
                 let img = NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
-                cache.setObject(img, forKey: item.path as NSString)
+                store(img, for: item.path)
                 return img
             }
         }
 
         let fallback = NSWorkspace.shared.icon(forFile: item.path)
-        cache.setObject(fallback, forKey: item.path as NSString)
+        store(fallback, for: item.path)
         return fallback
     }
 }
@@ -84,42 +147,21 @@ public struct FileShelfTabView: View {
     let soundPlayer: SoundEffectPlayer
     let settings: LumiSettings
 
+    private var isID: Bool { settings.language == .id }
+
     public var body: some View {
         VStack(spacing: 6) {
-            HStack {
-                Text("File Shelf")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(palette.text2)
-                if !store.items.isEmpty {
-                    Text("(\(store.items.count))")
-                        .font(.system(size: 11))
-                        .foregroundStyle(palette.text3)
-                }
-                Spacer()
-                if !store.items.isEmpty {
-                    Button("Clear") {
-                        soundPlayer.play(.tap, settings: settings)
-                        store.clear()
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(palette.text2)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(palette.raised))
-                }
-            }
-
+            // Clear lives in the header chip row (Lumi `chip`, ExpandedNotchView).
             if store.items.isEmpty {
                 VStack(spacing: 8) {
                     Spacer()
                     Image(systemName: "tray.and.arrow.down")
                         .font(.system(size: 24))
                         .foregroundStyle(palette.text3)
-                    Text("Drop files from Finder here")
+                    Text(isID ? "Jatuhkan file dari Finder di sini" : "Drop files from Finder here")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(palette.foreground)
-                    Text("Click to open · Drag out > 6 pt to drop into another app")
+                    Text(isID ? "Klik untuk membuka · Seret keluar > 6 pt ke aplikasi lain" : "Click to open · Drag out > 6 pt to drop into another app")
                         .font(.system(size: 11))
                         .foregroundStyle(palette.text2)
                         .multilineTextAlignment(.center)
@@ -134,6 +176,7 @@ public struct FileShelfTabView: View {
                                 item: item,
                                 showMeta: true,
                                 allowDragOut: true,
+                                isID: isID,
                                 palette: palette,
                                 onOpen: {
                                     soundPlayer.play(.tap, settings: settings)
@@ -164,15 +207,17 @@ public struct PinnedAppsTabView: View {
     let soundPlayer: SoundEffectPlayer
     let settings: LumiSettings
 
+    private var isID: Bool { settings.language == .id }
+
     public var body: some View {
         VStack(spacing: 6) {
             HStack {
-                Text("Apps")
+                Text(isID ? "Aplikasi" : "Apps")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(palette.text2)
                 Spacer()
                 if !store.items.isEmpty {
-                    Button("Clear") {
+                    Button(isID ? "Bersihkan" : "Clear") {
                         soundPlayer.play(.tap, settings: settings)
                         store.clear()
                     }
@@ -191,7 +236,7 @@ public struct PinnedAppsTabView: View {
                     Image(systemName: "square.grid.2x2")
                         .font(.system(size: 24))
                         .foregroundStyle(palette.text3)
-                    Text("Drag apps here to pin")
+                    Text(isID ? "Seret aplikasi ke sini untuk menyematkan" : "Drag apps here to pin")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(palette.foreground)
                     Spacer()
@@ -205,6 +250,7 @@ public struct PinnedAppsTabView: View {
                                 item: item,
                                 showMeta: false,
                                 allowDragOut: false,
+                                isID: isID,
                                 palette: palette,
                                 onOpen: {
                                     soundPlayer.play(.tap, settings: settings)
@@ -233,6 +279,7 @@ private struct ShelfTileView: View {
     let item: ShelfItem
     let showMeta: Bool
     let allowDragOut: Bool
+    let isID: Bool
     let palette: ThemePalette
     let onOpen: () -> Void
     let onRemove: () -> Void
@@ -284,9 +331,11 @@ private struct ShelfTileView: View {
                     url: item.url,
                     dragImage: thumbnail,
                     allowDragOut: allowDragOut,
+                    excludeRemoveButtonZone: isHovered,
                     onClickOpen: onOpen
                 )
             }
+            .zIndex(1)
 
             if isHovered {
                 Button {
@@ -297,9 +346,12 @@ private struct ShelfTileView: View {
                         .foregroundStyle(palette.foreground)
                         .frame(width: 18, height: 18)
                         .background(Circle().fill(palette.pressed))
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .help(isID ? "Hapus dari rak" : "Remove")
                 .offset(x: -4, y: 2)
+                .zIndex(10)
                 .transition(.opacity)
             }
         }
@@ -325,6 +377,7 @@ private struct ShelfTileDragHost: NSViewRepresentable {
     let url: URL
     let dragImage: NSImage?
     let allowDragOut: Bool
+    let excludeRemoveButtonZone: Bool
     let onClickOpen: () -> Void
 
     func makeNSView(context: Context) -> ShelfTileDragNSView {
@@ -332,6 +385,7 @@ private struct ShelfTileDragHost: NSViewRepresentable {
         view.url = url
         view.dragImage = dragImage
         view.allowDragOut = allowDragOut
+        view.excludeRemoveButtonZone = excludeRemoveButtonZone
         view.onClickOpen = onClickOpen
         return view
     }
@@ -340,6 +394,7 @@ private struct ShelfTileDragHost: NSViewRepresentable {
         nsView.url = url
         nsView.dragImage = dragImage
         nsView.allowDragOut = allowDragOut
+        nsView.excludeRemoveButtonZone = excludeRemoveButtonZone
         nsView.onClickOpen = onClickOpen
     }
 }
@@ -348,10 +403,23 @@ private final class ShelfTileDragNSView: NSView, NSDraggingSource {
     var url: URL?
     var dragImage: NSImage?
     var allowDragOut: Bool = true
+    var excludeRemoveButtonZone: Bool = false
     var onClickOpen: (() -> Void)?
 
     private var mouseDownLocation: NSPoint?
     private var didStartDrag = false
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        if excludeRemoveButtonZone {
+            let local = convert(point, from: superview)
+            // Leave the top-right × button corner unobstructed for SwiftUI button hit-testing.
+            if local.x >= bounds.width - 26 && local.y >= bounds.height - 24 {
+                return nil
+            }
+        }
+        return hit
+    }
 
     override func mouseDown(with event: NSEvent) {
         mouseDownLocation = convert(event.locationInWindow, from: nil)

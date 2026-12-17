@@ -120,15 +120,21 @@ struct CampusEmptyState: View {
     }
 }
 
+/// Opens a Campus URL only if it uses an explicit `http` or `https` scheme with a valid host.
+func openSafeCampusURL(_ url: URL?) {
+    guard let url, CampusSafeURL.isAllowed(url) else { return }
+    NSWorkspace.shared.open(url)
+}
+
 struct CampusOpenLinkButton: View {
     let url: URL?
     var help: String = "Open"
     let palette: ThemePalette
 
     var body: some View {
-        if let url {
+        if let url, CampusSafeURL.isAllowed(url) {
             Button {
-                NSWorkspace.shared.open(url)
+                openSafeCampusURL(url)
             } label: {
                 Image(systemName: "arrow.up.right.square")
                     .font(.system(size: 11.5))

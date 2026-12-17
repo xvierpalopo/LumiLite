@@ -32,9 +32,12 @@ public struct CampusCourseGrades: Identifiable, Equatable, Sendable {
 public final class CampusHubStore {
     public let customization: CampusCourseCustomizationStore
     public private(set) var campus: CampusProfile
+    public private(set) var uiFacultyMode: UIFacultyMode
     public private(set) var extras: [CampusExtrasSource: CampusExtrasSnapshot] = [:]
     public private(set) var sibangku: SibangkuSnapshot?
     public private(set) var sibangkuState: SibangkuSyncState = .idle
+    /// Lumi `fresh`: the SIBANGKU schedule changed since the user last opened Exams.
+    public private(set) var isExamsFresh: Bool = false
     public private(set) var isRefreshingExtras: Bool = false
     public private(set) var extrasError: String?
     /// Active Campus sub-page (kept here so it survives page switches).
@@ -45,14 +48,19 @@ public final class CampusHubStore {
 
     private let extrasCache: CampusExtrasOfflineCache
     private let sibangkuCache: SibangkuOfflineCache
+    @ObservationIgnored private let freshTracker: CampusFreshTracker
 
     public init(
         campus: CampusProfile,
+        uiFacultyMode: UIFacultyMode = .fasilkom,
         customizationDirectory: URL? = nil,
         extrasCache: CampusExtrasOfflineCache = CampusExtrasOfflineCache(),
-        sibangkuCache: SibangkuOfflineCache = SibangkuOfflineCache()
+        sibangkuCache: SibangkuOfflineCache = SibangkuOfflineCache(),
+        freshTracker: CampusFreshTracker = CampusFreshTracker()
     ) {
+        self.freshTracker = freshTracker
         self.campus = campus
+        self.uiFacultyMode = uiFacultyMode
         self.customization = CampusCourseCustomizationStore(campus: campus, directoryURL: customizationDirectory)
         self.extrasCache = extrasCache
         self.sibangkuCache = sibangkuCache
@@ -61,16 +69,37 @@ public final class CampusHubStore {
 
     // MARK: Campus switching
 
-    nonisolated public static func sources(for campus: CampusProfile) -> [CampusExtrasSource] {
+    nonisolated public static func sources(for campus: CampusProfile, uiFacultyMode: UIFacultyMode = .fasilkom) -> [CampusExtrasSource] {
         switch campus {
-        case .ui: return [.scele, .emas3]
-        case .ugm: return [.elok]
-        case .itb: return []
+        case .ui:
+            return uiFacultyMode == .nonFasilkom ? [.emas3] : [.scele, .emas3]
+        case .ugm:
+            return [.elok]
+        case .itb:
+            return []
         }
     }
 
+    private var activeSources: [CampusExtrasSource] {
+        Self.sources(for: campus, uiFacultyMode: uiFacultyMode)
+    }
+
     /// Whether Inbox / Grades / Forum have any Moodle LMS to read from on this campus.
-    public var supportsLMSExtras: Bool { !Self.sources(for: campus).isEmpty }
+    public var supportsLMSExtras: Bool { !activeSources.isEmpty }
+
+    public func setUIFacultyMode(_ mode: UIFacultyMode) {
+        guard mode != uiFacultyMode else { return }
+        uiFacultyMode = mode
+        if campus == .ui {
+            if mode == .nonFasilkom {
+                extras.removeValue(forKey: .scele)
+                sibangku = nil
+                isExamsFresh = false
+            } else {
+                restoreCaches()
+            }
+        }
+    }
 
     public func switchCampus(_ newCampus: CampusProfile) {
         guard newCampus != campus else { return }
@@ -84,25 +113,28 @@ public final class CampusHubStore {
     public func clearSyncedData() {
         for source in CampusExtrasSource.allCases { extrasCache.clear(for: source) }
         sibangkuCache.clear()
+        freshTracker.reset()
         extras = [:]
         sibangku = nil
         sibangkuState = .idle
         extrasError = nil
+        isExamsFresh = false
     }
 
     private func restoreCaches() {
-        for source in Self.sources(for: campus) {
+        for source in activeSources {
             if let cached = extrasCache.load(for: source) {
                 extras[source] = cached
             }
         }
-        sibangku = campus == .ui ? sibangkuCache.load() : nil
+        sibangku = CampusExamsGate.isSibangkuAvailable(campus: campus, uiFacultyMode: uiFacultyMode) ? sibangkuCache.load() : nil
+        isExamsFresh = freshTracker.isExamsFresh(sibangku)
     }
 
     // MARK: Ingest
 
     public func ingest(_ snapshot: CampusExtrasSnapshot) {
-        guard Self.sources(for: campus).contains(snapshot.source) else { return }
+        guard activeSources.contains(snapshot.source) else { return }
         var merged = snapshot
         // "New on course pages" is a delta: keep earlier fresh entries the user has not opened yet.
         if let previous = extras[snapshot.source] {
@@ -138,16 +170,24 @@ public final class CampusHubStore {
     }
 
     public func ingestSibangku(_ snapshot: SibangkuSnapshot) {
-        guard campus == .ui else { return }
+        guard CampusExamsGate.isSibangkuAvailable(campus: campus, uiFacultyMode: uiFacultyMode) else { return }
         sibangku = snapshot
         sibangkuCache.save(snapshot)
         sibangkuState = .idle
+        isExamsFresh = freshTracker.isExamsFresh(snapshot)
+    }
+
+    /// Called when Exams is on screen: clears the dock and sub-tab dot until the schedule changes.
+    public func markExamsSeen() {
+        guard isExamsFresh else { return }
+        freshTracker.markExamsSeen(sibangku)
+        isExamsFresh = false
     }
 
     // MARK: Refresh
 
     public func isExtrasStale(now: Date = Date()) -> Bool {
-        let sources = Self.sources(for: campus)
+        let sources = activeSources
         guard !sources.isEmpty else { return false }
         let oldest = sources.compactMap { extras[$0]?.syncedAt }.min()
         guard let oldest else { return true }
@@ -164,14 +204,14 @@ public final class CampusHubStore {
         isRefreshingExtras = true
         defer { isRefreshingExtras = false }
         var gotAny = false
-        if let moodle, Self.sources(for: campus).contains(moodle.campusExtrasSource) {
+        if let moodle, activeSources.contains(moodle.campusExtrasSource) {
             let since = extras[moodle.campusExtrasSource]?.syncedAt
             if let snapshot = await moodle.fetchCampusExtrasWithToken(since: since, now: now) {
                 ingest(snapshot)
                 gotAny = true
             }
         }
-        if let emas3, campus == .ui {
+        if let emas3, activeSources.contains(.emas3) {
             if let snapshot = await emas3.fetchCampusExtrasWithToken(since: extras[.emas3]?.syncedAt, now: now) {
                 ingest(snapshot)
                 gotAny = true
@@ -185,6 +225,9 @@ public final class CampusHubStore {
     /// Standalone SIBANGKU read ("Read again"): one ephemeral WebView, destroyed right after.
     public func refreshSibangku(engine: (any EphemeralWebSyncRunning)? = nil, now: Date = Date()) async {
         guard campus == .ui, sibangkuState != .loading else { return }
+        // Single-flight: while the unified SSO sync (or any campus WebView) runs, never open
+        // a second window; the running session already reads SIBANGKU for Fasilkom.
+        guard engine != nil || !EphemeralWebSyncEngine.isAnySessionActive else { return }
         sibangkuState = .loading
         let runner = engine ?? EphemeralWebSyncEngine()
         defer { runner.cancel() }
@@ -196,6 +239,10 @@ public final class CampusHubStore {
             }
             ingestSibangku(try SibangkuParser.parse(json: data, checkedAt: now))
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled {
+                sibangkuState = .idle
+                return
+            }
             sibangkuState = .failed(error.localizedDescription)
         }
     }
@@ -242,11 +289,11 @@ public final class CampusHubStore {
     // MARK: Derived: Inbox
 
     public var notifications: [CampusNotification] {
-        Self.sources(for: campus).flatMap { extras[$0]?.notifications ?? [] }.sorted { $0.createdAt > $1.createdAt }
+        activeSources.flatMap { extras[$0]?.notifications ?? [] }.sorted { $0.createdAt > $1.createdAt }
     }
 
     public var freshMaterials: [CampusFreshMaterial] {
-        Self.sources(for: campus).flatMap { extras[$0]?.fresh ?? [] }
+        activeSources.flatMap { extras[$0]?.fresh ?? [] }
             .filter { !customization.state.inboxReadIDs.contains($0.id) }
             .sorted { $0.detectedAt > $1.detectedAt }
     }
@@ -275,7 +322,8 @@ public final class CampusHubStore {
     // MARK: Derived: grades & forum
 
     public var grades: [CampusGradeItem] {
-        Self.sources(for: campus).flatMap { extras[$0]?.grades ?? [] }
+        activeSources.flatMap { extras[$0]?.grades ?? [] }
+            .filter { !customization.state.isHidden(code: $0.course.shortName, name: $0.course.fullName) }
     }
 
     public func recentGrades(limit: Int = 6) -> [CampusGradeItem] {
@@ -299,18 +347,18 @@ public final class CampusHubStore {
     }
 
     public var forumPosts: [CampusForumPost] {
-        Self.sources(for: campus).flatMap { extras[$0]?.forumPosts ?? [] }
+        activeSources.flatMap { extras[$0]?.forumPosts ?? [] }
             .filter { !customization.state.dismissedDeadlineIDs.contains($0.id) }
             .filter { !customization.state.isHidden(code: $0.course.shortName, name: $0.course.fullName) }
             .sorted { $0.postedAt > $1.postedAt }
     }
 
     public var lastExtrasSyncedAt: Date? {
-        Self.sources(for: campus).compactMap { extras[$0]?.syncedAt }.max()
+        activeSources.compactMap { extras[$0]?.syncedAt }.max()
     }
 
     public var unavailableExtrasSections: Set<String> {
-        let sources = Self.sources(for: campus).filter { extras[$0] != nil }
+        let sources = activeSources.filter { extras[$0] != nil }
         guard !sources.isEmpty else { return [] }
         // Unavailable only when every connected source refused it.
         return sources.map { Set(extras[$0]?.unavailableSections ?? []) }.reduce(Set(CampusExtrasSourceSections.all)) { $0.intersection($1) }
@@ -325,13 +373,14 @@ public final class CampusHubStore {
 
     /// Topics an exam covers, from the course plan (midterm weeks 1–7, finals 8–16).
     public func examTopics(for seat: SibangkuExamSeat, kind: ExamPeriodKind?) -> [String] {
-        let examKey = CourseIdentity.nameKey(seat.course)
-        let examNorm = CourseIdentity.normalizedName(seat.course)
-        let plan = customization.state.rpsPlans.first { key, _ in
-            if key == examKey { return true }
-            let keyNorm = key.replacingOccurrences(of: "name:", with: "").replacingOccurrences(of: "code:", with: "")
-            return !keyNorm.isEmpty && (keyNorm.contains(examNorm) || examNorm.contains(keyNorm))
-        }?.value
+        let plan = rpsPlan(code: "", name: seat.course) ?? {
+            let examNorm = CourseIdentity.normalizedName(CourseIdentity.baseName(seat.course))
+            guard !examNorm.isEmpty else { return nil }
+            return customization.state.rpsPlans.first { key, _ in
+                let keyNorm = key.replacingOccurrences(of: "name:", with: "").replacingOccurrences(of: "code:", with: "")
+                return !keyNorm.isEmpty && (keyNorm.contains(examNorm) || examNorm.contains(keyNorm))
+            }?.value
+        }()
         guard let plan else { return [] }
         let weeks: ClosedRange<Int> = (kind ?? .midterm) == .midterm ? 1...7 : 8...16
         return plan.topicsByWeek
@@ -345,8 +394,20 @@ public final class CampusHubStore {
     }
 
     public func rpsPlan(code: String, name: String) -> CourseRPSPlan? {
-        customization.state.rpsPlans[CourseIdentity.key(code: code, name: name)]
-            ?? customization.state.rpsPlans[CourseIdentity.nameKey(name)]
+        if let direct = customization.state.rpsPlans[CourseIdentity.key(code: code, name: name)] {
+            return direct
+        }
+        let nameKey = CourseIdentity.nameKey(name)
+        if let byName = customization.state.rpsPlans[nameKey] {
+            return byName
+        }
+        let norm = CourseIdentity.normalizedName(CourseIdentity.baseName(name))
+        guard !norm.isEmpty else { return nil }
+        return customization.state.rpsPlans.first { key, _ in
+            guard key.hasPrefix("name:") else { return false }
+            let keyNorm = String(key.dropFirst(5))
+            return !keyNorm.isEmpty && (keyNorm == norm || keyNorm.contains(norm) || norm.contains(keyNorm))
+        }?.value
     }
 
     public func topicThisWeek(code: String, name: String, now: Date = Date()) -> String? {

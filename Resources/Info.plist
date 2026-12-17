@@ -32,5 +32,7 @@
     <string>Lumi Lite uses your location to fetch local BMKG and Open-Meteo rain alerts.</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>Lumi Lite communicates with Spotify and Apple Music to read playback metadata and control playback.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Lumi Lite uses the microphone only during voice calls and group voice rooms you join.</string>
 </dict>
 </plist>

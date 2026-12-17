@@ -46,14 +46,21 @@ public final class SlcmUIProvider: ScheduleProvider, CampusIdentifiable {
     private let credentialStore: any ScheduleCredentialStore
     private let cache: ScheduleOfflineCache
 
+    private let credentialRestore: CampusCredentialRestore
+    /// Background Keychain read started by `init` (`.background` only); tests await it.
+    public private(set) var credentialRestoreTask: Task<Void, Never>?
+    public func waitForCredentialRestore() async { await credentialRestoreTask?.value }
+
     public init(
         syncEngine: (any EphemeralWebSyncRunning)? = nil,
         credentialStore: any ScheduleCredentialStore = KeychainScheduleCredentialStore(),
-        cache: ScheduleOfflineCache = ScheduleOfflineCache()
+        cache: ScheduleOfflineCache = ScheduleOfflineCache(),
+        credentialRestore: CampusCredentialRestore = .immediate
     ) {
         self.syncEngine = syncEngine ?? EphemeralWebSyncEngine()
         self.credentialStore = credentialStore
         self.cache = cache
+        self.credentialRestore = credentialRestore
         restoreOfflineState()
     }
 
@@ -68,7 +75,7 @@ public final class SlcmUIProvider: ScheduleProvider, CampusIdentifiable {
         return EphemeralWebSyncRequest(
             title: "Sync SLCM Schedule (SSO UI)",
             startURL: schedulePageURL,
-            allowedHosts: ["slcm.ui.ac.id", "sso.ui.ac.id", "login.ui.ac.id"],
+            allowedHosts: UnifiedCampusSSOSyncService.uiSSOHosts,
             userScripts: [
                 EphemeralUserScript(source: interceptor, injectionTime: .atDocumentStart, forMainFrameOnly: true)
             ],
@@ -289,9 +296,20 @@ public final class SlcmUIProvider: ScheduleProvider, CampusIdentifiable {
             connectionState = .connected(accountLabel: cached.accountLabel)
             return
         }
-        if let data = try? credentialStore.load(service: Self.keychainService, account: Self.keychainAccount),
-           let stored = try? JSONDecoder().decode(SlcmStoredSession.self, from: data) {
-            connectionState = .connected(accountLabel: stored.accountLabel)
+        let store = credentialStore
+        let service = Self.keychainService
+        let account = Self.keychainAccount
+        let read: @Sendable () -> Data? = { try? store.load(service: service, account: account) }
+        let apply: (Data?) -> Void = { [weak self] data in
+            guard let self, let data, let stored = try? JSONDecoder().decode(SlcmStoredSession.self, from: data) else { return }
+            self.connectionState = .connected(accountLabel: stored.accountLabel)
+        }
+        guard credentialRestore == .background else { return apply(read()) }
+        let initial = connectionState
+        credentialRestoreTask = Task { [weak self] in
+            let data = await CampusKeychainRead.offMain(read)
+            guard let self, self.connectionState == initial else { return }
+            apply(data)
         }
     }
 }

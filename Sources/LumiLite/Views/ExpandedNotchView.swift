@@ -6,7 +6,6 @@ public struct ExpandedNotchView: View {
     @Bindable var viewModel: NotchViewModel
     let palette: ThemePalette
     let contentTop: CGFloat
-    let isExpandSettled: Bool
 
     @Namespace private var dockNamespace
     @State private var isDraggingTopBar = false
@@ -20,7 +19,6 @@ public struct ExpandedNotchView: View {
         viewModel: NotchViewModel,
         palette: ThemePalette,
         contentTop: CGFloat,
-        isExpandSettled: Bool = true,
         onDragBegan: ((CGPoint) -> Void)? = nil,
         onDragChanged: ((CGPoint) -> Void)? = nil,
         onDragEnded: ((CGPoint) -> Void)? = nil
@@ -28,7 +26,6 @@ public struct ExpandedNotchView: View {
         self.viewModel = viewModel
         self.palette = palette
         self.contentTop = contentTop
-        self.isExpandSettled = isExpandSettled
         self.onDragBegan = onDragBegan
         self.onDragChanged = onDragChanged
         self.onDragEnded = onDragEnded
@@ -44,6 +41,7 @@ public struct ExpandedNotchView: View {
 
                 // Layer 1: Top Bar (.xtop)
                 topBar
+                headerChips
 
                 if viewModel.isShowingCampusOnboarding {
                     CampusOnboardingView(viewModel: viewModel, palette: palette)
@@ -60,6 +58,30 @@ public struct ExpandedNotchView: View {
                         }
                     }
                     .padding(.horizontal, 18)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .stroke(ThemePalette.charge.opacity(viewModel.hasIncomingCall ? 0.65 : 0), lineWidth: 1.2)
+                            .padding(.horizontal, 18)
+                    )
+
+                    if let studyToast = viewModel.friendStudyToastMessage {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(ThemePalette.charge)
+                                .frame(width: 6, height: 6)
+                            Text(studyToast)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(palette.foreground)
+                                .lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Capsule().fill(palette.raised))
+                        .padding(.horizontal, 18)
+                        .padding(.top, 4)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
 
                     // Layer 2: Body Area (.xbody) with all 10 Tab Transitions
                     bodyArea
@@ -81,6 +103,7 @@ public struct ExpandedNotchView: View {
         }
         .animation(.easeInOut(duration: 0.16), value: viewModel.isFileDropOverlayVisible)
         .animation(.easeInOut(duration: 0.16), value: viewModel.setupTour)
+        .animation(.easeInOut(duration: 0.18), value: viewModel.friendStudyToastMessage)
     }
 
     // MARK: - Layer 1: Top Bar (.xtop)
@@ -247,7 +270,7 @@ public struct ExpandedNotchView: View {
                 language: viewModel.settings.language,
                 lumiEnabled: viewModel.settings.lumi,
                 lumiLook: viewModel.settings.lumiLook,
-                lumiCalm: viewModel.settings.lumiCalm,
+                lumiCalm: viewModel.effectiveLumiCalm,
                 weatherAlertsEnabled: Binding(
                     get: { viewModel.settings.weatherAlerts },
                     set: { viewModel.settings.weatherAlerts = $0 }
@@ -291,6 +314,54 @@ public struct ExpandedNotchView: View {
         }
     }
 
+    // MARK: - Header chip row (Lumi `chip`: Shelf → Clear; Clipboard → Pause/Resume + Clear)
+
+    @ViewBuilder
+    private var headerChips: some View {
+        let isID = viewModel.settings.language == .id
+        switch viewModel.selectedPage {
+        case .clipboard where !viewModel.isShowingCampusOnboarding:
+            HStack(spacing: 6) {
+                Spacer()
+                headerChip(viewModel.settings.clipPaused ? (isID ? "Lanjutkan" : "Resume") : (isID ? "Jeda" : "Pause"),
+                           tint: viewModel.settings.clipPaused ? palette.warnColor : palette.text2) {
+                    viewModel.settings.clipPaused.toggle()
+                    viewModel.soundPlayer.play(.toggle, settings: viewModel.settings)
+                }
+                if !viewModel.clipboardStore.entries.isEmpty {
+                    headerChip(isID ? "Hapus" : "Clear", tint: palette.text2) {
+                        viewModel.clipboardStore.clear()
+                        viewModel.soundPlayer.play(.tap, settings: viewModel.settings)
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 4)
+        case .shelf where !viewModel.isShowingCampusOnboarding && !viewModel.fileShelfStore.items.isEmpty:
+            HStack(spacing: 6) {
+                Spacer()
+                headerChip(isID ? "Hapus" : "Clear", tint: palette.text2) {
+                    viewModel.soundPlayer.play(.tap, settings: viewModel.settings)
+                    viewModel.fileShelfStore.clear()
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 4)
+        default:
+            EmptyView()
+        }
+    }
+
+    private func headerChip(_ title: String, tint: Color, action: @escaping () -> Void) -> some View {
+        Button(title, action: action)
+            .buttonStyle(.plain)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Capsule().fill(palette.raised))
+    }
+
     // MARK: - Layer 3: Bottom 2-Level Expanding Dock + Pin Button (.xrail)
 
     private var bottomDock: some View {
@@ -321,6 +392,22 @@ public struct ExpandedNotchView: View {
                                             Capsule().fill(isGroupActive && pages.count == 1 ? palette.pressed : .clear)
                                         )
 
+                                    if group == .settings, SettingsServices.updateChecker.availableRelease != nil {
+                                        // Lumi `rail-dot`: an update is available.
+                                        Circle()
+                                            .fill(palette.accent)
+                                            .frame(width: 6, height: 6)
+                                            .offset(x: -3, y: 3)
+                                            .accessibilityLabel(viewModel.settings.language == .id ? "Pembaruan tersedia" : "Update available")
+                                    }
+                                    if group == .campus, viewModel.isCampusExamsFresh {
+                                        // Lumi `fresh`: a new SIBANGKU exam schedule is waiting in Campus › Exams.
+                                        Circle()
+                                            .fill(palette.accent)
+                                            .frame(width: 6, height: 6)
+                                            .offset(x: -3, y: 3)
+                                            .accessibilityLabel(viewModel.settings.language == .id ? "Jadwal ujian baru" : "New exam schedule")
+                                    }
                                     if let badge = groupBadgeCount(group), badge > 0, !isGroupActive {
                                         Text(badge > 9 ? "9+" : "\(badge)")
                                             .font(.system(size: 8, weight: .bold))
@@ -351,6 +438,8 @@ public struct ExpandedNotchView: View {
                                                     campus: viewModel.settings.campusProfile,
                                                     uiFacultyMode: viewModel.settings.uiFacultyMode
                                                 ))
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
                                                 // Lumi `rail-pg-count`.
                                                 if let count = pageBadgeCount(page), count > 0 {
                                                     Text(count > 9 ? "9+" : "\(count)")
@@ -382,6 +471,8 @@ public struct ExpandedNotchView: View {
                 }
                 .padding(3)
             }
+            // Lumi `rail`: vertical wheel → horizontal scroll.
+            .background(HorizontalWheelBridge())
             // Lumi keeps the active page in view (`rail` auto-scroll with margin).
             .onAppear { railProxy.scrollTo(viewModel.selectedPage, anchor: .center) }
             .onChange(of: viewModel.selectedPage) { _, page in
@@ -395,12 +486,13 @@ public struct ExpandedNotchView: View {
             .clipShape(Capsule())
             .frame(height: 34)
 
-            // Right-side Pin Toggle Button (34x34 pt) with floating toast
-            ZStack(alignment: .top) {
+            // Right-side Pin Toggle Button (34x34 pt) with trailing-anchored floating toast
+            ZStack(alignment: .topTrailing) {
                 if let toast = viewModel.pinToastMessage {
                     Text(toast)
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(palette.foreground)
+                        .lineLimit(1)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
                         .background(

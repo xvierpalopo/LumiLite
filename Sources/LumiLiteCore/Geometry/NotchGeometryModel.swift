@@ -565,6 +565,13 @@ public enum NotchGeometryEngine {
         }
     }
 
+    public static func panelCollectionBehavior(hideInFullscreen: Bool) -> NSWindow.CollectionBehavior {
+        if hideInFullscreen {
+            return [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        }
+        return [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+    }
+
     public static func fixedCanvasFrame(
         metrics: NotchHardwareMetrics,
         settings: LumiSettings,
@@ -576,29 +583,43 @@ public enum NotchGeometryEngine {
         let dock = dockMode(for: settings)
         let scale = CGFloat(min(max(settings.scale, 0.8), 1.4))
 
-        let originX: CGFloat
+        let minOriginX = visibleFrame.minX
+        let maxOriginX = max(minOriginX, visibleFrame.maxX - canvasSize.width)
+        let rawOriginX: CGFloat
         switch dock {
         case .sideDocked(let side):
-            originX = side < 0 ? screenFrame.minX : (screenFrame.maxX - canvasSize.width)
+            rawOriginX = side < 0 ? visibleFrame.minX : (visibleFrame.maxX - canvasSize.width)
         case .topDocked, .floating, .bottomDocked:
-            originX = (screenFrame.midX + CGFloat(settings.resolvedDockOffset) - canvasSize.width / 2.0).rounded()
+            rawOriginX = (screenFrame.midX + CGFloat(settings.resolvedDockOffset) - canvasSize.width / 2.0).rounded()
         }
+        let originX = min(max(rawOriginX, minOriginX), maxOriginX).rounded()
 
+        let minOriginY = visibleFrame.minY
+        let maxOriginY = max(minOriginY, visibleFrame.maxY - canvasSize.height)
         let originY: CGFloat
         switch anchor {
         case .top:
-            let topOffset = max(0, CGFloat(settings.posY))
-            originY = (screenFrame.maxY - topOffset - canvasSize.height).rounded()
+            if dock == .topDocked {
+                // Top-docked notch sits flush at screenFrame.maxY (inside menu bar / hardware notch)
+                // while never extending below visibleFrame.minY on short displays.
+                let rawTopY = (screenFrame.maxY - canvasSize.height).rounded()
+                originY = max(minOriginY, rawTopY)
+            } else {
+                let topOffset = max(0, CGFloat(settings.posY))
+                let rawY = (screenFrame.maxY - topOffset - canvasSize.height).rounded()
+                originY = min(max(rawY, minOriginY), maxOriginY).rounded()
+            }
         case .bottom:
             if dock == .bottomDocked {
-                originY = screenFrame.minY
+                originY = minOriginY.rounded()
             } else {
                 let collapsedH = liveStripHeight * scale
-                let bottomY = max(visibleFrame.minY, screenFrame.maxY - CGFloat(settings.posY) - collapsedH)
-                originY = bottomY.rounded()
+                let rawY = (screenFrame.maxY - CGFloat(settings.posY) - collapsedH).rounded()
+                originY = min(max(rawY, minOriginY), maxOriginY).rounded()
             }
         case .center:
-            originY = (screenFrame.midY - canvasSize.height / 2.0 + CGFloat(settings.resolvedDockOffset)).rounded()
+            let rawY = (screenFrame.midY - canvasSize.height / 2.0 + CGFloat(settings.resolvedDockOffset)).rounded()
+            originY = min(max(rawY, minOriginY), maxOriginY).rounded()
         }
 
         return NSRect(x: originX, y: originY, width: canvasSize.width, height: canvasSize.height)

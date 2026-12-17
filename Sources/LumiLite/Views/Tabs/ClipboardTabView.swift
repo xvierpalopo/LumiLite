@@ -11,41 +11,7 @@ public struct ClipboardTabView: View {
     public var body: some View {
         let store = viewModel.clipboardStore
         VStack(spacing: 6) {
-            HStack(spacing: 6) {
-                Text("Clipboard")
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(palette.text2)
-                Text("(\(store.entries.count)/\(ClipboardHistoryStore.maxItems))")
-                    .font(.system(size: 11))
-                    .foregroundStyle(palette.text3)
-
-                Spacer()
-
-                Button(viewModel.settings.clipPaused ? "Resume" : "Pause") {
-                    viewModel.settings.clipPaused.toggle()
-                    viewModel.soundPlayer.play(.toggle, settings: viewModel.settings)
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(viewModel.settings.clipPaused ? palette.warnColor : palette.text2)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 3)
-                .background(Capsule().fill(palette.raised))
-
-                if !store.entries.isEmpty {
-                    Button("Clear") {
-                        store.clear()
-                        viewModel.soundPlayer.play(.tap, settings: viewModel.settings)
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(palette.text2)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Capsule().fill(palette.raised))
-                }
-            }
-
+            // Pause/Resume + Clear live in the header chip row (Lumi `chip`, ExpandedNotchView).
             if store.entries.isEmpty {
                 VStack(spacing: 6) {
                     Spacer()

@@ -240,13 +240,16 @@ struct VoiceCallTests {
         #expect(m.call.phase == .idle)
         #expect(m.call.error == "Missed call" || m.call.error == nil)
 
-        await m.startCall(to: "bob")
-        m.handleBroadcast(sub: "call-alice", event: "invite", payload: ["from": .string("bob")])
+        // Use a normal ring timeout for the busy + decline assertions so heavy parallel test load cannot expire the ring timer mid-test.
+        let (m2, t2) = makeManager(ring: 5)
+        await m2.startCall(to: "bob")
+        m2.handleBroadcast(sub: "call-alice", event: "invite", payload: ["from": .string("bob")])
         await settle()
-        #expect(t.events("call-bob").contains("busy"))
-        m.handleBroadcast(sub: "call-alice", event: "decline", payload: ["from": .string("bob")])
-        #expect(m.call.error == "Call declined")
-        #expect(!m.hasLiveAudio)
+        #expect(t2.events("call-bob").contains("busy"))
+        m2.handleBroadcast(sub: "call-alice", event: "decline", payload: ["from": .string("bob")])
+        #expect(m2.call.error == "Call declined")
+        #expect(!m2.hasLiveAudio)
+        _ = t
     }
 
     @Test func microphoneDeniedGivesFriendlyErrorAndNoAudio() async {

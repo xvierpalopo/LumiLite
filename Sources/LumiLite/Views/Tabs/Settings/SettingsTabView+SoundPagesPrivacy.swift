@@ -116,10 +116,8 @@ extension SettingsTabView {
     var studyFocusContent: some View {
         VStack(alignment: .leading, spacing: 8) {
             itemToggle("focusMute", isOn: Binding(get: { viewModel.settings.focusMute }, set: { viewModel.settings.focusMute = $0 }))
-            itemToggle("nextClass", isOn: Binding(get: { viewModel.settings.classPill }, set: { viewModel.settings.classPill = $0 }))
             itemToggle("classMode", isOn: Binding(get: { viewModel.settings.classMode }, set: { viewModel.settings.classMode = $0 }))
             itemToggle("urgentDeadlines", isOn: Binding(get: { viewModel.settings.deadlineAlert }, set: { viewModel.settings.deadlineAlert = $0 }))
-            itemToggle("wellbeing", isOn: Binding(get: { viewModel.settings.wellbeing }, set: { viewModel.settings.wellbeing = $0 }))
             // Same switch as People › Profile and Ranks: gates presence label/since/todayMin, study_days and sessions.
             itemToggle("shareStudy", isOn: Binding(
                 get: { viewModel.socialCoordinator.shareStudyEnabled },
@@ -148,7 +146,10 @@ extension SettingsTabView {
             itemToggle("clipSkipSecrets", isOn: Binding(get: { viewModel.settings.clipSkipSecrets }, set: { viewModel.settings.clipSkipSecrets = $0 }))
 
             choiceRow(label("clipClear")) {
-                ForEach([(0, "Off"), (1, "1m"), (5, "5m"), (15, "15m"), (60, "1h")], id: \.0) { mins, text in
+                let options: [(Int, String)] = isID
+                    ? [(0, "Mati"), (1, "1m"), (5, "5m"), (15, "15m"), (60, "1j")]
+                    : [(0, "Off"), (1, "1m"), (5, "5m"), (15, "15m"), (60, "1h")]
+                ForEach(options, id: \.0) { mins, text in
                     pillChoice(text, selected: viewModel.settings.clipAutoClear == mins) {
                         viewModel.settings.clipAutoClear = mins
                     }

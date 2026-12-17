@@ -78,7 +78,7 @@ extension SettingsTabView {
             sliderRow(label("shine"), value: Binding(
                 get: { viewModel.settings.glassShine },
                 set: { viewModel.settings.glassShine = $0 }
-            ), range: 0...1, step: 0.05, trailing: viewModel.settings.glassShine <= 0.01 ? "Off" : "\(Int((viewModel.settings.glassShine * 100).rounded()))%")
+            ), range: 0...1, step: 0.05, trailing: viewModel.settings.glassShine <= 0.01 ? (isID ? "Mati" : "Off") : "\(Int((viewModel.settings.glassShine * 100).rounded()))%")
 
             Text(isID
                  ? "Kaca sengaja tidak sepenuhnya bening, dan selalu ada lapisan tipis agar teks tetap terbaca."
@@ -114,7 +114,7 @@ extension SettingsTabView {
             sliderRow(label("grain"), value: Binding(
                 get: { viewModel.settings.gradientGrain },
                 set: { viewModel.settings.gradientGrain = $0 }
-            ), range: 0...0.6, step: 0.02, trailing: viewModel.settings.gradientGrain <= 0.01 ? "Off" : "\(min(100, grainPct))%")
+            ), range: 0...0.6, step: 0.02, trailing: viewModel.settings.gradientGrain <= 0.01 ? (isID ? "Mati" : "Off") : "\(min(100, grainPct))%")
         }
     }
 
@@ -174,7 +174,7 @@ extension SettingsTabView {
             sliderRow(label("clockSize"), value: Binding(
                 get: { viewModel.settings.clockSize },
                 set: { viewModel.settings.clockSize = $0 }
-            ), range: 12...22, step: 1, trailing: viewModel.settings.clockSize == 15 ? "Default" : "\(textSizePct)%")
+            ), range: 12...22, step: 1, trailing: viewModel.settings.clockSize == 15 ? (isID ? "Bawaan" : "Default") : "\(textSizePct)%")
 
             sliderRow(label("lyricOffset"), value: Binding(
                 get: { viewModel.settings.lyricOffset },
@@ -240,7 +240,6 @@ extension SettingsTabView {
     var systemPopupsContent: some View {
         VStack(alignment: .leading, spacing: 8) {
             itemToggle("popVolume", isOn: Binding(get: { viewModel.settings.popVolume }, set: { viewModel.settings.popVolume = $0 }))
-            itemToggle("popBrightness", isOn: Binding(get: { viewModel.settings.popBrightness }, set: { viewModel.settings.popBrightness = $0 }))
             itemToggle("popLockKeys", isOn: Binding(get: { viewModel.settings.popLockKeys }, set: { viewModel.settings.popLockKeys = $0 }))
             itemToggle("popCharging", isOn: Binding(get: { viewModel.settings.popCharging }, set: { viewModel.settings.popCharging = $0 }))
         }
@@ -305,7 +304,7 @@ extension SettingsTabView {
                 ZStack {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(palette.pressed)
-                    Text(motionPreviewToggle ? "Page B" : "Page A")
+                    Text(motionPreviewToggle ? (isID ? "Halaman B" : "Page B") : (isID ? "Halaman A" : "Page A"))
                         .id(motionPreviewToggle)
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(palette.foreground)
@@ -314,7 +313,7 @@ extension SettingsTabView {
                 .frame(height: 30)
                 .clipped()
 
-                smallButton("Replay", prominent: true) {
+                smallButton(isID ? "Putar ulang" : "Replay", prominent: true) {
                     withAnimation(TabTransitions.animation(for: viewModel.settings.tabAnim)) {
                         motionPreviewToggle.toggle()
                     }

@@ -74,8 +74,15 @@ public static class LocalStorage
 
     public static LocalStudyLedger LoadLedger()
     {
-        var path = Path.Combine(Root, "study-ledger.json");
-        return LocalStudyLedger.Deserialize(File.Exists(path) ? File.ReadAllText(path) : null);
+        try
+        {
+            var path = Path.Combine(Root, "study-ledger.json");
+            return LocalStudyLedger.Deserialize(File.Exists(path) ? File.ReadAllText(path) : null);
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException or FormatException)
+        {
+            return LocalStudyLedger.Deserialize(null);
+        }
     }
 
     public static void SaveLedger(LocalStudyLedger ledger) => WriteAtomic("study-ledger.json", ledger.Serialize());

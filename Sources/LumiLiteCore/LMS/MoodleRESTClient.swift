@@ -127,6 +127,28 @@ public struct MoodleAssignment: Equatable, Sendable {
     }
 }
 
+public struct MoodleQuiz: Equatable, Sendable {
+    public let id: Int
+    public let cmid: Int?
+    public let courseId: Int
+    public let name: String
+    public let timeClose: Date?
+
+    public init(
+        id: Int,
+        cmid: Int?,
+        courseId: Int,
+        name: String,
+        timeClose: Date?
+    ) {
+        self.id = id
+        self.cmid = cmid
+        self.courseId = courseId
+        self.name = name
+        self.timeClose = timeClose
+    }
+}
+
 /// Shared Moodle Web Services REST client used by both SCELE UI and eLOK UGM.
 public struct MoodleRESTClient: Sendable {
     public let baseURL: URL
@@ -229,6 +251,13 @@ public struct MoodleRESTClient: Sendable {
         return try Self.parseAssignments(data)
     }
 
+    public func fetchQuizzes(token: String, courseIds: [Int]) async throws -> [MoodleQuiz] {
+        guard !courseIds.isEmpty else { return [] }
+        let params = courseIds.enumerated().map { idx, cid in ("courseids[\(idx)]", String(cid)) }
+        let data = try await callWS(token: token, function: "mod_quiz_get_quizzes_by_courses", params: params)
+        return try Self.parseQuizzes(data)
+    }
+
     public func fetchSubmissionStatus(token: String, assignId: Int) async throws -> AcademicSubmissionStatus {
         let data = try await callWS(
             token: token,
@@ -241,7 +270,9 @@ public struct MoodleRESTClient: Sendable {
     public func fetchAllDeadlines(token: String, userId: Int, now: Date = Date()) async throws -> [AcademicDeadline] {
         let courses = (try? await fetchActiveCourses(token: token, userId: userId)) ?? []
         let events = (try? await fetchActionEvents(token: token, now: now)) ?? []
-        let assignments = (try? await fetchAssignments(token: token, courseIds: courses.map(\.id))) ?? []
+        let courseIds = courses.map(\.id)
+        let assignments = (try? await fetchAssignments(token: token, courseIds: courseIds)) ?? []
+        let quizzes = (try? await fetchQuizzes(token: token, courseIds: courseIds)) ?? []
 
         // Collect candidate assignment IDs within [-7d, +14d] to enrich submission status without spamming the LMS.
         let windowStart = now.addingTimeInterval(-7 * 86_400)
@@ -273,6 +304,7 @@ public struct MoodleRESTClient: Sendable {
             courses: courses,
             events: events,
             assignments: assignments,
+            quizzes: quizzes,
             submissionStatuses: statuses,
             now: now
         )
@@ -311,6 +343,9 @@ public struct MoodleRESTClient: Sendable {
         } catch let err as MoodleClientError {
             throw err
         } catch {
+            if SocialError.isCancellation(error) {
+                throw CancellationError()
+            }
             throw MoodleClientError.networkError(error.localizedDescription)
         }
     }
@@ -494,6 +529,30 @@ public struct MoodleRESTClient: Sendable {
         return results
     }
 
+    public static func parseQuizzes(_ data: Data) throws -> [MoodleQuiz] {
+        try throwIfMoodleException(data)
+        guard let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let quizzes = dict["quizzes"] as? [[String: Any]] else {
+            throw MoodleClientError.decodingError("Invalid Moodle quizzes payload.")
+        }
+
+        return quizzes.compactMap { item in
+            guard let id = (item["id"] as? NSNumber)?.intValue,
+                  let name = item["name"] as? String else { return nil }
+            let courseId = (item["course"] as? NSNumber)?.intValue ?? 0
+            let cmid = (item["coursemodule"] as? NSNumber)?.intValue
+            let closeEpoch = (item["timeclose"] as? NSNumber)?.doubleValue ?? 0
+            let timeClose = closeEpoch > 0 ? Date(timeIntervalSince1970: closeEpoch) : nil
+            return MoodleQuiz(
+                id: id,
+                cmid: cmid,
+                courseId: courseId,
+                name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+                timeClose: timeClose
+            )
+        }
+    }
+
     public static func parseSubmissionStatus(_ data: Data) throws -> AcademicSubmissionStatus {
         try throwIfMoodleException(data)
         guard let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -523,6 +582,7 @@ public struct MoodleRESTClient: Sendable {
         courses: [MoodleCourse],
         events: [MoodleActionEvent],
         assignments: [MoodleAssignment],
+        quizzes: [MoodleQuiz] = [],
         submissionStatuses: [Int: AcademicSubmissionStatus],
         now: Date = Date()
     ) -> [AcademicDeadline] {
@@ -553,7 +613,29 @@ public struct MoodleRESTClient: Sendable {
             )
         }
 
-        // 2. Merge calendar action events (deduplicating assign events by instanceId, preserving quizzes & other modules)
+        // 1b. Add quizzes from mod_quiz_get_quizzes_by_courses (authoritative quiz ID & cmid URL)
+        for quiz in quizzes {
+            guard let dueDate = quiz.timeClose, dueDate >= cutoffPast else { continue }
+            let key = "quiz-\(quiz.id)"
+            let course = courseLookup[quiz.courseId]
+            let code = course?.shortName ?? ""
+            let name = course?.fullName ?? code
+            let url: URL? = quiz.cmid.map {
+                baseURL.appendingPathComponent("mod/quiz/view.php").appendingQueryItem(name: "id", value: String($0))
+            }
+            byKey[key] = AcademicDeadline(
+                id: key,
+                campus: campus,
+                courseCode: code,
+                courseName: name,
+                title: quiz.name,
+                dueDate: dueDate,
+                submissionStatus: .notSubmitted,
+                sourceURL: url
+            )
+        }
+
+        // 2. Merge calendar action events (deduplicating assign & quiz events by instanceId)
         for event in events {
             guard event.dueDate >= cutoffPast else { continue }
             let key: String
@@ -561,6 +643,9 @@ public struct MoodleRESTClient: Sendable {
             if event.moduleName == "assign", let inst = event.instanceId {
                 key = "assign-\(inst)"
                 status = submissionStatuses[inst] ?? byKey[key]?.submissionStatus ?? .notSubmitted
+            } else if event.moduleName == "quiz", let inst = event.instanceId {
+                key = "quiz-\(inst)"
+                status = byKey[key]?.submissionStatus ?? .notSubmitted
             } else {
                 key = "event-\(event.id)"
                 status = .notSubmitted

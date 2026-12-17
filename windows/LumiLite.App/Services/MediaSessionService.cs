@@ -11,8 +11,10 @@ public sealed record NowPlaying(string Title, string Artist, string AppId, bool 
 /// </summary>
 public sealed class MediaSessionService : IDisposable
 {
+    private readonly object _sync = new();
     private GlobalSystemMediaTransportControlsSessionManager? _manager;
     private GlobalSystemMediaTransportControlsSession? _session;
+    private bool _disposed;
 
     public event Action<NowPlaying?>? Changed;
 
@@ -20,35 +22,113 @@ public sealed class MediaSessionService : IDisposable
 
     public async Task StartAsync()
     {
+        GlobalSystemMediaTransportControlsSessionManager manager;
         try
         {
-            _manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+            manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
         }
         catch (Exception)
         {
             return; // SMTC unavailable (e.g. Windows N without Media Feature Pack).
         }
 
-        _manager.CurrentSessionChanged += (_, _) => AttachSession(_manager.GetCurrentSession());
-        AttachSession(_manager.GetCurrentSession());
+        lock (_sync)
+        {
+            if (_disposed) return;
+            _manager = manager;
+            _manager.CurrentSessionChanged += OnCurrentSessionChanged;
+            AttachSessionLocked(SafeGetCurrentSession(manager));
+        }
+
+        _ = RefreshAsync();
     }
 
     public async Task TogglePlayPauseAsync()
     {
-        if (_session is not null) await _session.TryTogglePlayPauseAsync();
+        var session = GetSessionSnapshot();
+        if (session is null) return;
+        try
+        {
+            await session.TryTogglePlayPauseAsync();
+        }
+        catch (Exception)
+        {
+            // Session may have closed before the command ran.
+        }
     }
 
     public async Task NextAsync()
     {
-        if (_session is not null) await _session.TrySkipNextAsync();
+        var session = GetSessionSnapshot();
+        if (session is null) return;
+        try
+        {
+            await session.TrySkipNextAsync();
+        }
+        catch (Exception)
+        {
+            // Session may have closed before the command ran.
+        }
     }
 
     public async Task PreviousAsync()
     {
-        if (_session is not null) await _session.TrySkipPreviousAsync();
+        var session = GetSessionSnapshot();
+        if (session is null) return;
+        try
+        {
+            await session.TrySkipPreviousAsync();
+        }
+        catch (Exception)
+        {
+            // Session may have closed before the command ran.
+        }
+    }
+
+    private GlobalSystemMediaTransportControlsSession? GetSessionSnapshot()
+    {
+        lock (_sync)
+        {
+            return _disposed ? null : _session;
+        }
+    }
+
+    private static GlobalSystemMediaTransportControlsSession? SafeGetCurrentSession(GlobalSystemMediaTransportControlsSessionManager manager)
+    {
+        try
+        {
+            return manager.GetCurrentSession();
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private void OnCurrentSessionChanged(GlobalSystemMediaTransportControlsSessionManager sender, CurrentSessionChangedEventArgs args)
+    {
+        try
+        {
+            AttachSession(SafeGetCurrentSession(sender));
+        }
+        catch (Exception)
+        {
+            // Ignore transient WinRT errors during session handoff.
+        }
     }
 
     private void AttachSession(GlobalSystemMediaTransportControlsSession? session)
+    {
+        lock (_sync)
+        {
+            if (_disposed) return;
+            AttachSessionLocked(session);
+        }
+
+        _ = RefreshAsync();
+    }
+
+    private void AttachSessionLocked(GlobalSystemMediaTransportControlsSession? session)
     {
         if (_session is not null)
         {
@@ -64,18 +144,31 @@ public sealed class MediaSessionService : IDisposable
             _session.PlaybackInfoChanged += OnSessionChanged;
             _session.TimelinePropertiesChanged += OnSessionChanged;
         }
-
-        _ = RefreshAsync();
     }
 
-    private void OnSessionChanged(GlobalSystemMediaTransportControlsSession sender, object args) => _ = RefreshAsync();
+    private async void OnSessionChanged(GlobalSystemMediaTransportControlsSession sender, object args)
+    {
+        try
+        {
+            await RefreshAsync();
+        }
+        catch (Exception)
+        {
+            // Guard async void callback against unhandled exceptions during teardown.
+        }
+    }
 
     private async Task RefreshAsync()
     {
-        var session = _session;
+        var session = GetSessionSnapshot();
         if (session is null)
         {
-            Current = null;
+            lock (_sync)
+            {
+                if (_disposed) return;
+                Current = null;
+            }
+
             Changed?.Invoke(null);
             return;
         }
@@ -85,7 +178,7 @@ public sealed class MediaSessionService : IDisposable
             var props = await session.TryGetMediaPropertiesAsync();
             var playback = session.GetPlaybackInfo();
             var timeline = session.GetTimelineProperties();
-            Current = new NowPlaying(
+            var snapshot = new NowPlaying(
                 props?.Title ?? string.Empty,
                 props?.Artist ?? string.Empty,
                 session.SourceAppUserModelId ?? string.Empty,
@@ -93,7 +186,14 @@ public sealed class MediaSessionService : IDisposable
                 timeline?.Position.TotalSeconds ?? 0,
                 timeline is null ? 0 : (timeline.EndTime - timeline.StartTime).TotalSeconds,
                 timeline?.LastUpdatedTime ?? DateTimeOffset.Now);
-            Changed?.Invoke(Current);
+
+            lock (_sync)
+            {
+                if (_disposed || !ReferenceEquals(_session, session)) return;
+                Current = snapshot;
+            }
+
+            Changed?.Invoke(snapshot);
         }
         catch (Exception)
         {
@@ -101,5 +201,19 @@ public sealed class MediaSessionService : IDisposable
         }
     }
 
-    public void Dispose() => AttachSession(null);
+    public void Dispose()
+    {
+        lock (_sync)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            if (_manager is not null)
+            {
+                _manager.CurrentSessionChanged -= OnCurrentSessionChanged;
+                _manager = null;
+            }
+
+            AttachSessionLocked(null);
+        }
+    }
 }

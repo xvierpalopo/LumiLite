@@ -58,13 +58,14 @@ struct UnifiedSSOAndWeatherAlertsTests {
         #expect(withEmas3.sequenceRequest.allowedHosts.contains("emas3.ui.ac.id"))
     }
 
-    @Test("UI .nonFasilkom unified SSO plan includes SLCM + EMAS 3 ONLY and zero SCELE requests/hosts")
+    @Test("UI .nonFasilkom unified SSO plan includes EMAS 3 ONLY and zero SCELE/SLCM requests/hosts")
     func uiNonFasilkomUnifiedPlanExcludesScele() {
         let plan = UnifiedCampusSSOSyncService.buildPlan(
             options: UnifiedCampusSyncOptions(campus: .ui, uiFacultyMode: .nonFasilkom, includeUIEmas3: true)
         )
-        #expect(plan.stepIDs == [.slcmSchedule, .emas3LMS])
+        #expect(plan.stepIDs == [.emas3LMS])
         #expect(!plan.stepIDs.contains(.sceleLMS))
+        #expect(!plan.stepIDs.contains(.slcmSchedule))
         #expect(!plan.sequenceRequest.allowedHosts.contains("scele.cs.ui.ac.id"))
         for step in plan.sequenceRequest.steps {
             #expect(!step.startURL.absoluteString.contains("scele.cs.ui.ac.id"))
@@ -72,7 +73,7 @@ struct UnifiedSSOAndWeatherAlertsTests {
         }
     }
 
-    @Test("UGM unified SSO plan uses eLOK /login/index.php + SIMASTER portal without signin_proses or managetoken.php")
+    @Test("UGM unified SSO plan uses eLOK /login/index.php?authCAS=CAS + SIMASTER portal without signin_proses or managetoken.php")
     func ugmUnifiedPlanSkipsManageToken() {
         let plan = UnifiedCampusSSOSyncService.buildPlan(
             options: UnifiedCampusSyncOptions(campus: .ugm)
@@ -80,7 +81,7 @@ struct UnifiedSSOAndWeatherAlertsTests {
         #expect(plan.stepIDs == [.elokLMS, .simasterSchedule])
         #expect(plan.primaryButtonTitleID == "Login via SSO UGM")
         #expect(plan.sequenceRequest.steps.count == 2)
-        #expect(plan.sequenceRequest.steps[0].startURL.absoluteString == "https://elok.ugm.ac.id/login/index.php")
+        #expect(plan.sequenceRequest.steps[0].startURL.absoluteString == "https://elok.ugm.ac.id/login/index.php?authCAS=CAS")
         #expect(plan.sequenceRequest.steps[1].startURL.absoluteString == "https://simaster.ugm.ac.id/")
         #expect(plan.sequenceRequest.steps[1].notFoundFallbackURL?.absoluteString == "https://simaster.ugm.ac.id/")
         for step in plan.sequenceRequest.steps {
@@ -649,7 +650,8 @@ struct UnifiedSSOAndWeatherAlertsTests {
 
         let firstRun = monitor.evaluateProactiveAlerts(for: snapshot, now: now)
         #expect(Set(firstRun.map(\.kind)) == [.rainyToday, .hotToday, .highUVToday])
-        #expect(Set(callbackKinds) == [.rainyToday, .hotToday, .highUVToday])
+        // First alert is delivered immediately while remaining alerts are queued sequentially.
+        #expect(callbackKinds == [firstRun[0].kind])
 
         // Same day re-evaluation is deduplicated (0 new alerts)
         let secondRun = monitor.evaluateProactiveAlerts(for: snapshot, now: now.addingTimeInterval(3600))

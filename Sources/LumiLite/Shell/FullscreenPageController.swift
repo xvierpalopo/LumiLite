@@ -3,12 +3,12 @@ import LumiLiteCore
 import Observation
 import SwiftUI
 
-/// Lumi's page "fullscreen" (Calendar, Prompter): a large borderless panel over the current screen.
+/// Lumi's page "fullscreen" (Calendar, Prompter, Settings): a large borderless panel over the current screen.
 /// Esc or the exit button closes it; closing tears down its content (and the prompter's display link).
 @MainActor
 @Observable
 final class FullscreenPageController: NSObject, NSWindowDelegate {
-    enum Page: Equatable { case calendar, prompter }
+    enum Page: Equatable { case calendar, prompter, settings }
 
     static let shared = FullscreenPageController()
 
@@ -79,6 +79,8 @@ private struct FullscreenPageContent: View {
                 CalendarTabView(viewModel: viewModel, palette: palette, isFullscreen: true)
             case .prompter:
                 PrompterSurface(viewModel: viewModel, palette: palette, isFullscreen: true)
+            case .settings:
+                SettingsTabView(viewModel: viewModel, palette: palette, isFullscreen: true)
             }
         }
         .padding(.horizontal, 28)

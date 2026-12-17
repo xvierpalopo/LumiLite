@@ -301,6 +301,17 @@ public struct AgendaSources: Sendable {
         self.todos = todos
         self.acceptedBlocks = acceptedBlocks
     }
+
+    /// Source keys for `lmsDeadlines` so auto-imported To-dos (`TodoItem.sourceID`) are not double-counted.
+    func lmsSourceKeys() -> Set<String> {
+        var keys = Set<String>()
+        keys.reserveCapacity(lmsDeadlines.count * 2)
+        for d in lmsDeadlines {
+            keys.insert(d.id)
+            keys.insert("\(d.campus.rawValue):\(d.id)")
+        }
+        return keys
+    }
 }
 
 public enum ExamDetector {
@@ -349,8 +360,10 @@ public struct CalendarAggregator: Sendable {
             out.append(CalendarEvent(id: "dl:\(d.id)", kind: ExamDetector.isExam(d.title) ? .exam : .deadline,
                                      title: d.title, subtitle: d.course, start: d.dueDate, isDone: d.isDone))
         }
+        let lmsKeys = sources.lmsSourceKeys()
         for t in sources.todos {
             guard let due = t.dueDate, calendar.isDate(due, inSameDayAs: start) else { continue }
+            if let sourceID = t.sourceID, lmsKeys.contains(sourceID) { continue }
             out.append(CalendarEvent(id: "todo:\(t.id)", kind: .todo, title: t.title, subtitle: t.notes,
                                      start: due, isDone: t.isDone, todoID: t.id))
         }
@@ -482,8 +495,10 @@ public struct StudyPlanner: Sendable {
         for d in sources.localDeadlines where !d.isDone && d.dueDate > now && d.dueDate <= weekEnd {
             items.append(DueItem(id: "dl:\(d.id)", title: d.title, dueDate: d.dueDate))
         }
+        let lmsKeys = sources.lmsSourceKeys()
         for t in sources.todos {
             guard !t.isDone, let due = t.dueDate, due > now, due <= weekEnd else { continue }
+            if let sourceID = t.sourceID, lmsKeys.contains(sourceID) { continue }
             items.append(DueItem(id: "todo:\(t.id)", title: t.title, dueDate: due))
         }
         return items.sorted { ($0.dueDate, $0.id) < ($1.dueDate, $1.id) }

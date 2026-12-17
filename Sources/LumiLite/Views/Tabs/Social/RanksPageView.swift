@@ -6,10 +6,18 @@ import SwiftUI
 struct RanksPageView: View {
     @Bindable var viewModel: NotchViewModel
     let palette: ThemePalette
+    @State private var selectedWindow: LeaderboardWindow = .week
+    @State private var selectedGroupId: String? = nil
 
     private var people: PeopleCoordinator { viewModel.peopleCoordinator }
     private var social: SocialCoordinator { viewModel.socialCoordinator }
     private var isID: Bool { viewModel.settings.language == .id }
+    private var joinedGroups: [StudyGroup] { social.groups.filter { !$0.pendingInvite } }
+
+    private struct QueryKey: Equatable {
+        let window: LeaderboardWindow
+        let groupId: String?
+    }
 
     var body: some View {
         PeoplePageView(page: .ranks, viewModel: viewModel, palette: palette) {
@@ -27,17 +35,30 @@ struct RanksPageView: View {
                 .padding(.bottom, 10)
             }
         }
-        .task { await social.refreshLeaderboard(window: social.selectedLeaderboardWindow, groupId: social.selectedLeaderboardGroupId) }
+        .onAppear {
+            selectedWindow = social.selectedLeaderboardWindow
+            if let gid = social.selectedLeaderboardGroupId, joinedGroups.contains(where: { $0.id == gid }) {
+                selectedGroupId = gid
+            } else {
+                selectedGroupId = nil
+            }
+        }
+        .task(id: QueryKey(window: selectedWindow, groupId: selectedGroupId)) {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            guard !Task.isCancelled else { return }
+            let validGroupId = selectedGroupId.flatMap { gid in joinedGroups.contains(where: { $0.id == gid }) ? gid : nil }
+            await social.refreshLeaderboard(window: selectedWindow, groupId: validGroupId)
+        }
     }
 
     private var controls: some View {
         HStack(spacing: 6) {
             Menu {
-                Button(isID ? "Teman" : "Friends") { reload(group: nil) }
-                if !social.groups.filter({ !$0.pendingInvite }).isEmpty {
+                Button(isID ? "Teman" : "Friends") { selectedGroupId = nil }
+                if !joinedGroups.isEmpty {
                     Divider()
-                    ForEach(social.groups.filter { !$0.pendingInvite }) { g in
-                        Button(g.name) { reload(group: g.id) }
+                    ForEach(joinedGroups) { g in
+                        Button(g.name) { selectedGroupId = g.id }
                     }
                 }
             } label: {
@@ -47,9 +68,7 @@ struct RanksPageView: View {
             .fixedSize()
             .help(isID ? "Peringkat sebuah grup" : "Rank a group")
             Spacer()
-            Picker("", selection: Binding(get: { social.selectedLeaderboardWindow }, set: { w in
-                Task { await social.refreshLeaderboard(window: w, groupId: social.selectedLeaderboardGroupId) }
-            })) {
+            Picker("", selection: $selectedWindow) {
                 Text(isID ? "Hari" : "Day").tag(LeaderboardWindow.day)
                 Text(isID ? "Minggu" : "Week").tag(LeaderboardWindow.week)
                 Text(isID ? "Bulan" : "Month").tag(LeaderboardWindow.month)
@@ -59,12 +78,8 @@ struct RanksPageView: View {
     }
 
     private var scopeTitle: String {
-        if let gid = social.selectedLeaderboardGroupId, let g = social.groups.first(where: { $0.id == gid }) { return g.name }
+        if let gid = selectedGroupId, let g = joinedGroups.first(where: { $0.id == gid }) { return g.name }
         return isID ? "Teman" : "Friends"
-    }
-
-    private func reload(group: String?) {
-        Task { await social.refreshLeaderboard(window: social.selectedLeaderboardWindow, groupId: group) }
     }
 
     @ViewBuilder
@@ -105,14 +120,16 @@ struct RanksPageView: View {
     }
 
     private func row(_ e: LeaderboardEntry) -> some View {
-        let profile = people.profile(for: e.userId) ?? SocialProfile(id: e.userId, username: e.username, displayName: e.displayName, avatarEmoji: e.avatarEmoji)
+        let resolvedProfile = people.profile(for: e.userId)
+        let resolvedName = resolvedDisplayName(for: e, profile: resolvedProfile)
+        let profile = resolvedProfile ?? SocialProfile(id: e.userId, username: e.username, displayName: resolvedName, avatarEmoji: e.avatarEmoji)
         let live = social.studyPresences[e.userId]?.state.lowercased() == "studying"
-        let goalGroup = social.selectedLeaderboardGroupId.flatMap { gid in people.groups.first { $0.id == gid } }
+        let goalGroup = selectedGroupId.flatMap { gid in people.groups.first { $0.id == gid } }
         return HStack(spacing: 7) {
             Text(medal(e.rank)).font(.system(size: e.rank <= 3 ? 14 : 11, weight: .bold)).foregroundStyle(palette.text2).frame(width: 22)
             PeopleAvatar(profile: profile, size: 24, presence: live ? .online : nil)
             VStack(alignment: .leading, spacing: 0) {
-                Text(e.isCurrentUser ? (isID ? "Kamu" : "You") : e.displayName)
+                Text(e.isCurrentUser ? (isID ? "Kamu" : "You") : resolvedName)
                     .font(.system(size: 11.5, weight: e.isCurrentUser ? .bold : .semibold)).foregroundStyle(palette.foreground).lineLimit(1)
                 HStack(spacing: 5) {
                     if e.streakDays > 0 { Text("🔥 \(e.streakDays)" + (isID ? " hari" : "d")) }
@@ -126,6 +143,20 @@ struct RanksPageView: View {
         }
         .padding(.horizontal, 6).padding(.vertical, 4)
         .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(e.isCurrentUser ? palette.accent.opacity(0.16) : Color.clear))
+    }
+
+    private func resolvedDisplayName(for entry: LeaderboardEntry, profile: SocialProfile?) -> String {
+        if let profile {
+            let name = profile.effectiveDisplayName
+            if !name.isEmpty && UUID(uuidString: name) == nil { return name }
+        }
+        if !entry.displayName.isEmpty && entry.displayName != entry.userId && UUID(uuidString: entry.displayName) == nil {
+            return entry.displayName
+        }
+        if !entry.username.isEmpty && entry.username != entry.userId && UUID(uuidString: entry.username) == nil {
+            return entry.username
+        }
+        return isID ? "Seseorang" : "Someone"
     }
 
     private func medal(_ rank: Int) -> String {

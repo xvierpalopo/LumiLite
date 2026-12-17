@@ -268,13 +268,18 @@ public final class CampusCourseCustomizationStore {
 
     public func rename(code: String, name: String, to newName: String) {
         let key = CourseIdentity.key(code: code, name: name)
+        let nameKey = CourseIdentity.nameKey(name)
         let cleaned = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         // "Empty goes back to {name}" and a rename equal to the original is a reset.
         if cleaned.isEmpty || cleaned == name.trimmingCharacters(in: .whitespacesAndNewlines) {
             resetName(code: code, name: name)
             return
         }
-        state.aliases[key] = String(cleaned.prefix(80))
+        let capped = String(cleaned.prefix(80))
+        state.aliases[key] = capped
+        if !CourseIdentity.normalizedName(CourseIdentity.baseName(name)).isEmpty {
+            state.aliases[nameKey] = capped
+        }
         persist()
     }
 
@@ -293,13 +298,16 @@ public final class CampusCourseCustomizationStore {
 
     public func setTA(code: String, name: String, isTA: Bool) {
         let key = CourseIdentity.key(code: code, name: name)
+        let nameKey = CourseIdentity.nameKey(name)
+        let hasName = !CourseIdentity.normalizedName(CourseIdentity.baseName(name)).isEmpty
         let autoDetected = state.isTAAutoDetected(code: code, name: name)
-        state.taOverrides.removeValue(forKey: CourseIdentity.nameKey(name))
         if isTA == autoDetected {
             // Matches Moodle's roles: no manual override needed.
             state.taOverrides.removeValue(forKey: key)
+            if hasName { state.taOverrides.removeValue(forKey: nameKey) }
         } else {
             state.taOverrides[key] = isTA
+            if hasName { state.taOverrides[nameKey] = isTA }
         }
         persist()
     }
@@ -319,11 +327,14 @@ public final class CampusCourseCustomizationStore {
 
     public func setHidden(code: String, name: String, hidden: Bool) {
         let key = CourseIdentity.key(code: code, name: name)
+        let nameKey = CourseIdentity.nameKey(name)
+        let hasName = !CourseIdentity.normalizedName(CourseIdentity.baseName(name)).isEmpty
         if hidden {
             state.hiddenCourses.insert(key)
+            if hasName { state.hiddenCourses.insert(nameKey) }
         } else {
             state.hiddenCourses.remove(key)
-            state.hiddenCourses.remove(CourseIdentity.nameKey(name))
+            state.hiddenCourses.remove(nameKey)
         }
         persist()
     }
@@ -423,6 +434,16 @@ public final class CampusCourseCustomizationStore {
 
     public func setRPSPlan(_ plan: CourseRPSPlan?, forCourseKey key: String) {
         state.rpsPlans[key] = plan
+        persist()
+    }
+
+    public func setRPSPlan(_ plan: CourseRPSPlan?, code: String, name: String) {
+        let key = CourseIdentity.key(code: code, name: name)
+        let nameKey = CourseIdentity.nameKey(name)
+        state.rpsPlans[key] = plan
+        if !CourseIdentity.normalizedName(CourseIdentity.baseName(name)).isEmpty {
+            state.rpsPlans[nameKey] = plan
+        }
         persist()
     }
 

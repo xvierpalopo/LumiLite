@@ -22,8 +22,14 @@ extension SettingsTabView {
             HStack(alignment: .top, spacing: 8) {
                 rowLabel(label("setupGuide"), detail: detail("setupGuide"))
                 Spacer(minLength: 4)
-                smallButton(isID ? "Atur" : "Set up") { viewModel.startAccountSetup() }
-                smallButton("Tour", prominent: true) { viewModel.startTour() }
+                smallButton(isID ? "Atur" : "Set up") {
+                    if isFullscreen { FullscreenPageController.shared.dismiss() }
+                    viewModel.startAccountSetup()
+                }
+                smallButton(isID ? "Tur" : "Tour", prominent: true) {
+                    if isFullscreen { FullscreenPageController.shared.dismiss() }
+                    viewModel.startTour()
+                }
             }
 
             subheading(label("campusAccounts").uppercased())
@@ -34,7 +40,10 @@ extension SettingsTabView {
             HStack(alignment: .top, spacing: 8) {
                 rowLabel(label("catchUp"), detail: detail("catchUp"))
                 Spacer(minLength: 4)
-                smallButton("Preview") { viewModel.presentBriefing(kind: .hello, isPreview: true) }
+                smallButton(isID ? "Pratinjau" : "Preview") {
+                    if isFullscreen { FullscreenPageController.shared.dismiss() }
+                    viewModel.presentBriefing(kind: .hello, isPreview: true)
+                }
                 Toggle("", isOn: Binding(get: { viewModel.settings.catchUp }, set: { viewModel.settings.catchUp = $0 }))
                     .labelsHidden()
                     .toggleStyle(.switch)
@@ -46,10 +55,14 @@ extension SettingsTabView {
 
             itemToggle("lumi", isOn: Binding(get: { viewModel.settings.lumi }, set: { viewModel.settings.lumi = $0 }))
             if viewModel.settings.lumi {
+                let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
                 VStack(alignment: .leading, spacing: 8) {
-                    itemToggle("lumiSpeak", isOn: Binding(get: { viewModel.settings.lumiNudges }, set: { viewModel.settings.lumiNudges = $0 }))
                     itemToggle("lumiClock", isOn: Binding(get: { viewModel.settings.lumiClock }, set: { viewModel.settings.lumiClock = $0 }))
-                    itemToggle("calm", isOn: Binding(get: { viewModel.settings.lumiCalm }, set: { viewModel.settings.lumiCalm = $0 }))
+                    itemToggle("calm", isOn: Binding(
+                        get: { reduceMotion || viewModel.settings.lumiCalm },
+                        set: { if !reduceMotion { viewModel.settings.lumiCalm = $0 } }
+                    ))
+                    .disabled(reduceMotion)
                     HStack {
                         Text(label("callMe"))
                             .font(.system(size: 11.5))
@@ -78,7 +91,6 @@ extension SettingsTabView {
                 detail: (detail("weatherAlerts") ?? "") + (isID ? ". Ensemble BMKG + 6 model Open-Meteo." : ". BMKG + 6 Open-Meteo models ensemble."),
                 isOn: Binding(get: { viewModel.settings.weatherAlerts }, set: { viewModel.settings.weatherAlerts = $0 })
             )
-            itemToggle("followLocation", isOn: Binding(get: { viewModel.settings.weatherAuto }, set: { viewModel.settings.weatherAuto = $0 }))
 
             let screenCount = NSScreen.screens.count
             if screenCount > 1 || viewModel.settings.monitor > 0 {
@@ -221,6 +233,7 @@ extension SettingsTabView {
                     Spacer(minLength: 0)
 
                     Button {
+                        if isFullscreen { FullscreenPageController.shared.dismiss() }
                         viewModel.selectPage(.deadlines)
                     } label: {
                         HStack(spacing: 3) {
@@ -260,6 +273,7 @@ extension SettingsTabView {
                     Spacer(minLength: 4)
                     if !viewModel.isLMSConnected {
                         Button(isID ? "Hubungkan" : "Connect") {
+                            if isFullscreen { FullscreenPageController.shared.dismiss() }
                             viewModel.lastProfileSwitchNotice = nil
                             viewModel.selectPage(.deadlines)
                         }

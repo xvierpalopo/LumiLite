@@ -8,6 +8,7 @@ import SwiftUI
 public struct SettingsTabView: View {
     @Bindable var viewModel: NotchViewModel
     let palette: ThemePalette
+    let isFullscreen: Bool
 
     @State var searchQuery: String = ""
     @State var selectedCategory: SettingsCategoryID = .general
@@ -17,9 +18,10 @@ public struct SettingsTabView: View {
     @State var pickerUIFaculty: UIFacultyMode = .fasilkom
     @State var pendingSwitchMachine: CampusSwitchConfirmationStateMachine? = nil
 
-    public init(viewModel: NotchViewModel, palette: ThemePalette) {
+    public init(viewModel: NotchViewModel, palette: ThemePalette, isFullscreen: Bool = false) {
         self.viewModel = viewModel
         self.palette = palette
+        self.isFullscreen = isFullscreen
     }
 
     var isID: Bool { viewModel.settings.language == .id }
@@ -75,10 +77,30 @@ public struct SettingsTabView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(isID ? "Hapus pencarian" : "Clear search")
             }
+            fullscreenButton
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(palette.raised))
+    }
+
+    /// Lumi Settings fullscreen toggle (same panel as Calendar/Prompter; Esc closes).
+    private var fullscreenButton: some View {
+        Button {
+            if isFullscreen {
+                FullscreenPageController.shared.dismiss()
+            } else {
+                FullscreenPageController.shared.present(.settings, viewModel: viewModel)
+            }
+        } label: {
+            Image(systemName: isFullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(palette.text2)
+                .frame(width: 20, height: 20)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(isFullscreen ? (isID ? "Keluar layar penuh (Esc)" : "Exit fullscreen (Esc)") : (isID ? "Layar penuh" : "Fullscreen"))
     }
 
     @ViewBuilder
@@ -97,8 +119,12 @@ public struct SettingsTabView: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 28)
         } else {
+            let matchedQuit = results.contains { _, items in items.contains { $0.id == "quit" } }
             ForEach(results, id: \.0.id) { group, items in
                 groupCard(group, matched: items)
+            }
+            if matchedQuit {
+                leaveButton
             }
         }
     }
@@ -122,8 +148,9 @@ public struct SettingsTabView: View {
                         Text(category.title(isID: isID))
                             .font(.system(size: 11, weight: selected ? .semibold : .medium))
                             .foregroundStyle(selected ? palette.foreground : palette.text2)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.82)
+                            .allowsTightening(true)
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 6)
@@ -136,7 +163,7 @@ public struct SettingsTabView: View {
             }
             Spacer(minLength: 0)
         }
-        .frame(width: 104)
+        .frame(width: CGFloat(SettingsCatalog.recommendedSidebarWidth))
     }
 
     // MARK: - Category page
@@ -250,7 +277,7 @@ public struct SettingsTabView: View {
     }
 
     func detail(_ itemID: String) -> String? {
-        let text = SettingsCatalog.items.first { $0.id == itemID }?.detail ?? ""
+        let text = SettingsCatalog.items.first { $0.id == itemID }?.detail(isID: isID) ?? ""
         return text.isEmpty ? nil : text
     }
 

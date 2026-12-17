@@ -69,14 +69,21 @@ public final class SimasterUGMProvider: ScheduleProvider, CampusIdentifiable {
     private let credentialStore: any ScheduleCredentialStore
     private let cache: ScheduleOfflineCache
 
+    private let credentialRestore: CampusCredentialRestore
+    /// Background Keychain read started by `init` (`.background` only); tests await it.
+    public private(set) var credentialRestoreTask: Task<Void, Never>?
+    public func waitForCredentialRestore() async { await credentialRestoreTask?.value }
+
     public init(
         syncEngine: (any EphemeralWebSyncRunning)? = nil,
         credentialStore: any ScheduleCredentialStore = KeychainScheduleCredentialStore(),
-        cache: ScheduleOfflineCache = ScheduleOfflineCache()
+        cache: ScheduleOfflineCache = ScheduleOfflineCache(),
+        credentialRestore: CampusCredentialRestore = .immediate
     ) {
         self.syncEngine = syncEngine ?? EphemeralWebSyncEngine()
         self.credentialStore = credentialStore
         self.cache = cache
+        self.credentialRestore = credentialRestore
         restoreOfflineState()
     }
 
@@ -463,7 +470,7 @@ public final class SimasterUGMProvider: ScheduleProvider, CampusIdentifiable {
         return EphemeralWebSyncRequest(
             title: "Sync SIMASTER Schedule (SSO UGM)",
             startURL: portalEntrypointURL,
-            allowedHosts: ["simaster.ugm.ac.id", "sso.ugm.ac.id"],
+            allowedHosts: ["simaster.ugm.ac.id", "oauth.simaster.ugm.ac.id", "sso.ugm.ac.id"],
             userScripts: [
                 EphemeralUserScript(source: interceptor, injectionTime: .atDocumentStart, forMainFrameOnly: true),
                 EphemeralUserScript(source: recoveryScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
@@ -1037,9 +1044,20 @@ public final class SimasterUGMProvider: ScheduleProvider, CampusIdentifiable {
             connectionState = .connected(accountLabel: cached.accountLabel)
             return
         }
-        if let data = try? credentialStore.load(service: Self.keychainService, account: Self.keychainAccount),
-           let stored = try? JSONDecoder().decode(SimasterStoredSession.self, from: data) {
-            connectionState = .connected(accountLabel: stored.accountLabel)
+        let store = credentialStore
+        let service = Self.keychainService
+        let account = Self.keychainAccount
+        let read: @Sendable () -> Data? = { try? store.load(service: service, account: account) }
+        let apply: (Data?) -> Void = { [weak self] data in
+            guard let self, let data, let stored = try? JSONDecoder().decode(SimasterStoredSession.self, from: data) else { return }
+            self.connectionState = .connected(accountLabel: stored.accountLabel)
+        }
+        guard credentialRestore == .background else { return apply(read()) }
+        let initial = connectionState
+        credentialRestoreTask = Task { [weak self] in
+            let data = await CampusKeychainRead.offMain(read)
+            guard let self, self.connectionState == initial else { return }
+            apply(data)
         }
     }
 }

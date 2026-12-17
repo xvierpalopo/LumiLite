@@ -11,10 +11,12 @@ public sealed record VolumeSnapshot(int Percent, bool IsMuted);
 /// </summary>
 public sealed class AudioVolumeService : IDisposable
 {
+    private readonly object _sync = new();
     private readonly VolumeCallback _volumeCallback;
     private readonly DeviceCallback _deviceCallback;
     private IMMDeviceEnumerator? _enumerator;
     private IAudioEndpointVolume? _endpoint;
+    private bool _disposed;
 
     public AudioVolumeService()
     {
@@ -28,92 +30,178 @@ public sealed class AudioVolumeService : IDisposable
 
     public void Start()
     {
-        try
+        lock (_sync)
         {
-            _enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
-            _enumerator.RegisterEndpointNotificationCallback(_deviceCallback);
-            AttachDefaultEndpoint();
+            if (_disposed || _enumerator is not null) return;
+            try
+            {
+                _enumerator = (IMMDeviceEnumerator)new MMDeviceEnumeratorComObject();
+                _enumerator.RegisterEndpointNotificationCallback(_deviceCallback);
+            }
+            catch (COMException)
+            {
+                SafeReleaseComObject(_enumerator);
+                _enumerator = null; // No audio stack (e.g. Server Core): the volume chip just stays hidden.
+                return;
+            }
         }
-        catch (COMException)
-        {
-            _enumerator = null; // No audio stack (e.g. Server Core): the volume chip just stays hidden.
-        }
+
+        AttachDefaultEndpoint();
     }
 
     public void SetPercent(int percent)
     {
-        if (_endpoint is null) return;
-        var guid = Guid.Empty;
-        _endpoint.SetMasterVolumeLevelScalar(Math.Clamp(percent, 0, 100) / 100f, ref guid);
+        lock (_sync)
+        {
+            if (_disposed || _endpoint is null) return;
+            try
+            {
+                var guid = Guid.Empty;
+                _endpoint.SetMasterVolumeLevelScalar(Math.Clamp(percent, 0, 100) / 100f, ref guid);
+            }
+            catch (COMException)
+            {
+                // Device may have disconnected right before OnDefaultDeviceChanged fires.
+            }
+        }
     }
 
     public void ToggleMute()
     {
-        if (_endpoint is null) return;
-        _endpoint.GetMute(out var muted);
-        var guid = Guid.Empty;
-        _endpoint.SetMute(!muted, ref guid);
+        lock (_sync)
+        {
+            if (_disposed || _endpoint is null) return;
+            try
+            {
+                _endpoint.GetMute(out var muted);
+                var guid = Guid.Empty;
+                _endpoint.SetMute(!muted, ref guid);
+            }
+            catch (COMException)
+            {
+                // Device may have disconnected right before OnDefaultDeviceChanged fires.
+            }
+        }
     }
 
     private void AttachDefaultEndpoint()
     {
-        DetachEndpoint();
-        if (_enumerator is null) return;
-        try
+        VolumeSnapshot? snapshot = null;
+        lock (_sync)
         {
-            _enumerator.GetDefaultAudioEndpoint(EDataFlow.Render, ERole.Multimedia, out var device);
-            var iid = typeof(IAudioEndpointVolume).GUID;
-            device.Activate(ref iid, ClsCtx.All, IntPtr.Zero, out var obj);
-            _endpoint = (IAudioEndpointVolume)obj;
-            _endpoint.RegisterControlChangeNotify(_volumeCallback);
-            _endpoint.GetMasterVolumeLevelScalar(out var level);
-            _endpoint.GetMute(out var muted);
-            Publish(level, muted);
+            if (_disposed || _enumerator is null) return;
+            DetachEndpointLocked();
+            IMMDevice? device = null;
+            IAudioEndpointVolume? endpoint = null;
+            try
+            {
+                _enumerator.GetDefaultAudioEndpoint(EDataFlow.Render, ERole.Multimedia, out device);
+                var iid = typeof(IAudioEndpointVolume).GUID;
+                device.Activate(ref iid, ClsCtx.All, IntPtr.Zero, out var obj);
+                endpoint = (IAudioEndpointVolume)obj;
+                endpoint.RegisterControlChangeNotify(_volumeCallback);
+                endpoint.GetMasterVolumeLevelScalar(out var level);
+                endpoint.GetMute(out var muted);
+                _endpoint = endpoint;
+                endpoint = null;
+                snapshot = new VolumeSnapshot((int)Math.Round(level * 100), muted);
+                Current = snapshot;
+            }
+            catch (COMException)
+            {
+                if (endpoint is not null)
+                {
+                    try
+                    {
+                        endpoint.UnregisterControlChangeNotify(_volumeCallback);
+                    }
+                    catch (COMException)
+                    {
+                        // Ignore cleanup errors on failed activation.
+                    }
+
+                    SafeReleaseComObject(endpoint);
+                }
+
+                _endpoint = null;
+            }
+            finally
+            {
+                SafeReleaseComObject(device);
+            }
         }
-        catch (COMException)
+
+        if (snapshot is not null)
         {
-            _endpoint = null;
+            Changed?.Invoke(snapshot);
         }
     }
 
-    private void DetachEndpoint()
+    private void DetachEndpointLocked()
     {
         if (_endpoint is null) return;
+        var endpoint = _endpoint;
+        _endpoint = null;
         try
         {
-            _endpoint.UnregisterControlChangeNotify(_volumeCallback);
+            endpoint.UnregisterControlChangeNotify(_volumeCallback);
         }
         catch (COMException)
         {
             // Device already gone.
         }
 
-        Marshal.FinalReleaseComObject(_endpoint);
-        _endpoint = null;
+        SafeReleaseComObject(endpoint);
+    }
+
+    private static void SafeReleaseComObject(object? comObject)
+    {
+        if (comObject is null || !Marshal.IsComObject(comObject)) return;
+        try
+        {
+            Marshal.ReleaseComObject(comObject);
+        }
+        catch (COMException)
+        {
+            // Ignore release errors on torn-down COM proxies.
+        }
     }
 
     private void Publish(float level, bool muted)
     {
-        Current = new VolumeSnapshot((int)Math.Round(level * 100), muted);
-        Changed?.Invoke(Current);
+        VolumeSnapshot snapshot;
+        lock (_sync)
+        {
+            if (_disposed) return;
+            snapshot = new VolumeSnapshot((int)Math.Round(level * 100), muted);
+            Current = snapshot;
+        }
+
+        Changed?.Invoke(snapshot);
     }
 
     public void Dispose()
     {
-        DetachEndpoint();
-        if (_enumerator is not null)
+        lock (_sync)
         {
-            try
+            if (_disposed) return;
+            _disposed = true;
+            DetachEndpointLocked();
+            if (_enumerator is not null)
             {
-                _enumerator.UnregisterEndpointNotificationCallback(_deviceCallback);
-            }
-            catch (COMException)
-            {
-                // Ignore during shutdown.
-            }
+                var enumerator = _enumerator;
+                _enumerator = null;
+                try
+                {
+                    enumerator.UnregisterEndpointNotificationCallback(_deviceCallback);
+                }
+                catch (COMException)
+                {
+                    // Ignore during shutdown.
+                }
 
-            Marshal.FinalReleaseComObject(_enumerator);
-            _enumerator = null;
+                SafeReleaseComObject(enumerator);
+            }
         }
     }
 

@@ -33,17 +33,17 @@ public actor BMKGClient {
         }
 
         guard let regencies = await fetchWilayahList(urlString: "https://wilayah.id/api/regencies/\(prov.code).json"),
-              let reg = Self.bestMatch(query: regencyQuery, in: regencies) ?? regencies.first else {
+              let reg = Self.bestMatch(query: regencyQuery, in: regencies) else {
             return nil
         }
 
         guard let districts = await fetchWilayahList(urlString: "https://wilayah.id/api/districts/\(reg.code).json"),
-              let dist = Self.bestMatch(query: districtQuery, in: districts) ?? districts.first else {
+              let dist = Self.bestMatch(query: districtQuery, in: districts) else {
             return nil
         }
 
         guard let villages = await fetchWilayahList(urlString: "https://wilayah.id/api/villages/\(dist.code).json"),
-              let vill = Self.bestMatch(query: villageQuery, in: villages) ?? villages.first else {
+              let vill = Self.bestMatch(query: villageQuery, in: villages) else {
             return nil
         }
 
@@ -75,9 +75,14 @@ public actor BMKGClient {
             return []
         }
 
+        let timezoneHint = firstData.lokasi?.timezone
         let flat = firstData.cuaca.flatMap { $0 }
         return flat.compactMap { raw -> BMKGForecastSlot? in
-            guard let date = Self.parseBMKGDate(raw.datetime ?? raw.localDatetime) else { return nil }
+            guard let date = Self.parseBMKGDate(
+                raw.datetime ?? raw.localDatetime,
+                adm4Code: adm4Code,
+                timezoneHint: timezoneHint
+            ) else { return nil }
             return BMKGForecastSlot(
                 date: date,
                 precipitation3hMM: raw.tp ?? 0,
@@ -143,6 +148,12 @@ public actor BMKGClient {
         }
     }
 
+    /// Matches an administrative region query against candidates; returns `nil` instead of silently falling back to `.first`.
+    public static func matchWilayahCode(query: String, in candidates: [(code: String, name: String)]) -> String? {
+        let items = candidates.map { WilayahItem(code: $0.code, name: $0.name) }
+        return bestMatch(query: query, in: items)?.code
+    }
+
     private static func bestMatch(query: String, in items: [WilayahItem]) -> WilayahItem? {
         let normalizedQuery = normalizeAdminName(query)
         guard !normalizedQuery.isEmpty else { return nil }
@@ -193,7 +204,38 @@ public actor BMKGClient {
             .joined(separator: " ")
     }
 
-    private static func parseBMKGDate(_ raw: String?) -> Date? {
+    /// Resolves WIB (`Asia/Jakarta`), WITA (`Asia/Makassar`), or WIT (`Asia/Jayapura`) from BMKG timezone hints or ADM4 province prefix.
+    public static func timeZone(forADM4Code adm4Code: String?, timezoneHint: String? = nil) -> TimeZone {
+        if let hint = timezoneHint?.trimmingCharacters(in: .whitespacesAndNewlines), !hint.isEmpty {
+            if let tz = TimeZone(identifier: hint) { return tz }
+            switch hint.uppercased() {
+            case "WIB", "+0700", "+07:00":
+                return TimeZone(identifier: "Asia/Jakarta") ?? TimeZone(secondsFromGMT: 7 * 3600)!
+            case "WITA", "+0800", "+08:00":
+                return TimeZone(identifier: "Asia/Makassar") ?? TimeZone(secondsFromGMT: 8 * 3600)!
+            case "WIT", "+0900", "+09:00":
+                return TimeZone(identifier: "Asia/Jayapura") ?? TimeZone(secondsFromGMT: 9 * 3600)!
+            default:
+                break
+            }
+        }
+        if let code = adm4Code, code.count >= 2, let provinceCode = Int(code.prefix(2)) {
+            switch provinceCode {
+            // Bali, NTB, NTT, South/East/North Kalimantan, Sulawesi (WITA / UTC+8)
+            case 51, 52, 53, 63, 64, 65, 71, 72, 73, 74, 75, 76:
+                return TimeZone(identifier: "Asia/Makassar") ?? TimeZone(secondsFromGMT: 8 * 3600)!
+            // Maluku, North Maluku, Papua provinces (WIT / UTC+9)
+            case 81, 82, 91, 92, 93, 94, 95, 96:
+                return TimeZone(identifier: "Asia/Jayapura") ?? TimeZone(secondsFromGMT: 9 * 3600)!
+            default:
+                // Sumatra, Java, West/Central Kalimantan (WIB / UTC+7)
+                return TimeZone(identifier: "Asia/Jakarta") ?? TimeZone(secondsFromGMT: 7 * 3600)!
+            }
+        }
+        return .current
+    }
+
+    public static func parseBMKGDate(_ raw: String?, adm4Code: String? = nil, timezoneHint: String? = nil) -> Date? {
         guard let raw, !raw.isEmpty else { return nil }
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -203,7 +245,7 @@ public actor BMKGClient {
 
         let df = DateFormatter()
         df.locale = Locale(identifier: "en_US_POSIX")
-        df.timeZone = TimeZone(identifier: "Asia/Jakarta") ?? .current
+        df.timeZone = timeZone(forADM4Code: adm4Code, timezoneHint: timezoneHint)
         df.dateFormat = "yyyy-MM-dd HH:mm:ss"
         return df.date(from: raw)
     }
@@ -251,7 +293,12 @@ private struct BMKGResponse: Decodable {
 }
 
 private struct BMKGDataContainer: Decodable {
+    let lokasi: BMKGLokasi?
     let cuaca: [[BMKGRawSlot]]
+}
+
+private struct BMKGLokasi: Decodable {
+    let timezone: String?
 }
 
 private struct BMKGRawSlot: Decodable {

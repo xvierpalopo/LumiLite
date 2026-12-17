@@ -56,9 +56,10 @@ struct CallsSettingsView: View {
                 .foregroundStyle(palette.text3)
         }
         .onAppear {
-            reload()
-            catalog.onChange = { reload() }
+            catalog.onChange = { syncFromCatalog() }
             catalog.startObserving()
+            catalog.refresh()
+            syncFromCatalog()
         }
         .onDisappear {
             catalog.stopObserving()
@@ -66,8 +67,7 @@ struct CallsSettingsView: View {
         }
     }
 
-    private func reload() {
-        catalog.refresh()
+    private func syncFromCatalog() {
         inputs = catalog.inputs
         outputs = catalog.outputs
         access = .current

@@ -209,7 +209,13 @@ public struct MediaLyricsTabView: View {
                             }
                         }
                         .onChange(of: monitor.activeLyricIndex) { _, newIndex in
-                            guard let newIndex else { return }
+                            guard let newIndex else {
+                                // Seek back to intro (before first lyric timestamp): scroll to top.
+                                if let firstID = result.syncedLines.first?.id {
+                                    proxy.scrollTo(firstID, anchor: .top)
+                                }
+                                return
+                            }
                             // Seeks / Back jumps scroll instantly; only natural advances animate.
                             if monitor.lastLyricChange == .advanced {
                                 withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {

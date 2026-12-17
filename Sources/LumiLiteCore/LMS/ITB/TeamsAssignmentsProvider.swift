@@ -98,15 +98,18 @@ public final class TeamsAssignmentsProvider: LMSProvider {
                 "assignments.onenote.com",
                 "substrate.office.com",
                 "login.microsoftonline.com",
+                "login.microsoft.com",
                 "login.live.com",
+                "account.live.com",
                 "sso.itb.ac.id",
+                "sts.itb.ac.id",
                 "statics.teams.cdn.office.net"
             ],
             userScripts: [
                 // forMainFrameOnly: false ensures embedded assignments.onenote.com iframes are also intercepted.
                 EphemeralUserScript(source: interceptor, injectionTime: .atDocumentStart, forMainFrameOnly: false)
             ],
-            completionHostSuffixes: ["teams.microsoft.com", "teams.cloud.microsoft", "assignments.onenote.com"],
+            completionHostSuffixes: ["teams.microsoft.com", "teams.cloud.microsoft", "assignments.onenote.com", "substrate.office.com"],
             requiredPayloadKeys: ["assignments"],
             timeout: 300
         )

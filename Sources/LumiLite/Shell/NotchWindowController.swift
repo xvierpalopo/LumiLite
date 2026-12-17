@@ -24,7 +24,7 @@ public final class NotchWindowController {
     private var isAnimatingEdgeSnap: Bool = false
     private var dragStartScreenPoint: CGPoint? = nil
     private var dragStartPanelOrigin: CGPoint? = nil
-    private var lastDragSnapResult: NotchEdgeSnapResult? = nil
+    private var lastDragDestination: NotchDragDestination? = nil
 
     private var hoverStateMachine = NotchHoverStateMachine()
     private var hoverDwellWorkItem: DispatchWorkItem?
@@ -240,9 +240,17 @@ public final class NotchWindowController {
         }
 
         // Finder file drag-in immediately forces Expanded panel to File Shelf
-        // (even if Shelf is hidden in dock), except when already in Apps tab.
+        // (even if Shelf is hidden in dock), except when already in Apps or To-do tab.
+        trackingView.shouldAcceptExternalFileDrop = { [weak self] in
+            guard let self else { return true }
+            return !(self.viewModel.isExpanded && self.viewModel.selectedPage == .todo)
+        }
+
         trackingView.onFileDragEntered = { [weak self] in
             guard let self else { return }
+            if self.viewModel.isExpanded && self.viewModel.selectedPage == .todo {
+                return
+            }
             let targetPage: LumiPage = self.viewModel.selectedPage == .apps ? .apps : .shelf
             self.viewModel.isFileDropOverlayVisible = true
             if !self.viewModel.isExpanded {
@@ -417,7 +425,7 @@ public final class NotchWindowController {
     }
 
     private func isEditingTextInput() -> Bool {
-        panel.firstResponder is NSText
+        panel.firstResponder is NSText || panel.firstResponder is NSTextField
     }
 
     private func hasTransientPanelChildOrSheet() -> Bool {
@@ -575,7 +583,7 @@ public final class NotchWindowController {
         viewModel.isDraggingPanel = true
         dragStartScreenPoint = screenPoint
         dragStartPanelOrigin = panel.frame.origin
-        lastDragSnapResult = nil
+        lastDragDestination = nil
     }
 
     private func updateEdgeDrag(at screenPoint: CGPoint) {
@@ -601,18 +609,24 @@ public final class NotchWindowController {
             y: panel.frame.origin.y + localCapsule.midY
         )
 
-        let snap = NotchGeometryEngine.snapToNearestEdge(
+        let destination = NotchGeometryEngine.resolveDragDestination(
             capsuleCenter: screenCapsuleCenter,
             capsuleSize: capsuleSize,
             screenFrame: screen.frame,
-            visibleFrame: screen.visibleFrame
+            visibleFrame: screen.visibleFrame,
+            canvasSize: currentCanvasSize
         )
-        lastDragSnapResult = snap
+        lastDragDestination = destination
 
-        if snapIndicatorWindow == nil {
-            snapIndicatorWindow = EdgeSnapIndicatorWindow()
+        switch destination {
+        case .edge(let snap):
+            if snapIndicatorWindow == nil {
+                snapIndicatorWindow = EdgeSnapIndicatorWindow()
+            }
+            snapIndicatorWindow?.show(snapResult: snap, accentColor: NSColor(viewModel.effectiveAccentColor))
+        case .floating:
+            snapIndicatorWindow?.hide()
         }
-        snapIndicatorWindow?.show(snapResult: snap, accentColor: NSColor(viewModel.effectiveAccentColor))
     }
 
     private func endEdgeDrag(at screenPoint: CGPoint) {
@@ -620,21 +634,46 @@ public final class NotchWindowController {
         snapIndicatorWindow?.hide()
 
         let screen = NotchHardwareMetrics.preferredScreen(monitorIndex: viewModel.settings.monitor)
-        let snap = lastDragSnapResult ?? NotchEdgeSnapResult(
-            edge: viewModel.settings.resolvedDockEdge,
-            offset: viewModel.settings.resolvedDockOffset,
-            snappedToPhysicalNotch: false,
-            indicatorFrame: .zero
+        let oldLayout = viewModel.currentLayout
+        let oldLocalCapsule = NotchGeometryEngine.activeCapsuleRectInCanvas(
+            layout: oldLayout,
+            canvasSize: currentCanvasSize,
+            anchor: currentCanvasAnchor
+        )
+        let oldScreenCapsuleCenter = CGPoint(
+            x: panel.frame.origin.x + oldLocalCapsule.midX,
+            y: panel.frame.origin.y + oldLocalCapsule.midY
+        )
+
+        let destination = lastDragDestination ?? .edge(
+            NotchEdgeSnapResult(
+                edge: viewModel.settings.resolvedDockEdge,
+                offset: viewModel.settings.resolvedDockOffset,
+                snappedToPhysicalNotch: false,
+                indicatorFrame: .zero
+            )
         )
 
         dragStartScreenPoint = nil
         dragStartPanelOrigin = nil
-        lastDragSnapResult = nil
+        lastDragDestination = nil
         viewModel.isDraggingPanel = false
         isAnimatingEdgeSnap = true
 
         var updated = viewModel.settings
-        updated.applyDockPosition(edge: snap.edge, offset: snap.offset)
+        var snappedToPhysicalNotch = false
+        switch destination {
+        case .edge(let snap):
+            updated.applyDockPosition(edge: snap.edge, offset: snap.offset)
+            snappedToPhysicalNotch = snap.snappedToPhysicalNotch
+        case .floating(let posX, let posY):
+            updated.dockEdge = .top
+            updated.dockOffset = posX
+            updated.posX = posX
+            updated.posY = max(3, posY)
+            updated.posBottom = false
+            updated.posSide = 0
+        }
         viewModel.settings = updated
 
         if let screen {
@@ -646,9 +685,10 @@ public final class NotchWindowController {
                 screenFrame: screen.frame,
                 visibleFrame: screen.visibleFrame
             )
+            let newAnchor = NotchGeometryEngine.canvasVerticalAnchor(for: eff, screenHeight: screen.frame.height)
             currentCanvasSize = targetFrame.size
-            currentCanvasAnchor = NotchGeometryEngine.canvasVerticalAnchor(for: eff, screenHeight: screen.frame.height)
-            viewModel.canvasVerticalAnchor = currentCanvasAnchor
+            currentCanvasAnchor = newAnchor
+            viewModel.canvasVerticalAnchor = newAnchor
 
             lastAppliedScale = eff.scale
             lastAppliedMonitor = eff.monitor
@@ -659,6 +699,23 @@ public final class NotchWindowController {
             lastAppliedDockEdge = eff.resolvedDockEdge
             lastAppliedDockOffset = eff.resolvedDockOffset
 
+            // Compensate for anchor change so the capsule stays at the exact release pixel before the 0.28s glide.
+            let newLocalCapsule = NotchGeometryEngine.activeCapsuleRectInCanvas(
+                layout: viewModel.currentLayout,
+                canvasSize: targetFrame.size,
+                anchor: newAnchor
+            )
+            let preAnimationFrame = NSRect(
+                x: (oldScreenCapsuleCenter.x - newLocalCapsule.midX).rounded(),
+                y: (oldScreenCapsuleCenter.y - newLocalCapsule.midY).rounded(),
+                width: targetFrame.size.width,
+                height: targetFrame.size.height
+            )
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            panel.setFrame(preAnimationFrame, display: true)
+            CATransaction.commit()
+
             NSAnimationContext.runAnimationGroup({ ctx in
                 ctx.duration = 0.28
                 ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
@@ -668,7 +725,7 @@ public final class NotchWindowController {
                     guard let self else { return }
                     self.isAnimatingEdgeSnap = false
                     self.syncHitArea(forceTrackingUpdate: true)
-                    if snap.snappedToPhysicalNotch {
+                    if snappedToPhysicalNotch {
                         self.viewModel.soundPlayer.play(.tap, settings: self.viewModel.settings)
                     }
                 }
@@ -698,11 +755,19 @@ public final class NotchWindowController {
         }
 
         localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.viewModel.isExpanded else { return event }
-            if event.keyCode == 53 { // Escape
-                if !self.viewModel.settings.keepOpen {
-                    self.collapseNotch(force: false)
-                }
+            guard let self,
+                  event.keyCode == 53,
+                  self.viewModel.isExpanded,
+                  NSApp.keyWindow === self.panel,
+                  (event.window == nil || event.window === self.panel),
+                  !self.hasTransientPanelChildOrSheet(),
+                  FullscreenPageController.shared.presented == nil,
+                  !self.isEditingTextInput(),
+                  self.viewModel.selectedPage != .prompter else {
+                return event
+            }
+            if !self.viewModel.settings.keepOpen {
+                self.collapseNotch(force: false)
                 return nil
             }
             return event
@@ -726,21 +791,36 @@ public final class NotchWindowController {
         let layout = viewModel.currentLayout
         let capsuleSize = CGSize(width: layout.capsuleWidth * layout.scale, height: layout.bodyHeight * layout.scale)
 
-        // Migrate any legacy floating position onto the nearest screen edge
-        if s.resolvedDockEdge == .top && s.posY > 2 {
-            let center = CGPoint(
-                x: screen.frame.midX + CGFloat(s.posX),
-                y: screen.frame.maxY - CGFloat(s.posY) - capsuleSize.height / 2.0
+        let canvasSize = NotchGeometryEngine.fixedCanvasSize(
+            metrics: viewModel.hardwareMetrics,
+            settings: s,
+            screenWidth: screen.frame.width
+        )
+
+        // Preserve floating mode and clamp inside visibleFrame instead of forcing onto an edge.
+        if NotchGeometryEngine.dockMode(for: s) == .floating {
+            let effectiveSize = CGSize(
+                width: max(capsuleSize.width, canvasSize.width),
+                height: max(capsuleSize.height, canvasSize.height)
             )
-            let snap = NotchGeometryEngine.snapToNearestEdge(
-                capsuleCenter: center,
-                capsuleSize: capsuleSize,
+            let clamped = NotchGeometryEngine.clampStoredPosition(
+                posX: s.posX,
+                posY: s.posY,
+                capsuleSize: effectiveSize,
                 screenFrame: screen.frame,
                 visibleFrame: screen.visibleFrame
             )
-            var updated = s
-            updated.applyDockPosition(edge: snap.edge, offset: snap.offset)
-            viewModel.settings = updated
+            let clampedY = max(3, clamped.posY)
+            if abs(clamped.posX - s.posX) > 0.5 || abs(clampedY - s.posY) > 0.5 || abs(s.dockOffset - clamped.posX) > 0.5 {
+                var updated = s
+                updated.dockEdge = .top
+                updated.dockOffset = clamped.posX
+                updated.posX = clamped.posX
+                updated.posY = clampedY
+                updated.posBottom = false
+                updated.posSide = 0
+                viewModel.settings = updated
+            }
             return
         }
 
@@ -751,7 +831,8 @@ public final class NotchWindowController {
             offset: offset,
             capsuleSize: capsuleSize,
             screenFrame: screen.frame,
-            visibleFrame: screen.visibleFrame
+            visibleFrame: screen.visibleFrame,
+            canvasSize: canvasSize
         )
         if abs(clampedOffset - offset) > 0.5 || s.dockEdge != edge || abs(s.dockOffset - clampedOffset) > 0.5 {
             var updated = s

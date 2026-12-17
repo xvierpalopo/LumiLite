@@ -376,10 +376,15 @@ public struct CollapsedNotchView: View {
                             )
                     }
 
-                    let dueCount = viewModel.deadlineStore.dueTodayCount(now: viewModel.currentMinuteDate)
+                    let lmsDueToday = viewModel.isLMSConnected
+                        ? viewModel.activeLMSDeadlines.filter {
+                            !$0.isSubmitted && Calendar.current.isDate($0.dueDate, inSameDayAs: viewModel.currentMinuteDate)
+                        }.count
+                        : 0
+                    let dueCount = lmsDueToday + viewModel.deadlineStore.dueTodayCount(now: viewModel.currentMinuteDate)
                     if dueCount > 0 {
                         Text("·").foregroundStyle(palette.text3)
-                        Text("\(dueCount) due")
+                        Text(viewModel.settings.language == .id ? "\(dueCount) tenggat" : "\(dueCount) due")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(palette.warnColor)
                     }

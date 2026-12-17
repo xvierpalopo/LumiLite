@@ -126,7 +126,7 @@ public struct SeeLumiAPIConfig: Equatable, Sendable {
         baseURL.appendingPathComponent("storage/v1")
     }
 
-    public func realtimeWebSocketURL(vsn: String = "1.0.0") -> URL {
+    public func realtimeWebSocketURL(vsn: String = "2.0.0") -> URL {
         var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) ?? URLComponents()
         switch components.scheme?.lowercased() {
         case "http":
@@ -1270,8 +1270,8 @@ public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         if let strId = try? container.decodeIfPresent(String.self, forKey: .id) {
             self.id = strId
-        } else if let intId = try? container.decodeIfPresent(Int.self, forKey: .id) {
-            self.id = String(intId)
+        } else if let int64Id = try? container.decodeIfPresent(Int64.self, forKey: .id) {
+            self.id = String(int64Id)
         } else {
             self.id = UUID().uuidString
         }
@@ -1284,8 +1284,15 @@ public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
             ?? (try? container.decodeIfPresent(String.self, forKey: .groupId))
         self.kind = (try? container.decodeIfPresent(String.self, forKey: .kind)) ?? "text"
         self.body = (try? container.decodeIfPresent(String.self, forKey: .body)) ?? ""
-        self.replyToId = (try? container.decodeIfPresent(String.self, forKey: .reply_to))
-            ?? (try? container.decodeIfPresent(String.self, forKey: .replyToId))
+        if let strReply = (try? container.decodeIfPresent(String.self, forKey: .reply_to))
+            ?? (try? container.decodeIfPresent(String.self, forKey: .replyToId)) {
+            self.replyToId = strReply
+        } else if let intReply = (try? container.decodeIfPresent(Int64.self, forKey: .reply_to))
+            ?? (try? container.decodeIfPresent(Int64.self, forKey: .replyToId)) {
+            self.replyToId = String(intReply)
+        } else {
+            self.replyToId = nil
+        }
 
         if let readDate = try? container.decodeIfPresent(Date.self, forKey: .readAt) {
             self.readAt = readDate
@@ -1346,6 +1353,15 @@ public enum SocialError: LocalizedError, Equatable, Sendable {
         default:
             return false
         }
+    }
+
+    /// True when an error represents task/URLSession cancellation rather than a real network or auth failure.
+    public static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if let urlError = error as? URLError, urlError.code == .cancelled { return true }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled { return true }
+        return false
     }
 
     public var errorDescription: String? {

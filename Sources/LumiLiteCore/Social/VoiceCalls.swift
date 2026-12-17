@@ -86,6 +86,7 @@ public struct VoiceRoomState: Equatable, Sendable {
 @Observable
 public final class CallManager {
     public nonisolated static let ringTimeout: TimeInterval = 30
+    public nonisolated static let connectTimeout: TimeInterval = 20
     public nonisolated static let errorLinger: TimeInterval = 4
     public nonisolated static let maxRoom = 6
     public nonisolated static let speakingThreshold = 0.06
@@ -95,13 +96,20 @@ public final class CallManager {
     public private(set) var levels: [String: Double] = [:]
     public private(set) var myId: String?
 
+    /// True while an incoming 1:1 call is ringing (ready for Gelombang 2 NotchViewModel auto-expand/banner).
+    public var hasIncomingCall: Bool { call.phase == .incoming }
+    public var incomingCallPeerId: String? { call.phase == .incoming ? call.peer : nil }
+
     /// Called with the caller id when a call starts ringing, nil when ringing stops.
     public var onRinging: ((String?) -> Void)?
+    /// Fires when incoming call state changes (caller id when ringing, nil when accepted/declined/ended).
+    public var onIncomingCallChanged: ((_ callerId: String?) -> Void)?
     /// Joined / left sounds (Lumi `Ja` / `Ya`).
     public var onJoinSound: (() -> Void)?
     public var onLeaveSound: (() -> Void)?
 
     public var isFriend: (String) -> Bool = { _ in false }
+    public var isDoNotDisturb: () -> Bool = { false }
     public var groupMembers: (String) -> [String] = { _ in [] }
     public var deviceIds: () -> (mic: String?, speaker: String?) = { (nil, nil) }
 
@@ -109,12 +117,16 @@ public final class CallManager {
     private let makeEngine: @MainActor () -> VoiceMediaEngine?
     private let microphone: MicrophoneAuthorizer
     private let ringTimeout: TimeInterval
+    private let connectTimeout: TimeInterval
     private let errorLinger: TimeInterval
 
     private var callEngine: VoiceMediaEngine?
     private var roomEngine: VoiceMediaEngine?
     private var callChannelPeer: String?
     private var ringTask: Task<Void, Never>?
+    private var connectTask: Task<Void, Never>?
+    private var roomJoinTask: Task<Void, Never>?
+    private var leaveChannelTask: Task<Void, Never>?
     private var errorTask: Task<Void, Never>?
     private var roomErrorTask: Task<Void, Never>?
     private var generation = 0
@@ -128,18 +140,20 @@ public final class CallManager {
         transport: CallSignalTransport,
         microphone: MicrophoneAuthorizer,
         ringTimeout: TimeInterval = CallManager.ringTimeout,
+        connectTimeout: TimeInterval = CallManager.connectTimeout,
         errorLinger: TimeInterval = CallManager.errorLinger,
         makeEngine: @escaping @MainActor () -> VoiceMediaEngine?
     ) {
         self.transport = transport
         self.microphone = microphone
         self.ringTimeout = ringTimeout
+        self.connectTimeout = connectTimeout
         self.errorLinger = errorLinger
         self.makeEngine = makeEngine
     }
 
     public var hasLiveAudio: Bool { callEngine != nil || roomEngine != nil }
-    public var hasPendingTimers: Bool { ringTask != nil }
+    public var hasPendingTimers: Bool { ringTask != nil || connectTask != nil || roomJoinTask != nil }
     public var isBusy: Bool { call.phase != .idle || room.groupId != nil }
 
     public func isSpeaking(_ id: String) -> Bool { (levels[id] ?? 0) > Self.speakingThreshold }
@@ -154,11 +168,22 @@ public final class CallManager {
         transport.joinChannel("call-\(userId)")
     }
 
+    /// Mac sleep: immediately tear down active 1:1 calls and group voice rooms so audio/capture never leaks.
+    public func handleSystemWillSleep() {
+        if call.phase != .idle {
+            hangUp()
+        }
+        if room.groupId != nil || roomEngine != nil {
+            leaveRoom()
+        }
+    }
+
     /// Logout / quit: ends everything and releases mic, peers, timers and channels.
     public func deactivate() {
         if call.phase != .idle { hangUp() }
         endCall(nil, notifyLinger: false)
         leaveRoom()
+        leaveChannelTask?.cancel(); leaveChannelTask = nil
         roomErrorTask?.cancel(); roomErrorTask = nil
         errorTask?.cancel(); errorTask = nil
         room = VoiceRoomState()
@@ -167,10 +192,12 @@ public final class CallManager {
         myId = nil
     }
 
+    private var isInActiveRoom: Bool { room.groupId != nil && room.error == nil }
+
     // MARK: 1:1 outgoing
 
     public func startCall(to peer: String) async {
-        guard myId != nil, call.phase == .idle, room.groupId == nil else { return }
+        guard myId != nil, call.phase == .idle, !isInActiveRoom else { return }
         errorTask?.cancel()
         generation += 1
         let gen = generation
@@ -191,8 +218,9 @@ public final class CallManager {
         generation += 1
         let gen = generation
         call.phase = .connecting
+        scheduleConnectTimeout(gen: gen)
         guard await prepareCallAudio(gen) else {
-            try? await signal(peer, "decline", [:])
+            try? await sendEphemeralSignal(to: peer, event: "decline", extra: [:])
             return
         }
         do { try await signal(peer, "accept", [:]) } catch { if gen == generation { hangUp(error: VoiceCallError.couldntConnect) } }
@@ -200,13 +228,13 @@ public final class CallManager {
 
     public func declineCall() {
         guard call.phase == .incoming, let peer = call.peer else { return }
-        Task { try? await signal(peer, "decline", [:]) }
+        Task { try? await sendEphemeralSignal(to: peer, event: "decline", extra: [:]) }
         endCall(nil)
     }
 
     public func hangUp(error: String? = nil) {
         if let peer = call.peer, call.phase != .idle {
-            Task { try? await signal(peer, "hangup", [:]) }
+            Task { try? await sendEphemeralSignal(to: peer, event: "hangup", extra: [:]) }
         }
         endCall(error)
     }
@@ -241,14 +269,15 @@ public final class CallManager {
     private func handleCallSignal(event: String, payload: [String: SocialJSONValue]) {
         guard let from = payload["from"]?.stringValue, isFriend(from) else { return }
         if event == "invite" {
-            if call.phase != .idle || room.groupId != nil {
-                Task { try? await signal(from, "busy", [:]) }
+            if call.phase != .idle || isInActiveRoom || isDoNotDisturb() {
+                Task { try? await sendEphemeralSignal(to: from, event: "busy", extra: [:]) }
                 return
             }
             errorTask?.cancel()
             var s = DirectCallState(); s.phase = .incoming; s.peer = from
             call = s
             onRinging?(from)
+            onIncomingCallChanged?(from)
             scheduleRing { [weak self] in self?.endCall("Missed call") }
             return
         }
@@ -259,6 +288,7 @@ public final class CallManager {
             guard call.phase == .calling else { return }
             cancelRing()
             call.phase = .connecting
+            scheduleConnectTimeout(gen: gen)
             Task { @MainActor [weak self] in
                 guard let self, let engine = self.callEngine else { return }
                 do {
@@ -300,7 +330,7 @@ public final class CallManager {
     // MARK: Group voice (`voice-<gid>`)
 
     public func joinRoom(_ gid: String) async {
-        guard let me = myId, room.groupId == nil, !room.joining, call.phase == .idle else { return }
+        guard let me = myId, !isInActiveRoom, !room.joining, call.phase == .idle else { return }
         roomErrorTask?.cancel()
         roomGeneration += 1
         let gen = roomGeneration
@@ -324,12 +354,15 @@ public final class CallManager {
         roomPeers = []
         roomAllowed = []
         roomQueued = []
+        scheduleRoomJoinTimeout(gen: gen)
         transport.joinChannel("voice-\(gid)")
         _ = me
     }
 
     public func leaveRoom() {
         roomGeneration += 1
+        roomJoinTask?.cancel()
+        roomJoinTask = nil
         guard let gid = room.groupId else { return }
         if room.since != nil { onLeaveSound?() }
         teardownRoomAudio()
@@ -385,11 +418,17 @@ public final class CallManager {
                     let offer = try await engine.createOffer(peer: peer)
                     guard gen == self.roomGeneration else { return }
                     try await self.transport.sendBroadcast(sub, event: "offer", payload: ["from": .string(me), "to": .string(peer), "sdp": offer])
-                } catch { if gen == self.roomGeneration { self.failRoom(VoiceCallError.couldntConnect) } }
+                } catch {
+                    if gen == self.roomGeneration {
+                        self.dropRoomPeer(peer)
+                    }
+                }
             }
         }
         let wasEmpty = room.since == nil
         if wasEmpty || members.count > room.members.count { onJoinSound?() } else if members.count < room.members.count { onLeaveSound?() }
+        roomJoinTask?.cancel()
+        roomJoinTask = nil
         room.joining = false
         room.members = members
         room.since = room.since ?? Date()
@@ -422,12 +461,20 @@ public final class CallManager {
                     let answer = try await engine.acceptOffer(peer: from, sdp: sdp)
                     guard gen == self.roomGeneration else { return }
                     try await self.transport.sendBroadcast(sub, event: "answer", payload: ["from": .string(me), "to": .string(from), "sdp": answer])
-                } catch { if gen == self.roomGeneration { self.failRoom(VoiceCallError.couldntConnect) } }
+                } catch {
+                    if gen == self.roomGeneration {
+                        self.dropRoomPeer(from)
+                    }
+                }
             }
         case "answer":
             guard let sdp = payload["sdp"] else { return }
             Task { @MainActor [weak self] in
-                do { try await engine.setAnswer(peer: from, sdp: sdp) } catch { if gen == self?.roomGeneration { self?.failRoom(VoiceCallError.couldntConnect) } }
+                do { try await engine.setAnswer(peer: from, sdp: sdp) } catch {
+                    if gen == self?.roomGeneration {
+                        self?.dropRoomPeer(from)
+                    }
+                }
             }
         case "ice":
             guard let c = payload["candidate"] else { return }
@@ -437,13 +484,26 @@ public final class CallManager {
         }
     }
 
+    private func dropRoomPeer(_ peer: String) {
+        roomEngine?.closePeer(peer)
+        roomPeers.remove(peer)
+    }
+
     private func handleRoomEngineEvent(_ ev: VoiceEngineEvent, gen: Int) {
         guard gen == roomGeneration, let me = myId, let gid = room.groupId else { return }
         switch ev {
         case .ice(let peer, let candidate):
             Task { try? await transport.sendBroadcast("voice-\(gid)", event: "ice", payload: ["from": .string(me), "to": .string(peer), "candidate": candidate]) }
-        case .connectionState(_, let state):
-            if state == "failed" { failRoom(VoiceCallError.couldntConnect) }
+        case .connectionState(let peer, let state):
+            if state == "failed" {
+                if peer == "*" {
+                    // Whole media engine crashed (e.g. WebContent terminated).
+                    failRoom(VoiceCallError.couldntConnect)
+                } else {
+                    // Do not leave the entire group room when a single peer connection fails.
+                    dropRoomPeer(peer)
+                }
+            }
         case .levels(let l):
             levels = l
         }
@@ -451,6 +511,8 @@ public final class CallManager {
 
     private func failRoom(_ message: String) {
         roomGeneration += 1
+        roomJoinTask?.cancel()
+        roomJoinTask = nil
         let gid = room.groupId
         teardownRoomAudio()
         if let gid { transport.leaveChannel("voice-\(gid)") }
@@ -506,6 +568,8 @@ public final class CallManager {
             Task { try? await signal(peer, "ice", ["candidate": candidate]) }
         case .connectionState(_, let state):
             if state == "connected", call.phase != .active {
+                connectTask?.cancel()
+                connectTask = nil
                 onJoinSound?()
                 call.phase = .active
                 call.since = Date()
@@ -522,6 +586,8 @@ public final class CallManager {
         guard let me = myId else { return }
         let sub = "call-\(peer)"
         if callChannelPeer != peer {
+            leaveChannelTask?.cancel()
+            leaveChannelTask = nil
             if let old = callChannelPeer { transport.leaveChannel("call-\(old)") }
             callChannelPeer = peer
             transport.joinChannel(sub)
@@ -532,8 +598,30 @@ public final class CallManager {
         try await transport.sendBroadcast(sub, event: event, payload: payload)
     }
 
+    /// Sends a one-shot signal (e.g. `busy`) to another peer without touching `callChannelPeer` or the active call.
+    private func sendEphemeralSignal(to peer: String, event: String, extra: [String: SocialJSONValue]) async throws {
+        guard let me = myId else { return }
+        let sub = "call-\(peer)"
+        let alreadyActiveChannel = (callChannelPeer == peer)
+        if !alreadyActiveChannel {
+            transport.joinChannel(sub)
+        }
+        defer {
+            if !alreadyActiveChannel && callChannelPeer != peer {
+                transport.leaveChannel(sub)
+            }
+        }
+        guard await transport.waitUntilJoined(sub, timeout: 8) else { throw SocialError.offline("Signalling unavailable") }
+        var payload = extra
+        payload["from"] = .string(me)
+        try await transport.sendBroadcast(sub, event: event, payload: payload)
+    }
+
     private func endCall(_ error: String?, notifyLinger: Bool = true) {
+        let wasIncoming = call.phase == .incoming
         cancelRing()
+        connectTask?.cancel()
+        connectTask = nil
         generation += 1
         if call.phase == .active { onLeaveSound?() }
         callEngine?.onEvent = nil
@@ -541,18 +629,22 @@ public final class CallManager {
         callEngine = nil
         if roomEngine == nil { levels = [:] }
         let peer = call.peer
-        // Leave the peer channel once the last message (hangup/decline) had time to go out.
+        // Leave the peer channel once the last message (hangup/decline) had time to go out,
+        // unless the user already redialed that same peer within the grace window.
         if let old = callChannelPeer {
             callChannelPeer = nil
+            leaveChannelTask?.cancel()
             let transport = self.transport
-            Task { @MainActor in
+            leaveChannelTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(nanoseconds: 300_000_000)
+                guard !Task.isCancelled, let self, self.callChannelPeer != old else { return }
                 transport.leaveChannel("call-\(old)")
             }
         }
         var s = DirectCallState()
         if let error { s.peer = peer; s.error = error }
         call = s
+        if wasIncoming { onIncomingCallChanged?(nil) }
         errorTask?.cancel()
         errorTask = nil
         if let error, notifyLinger {
@@ -562,6 +654,28 @@ public final class CallManager {
                 guard !Task.isCancelled, let self, self.call.phase == .idle, self.call.error == error else { return }
                 self.call = DirectCallState()
             }
+        }
+    }
+
+    private func scheduleConnectTimeout(gen: Int) {
+        connectTask?.cancel()
+        let timeout = connectTimeout
+        connectTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(0.01, timeout) * 1_000_000_000))
+            guard !Task.isCancelled, let self, gen == self.generation, self.call.phase == .connecting else { return }
+            self.connectTask = nil
+            self.hangUp(error: VoiceCallError.couldntConnect)
+        }
+    }
+
+    private func scheduleRoomJoinTimeout(gen: Int) {
+        roomJoinTask?.cancel()
+        let timeout = connectTimeout
+        roomJoinTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(max(0.01, timeout) * 1_000_000_000))
+            guard !Task.isCancelled, let self, gen == self.roomGeneration, self.room.joining else { return }
+            self.roomJoinTask = nil
+            self.failRoom(VoiceCallError.couldntConnect)
         }
     }
 
@@ -580,7 +694,10 @@ public final class CallManager {
     private func cancelRing() {
         ringTask?.cancel()
         ringTask = nil
-        if call.phase == .incoming { onRinging?(nil) }
+        if call.phase == .incoming {
+            onRinging?(nil)
+            onIncomingCallChanged?(nil)
+        }
     }
 
     static func micMessage(_ error: Error) -> String {

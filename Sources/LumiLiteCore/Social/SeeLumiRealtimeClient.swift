@@ -38,24 +38,25 @@ public struct PhoenixFrame: Equatable, Sendable {
         PhoenixFrame(topic: topic, event: "phx_join", payload: payload, ref: ref, joinRef: joinRef)
     }
 
-    public static func phxLeave(topic: String, ref: String) -> PhoenixFrame {
-        PhoenixFrame(topic: topic, event: "phx_leave", payload: [:], ref: ref, joinRef: nil)
+    public static func phxLeave(topic: String, ref: String, joinRef: String? = nil) -> PhoenixFrame {
+        PhoenixFrame(topic: topic, event: "phx_leave", payload: [:], ref: ref, joinRef: joinRef)
     }
 
-    public static func accessToken(topic: String, ref: String, token: String) -> PhoenixFrame {
+    public static func accessToken(topic: String, ref: String, token: String, joinRef: String? = nil) -> PhoenixFrame {
         PhoenixFrame(
             topic: topic,
             event: "access_token",
             payload: ["access_token": .string(token)],
             ref: ref,
-            joinRef: nil
+            joinRef: joinRef
         )
     }
 
     public static func presenceTrack(
         topic: String,
         ref: String,
-        payload: [String: SocialJSONValue]
+        payload: [String: SocialJSONValue],
+        joinRef: String? = nil
     ) -> PhoenixFrame {
         PhoenixFrame(
             topic: topic,
@@ -66,28 +67,34 @@ public struct PhoenixFrame: Equatable, Sendable {
                 "payload": .object(payload)
             ],
             ref: ref,
-            joinRef: nil
+            joinRef: joinRef
         )
     }
 
     /// realtime-js `channel.send({type:"broadcast", event, payload})`.
-    public static func broadcast(topic: String, ref: String, event: String, payload: [String: SocialJSONValue]) -> PhoenixFrame {
+    public static func broadcast(
+        topic: String,
+        ref: String,
+        event: String,
+        payload: [String: SocialJSONValue],
+        joinRef: String? = nil
+    ) -> PhoenixFrame {
         PhoenixFrame(
             topic: topic,
             event: "broadcast",
             payload: ["type": .string("broadcast"), "event": .string(event), "payload": .object(payload)],
             ref: ref,
-            joinRef: nil
+            joinRef: joinRef
         )
     }
 
-    public static func presenceUntrack(topic: String, ref: String) -> PhoenixFrame {
+    public static func presenceUntrack(topic: String, ref: String, joinRef: String? = nil) -> PhoenixFrame {
         PhoenixFrame(
             topic: topic,
             event: "presence",
             payload: ["type": .string("presence"), "event": .string("untrack")],
             ref: ref,
-            joinRef: nil
+            joinRef: joinRef
         )
     }
 
@@ -99,21 +106,20 @@ public struct PhoenixFrame: Equatable, Sendable {
         let presenceKey: String
         let presenceEnabled: Bool
         if sub.hasPrefix("social-") {
-            changes = [("*", "friendships"), ("*", "activity"), ("UPDATE", "profiles"), ("INSERT", "messages")]
+            changes = [("*", "friendships"), ("*", "activity"), ("UPDATE", "profiles"), ("INSERT", "messages"), ("UPDATE", "messages")]
             presenceKey = ""
             presenceEnabled = false
         } else if sub.hasPrefix("groups-") {
-            changes = [("*", "groups"), ("*", "group_members"), ("INSERT", "group_messages")]
+            changes = [("*", "groups"), ("*", "group_members"), ("INSERT", "group_messages"), ("*", "group_reads")]
             presenceKey = ""
             presenceEnabled = false
-        } else if sub.hasPrefix("call-") {
-            // 1:1 call signalling: broadcast only (`{config:{broadcast:{self:false}}}`).
+        } else if sub.hasPrefix("call-") || sub.hasPrefix("ring-") {
+            // 1:1 call & ring signalling: broadcast only (`{config:{broadcast:{self:false}}}`).
             changes = []
             presenceKey = ""
             presenceEnabled = false
         } else {
             // `study-<gid>` and `voice-<gid>`: presence keyed by the user id.
-            // `study-<gid>`: presence keyed by the user id so friends see one entry per person.
             changes = []
             presenceKey = userId
             presenceEnabled = true
@@ -132,17 +138,18 @@ public struct PhoenixFrame: Equatable, Sendable {
         ]
     }
 
+    /// Encodes as Phoenix Realtime v2 5-element array `[join_ref, ref, topic, event, payload]`.
     public func encode() throws -> String {
-        var obj: [String: SocialJSONValue] = [
-            "topic": .string(topic),
-            "event": .string(event),
-            "payload": .object(payload)
+        let array: [SocialJSONValue] = [
+            joinRef.map { .string($0) } ?? .null,
+            ref.map { .string($0) } ?? .null,
+            .string(topic),
+            .string(event),
+            .object(payload)
         ]
-        if let ref { obj["ref"] = .string(ref) } else { obj["ref"] = .null }
-        if let joinRef { obj["join_ref"] = .string(joinRef) }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(obj)
+        let data = try encoder.encode(array)
         guard let str = String(data: data, encoding: .utf8) else {
             throw SocialError.decodingError("Unable to encode Phoenix frame to UTF-8.")
         }
@@ -255,25 +262,30 @@ public final class SeeLumiRealtimeClient {
     public private(set) var connectionState: RealtimeConnectionState = .disconnected
     public private(set) var joinedTopics: Set<String> = []
     public private(set) var friendPresences: [String: FriendPresence] = [:]
-    public private(set) var isSystemAsleep: Bool = false
+    public private(set) var isMachineAsleep: Bool = false
+    public private(set) var isDisplayAsleep: Bool = false
+    public private(set) var isScreenLocked: Bool = false
+    public var isSystemAsleep: Bool { isMachineAsleep || isDisplayAsleep || isScreenLocked }
     public private(set) var reconnectAttempt: Int = 0
 
     public var hasActiveHeartbeatTimer: Bool { heartbeatTimer != nil }
     public var hasActiveLastSeenTimer: Bool { lastSeenTimer != nil }
+    public var hasUnackedHeartbeat: Bool { pendingHeartbeatRef != nil }
 
     public var onLastSeenTick: (@Sendable (_ userId: String, _ accessToken: String) async -> Void)?
+    public var onTokenRefreshNeeded: (() async -> SocialSession?)?
     public var onRealtimeEvent: ((PhoenixFrame) -> Void)?
     public var onPresenceUpdated: (([String: FriendPresence]) -> Void)?
     /// Second listener for every inbound frame (People: new messages, group changes).
     public var auxiliaryEventHandler: ((PhoenixFrame) -> Void)?
-    /// `broadcast` on a generic channel: (sub-topic e.g. "call-<uid>", event, payload).
+    /// `broadcast` on a generic channel: (sub-topic e.g. "call-<uid>", "ring-<gid>", event, payload).
     public var onBroadcast: ((String, String, [String: SocialJSONValue]) -> Void)?
     /// `broadcast` on `study-<gid>` (nudges): (gid, event, payload).
     public var onStudyBroadcast: ((String, String, [String: SocialJSONValue]) -> Void)?
     /// Full presence state of a generic channel (e.g. "voice-<gid>"): key → first meta.
     public var onChannelPresence: ((String, [String: [String: SocialJSONValue]]) -> Void)?
 
-    /// Generic channels ("call-…", "voice-…") rejoined after reconnects until `leaveChannel`.
+    /// Generic channels ("call-…", "ring-…", "voice-…") rejoined after reconnects until `leaveChannel`.
     public private(set) var extraChannels: Set<String> = []
     private var channelPresence: [String: [String: [String: SocialJSONValue]]] = [:]
     private var channelTracks: [String: [String: SocialJSONValue]] = [:]
@@ -292,9 +304,13 @@ public final class SeeLumiRealtimeClient {
     private var lastSeenTimer: Timer?
     private var refCounter: Int = 0
     private var pendingJoins: [String: String] = [:]
+    private var topicJoinRefs: [String: String] = [:]
     private var confirmedTopics: Set<String> = []
     private var joinTimeoutTask: Task<Void, Never>?
     private var studyPresence: [String: SocialJSONValue]?
+    private var pendingHeartbeatRef: String?
+    private var needsTokenRefreshBeforeReconnect: Bool = false
+    private var authRejectedOnLastJoin: Bool = false
 
     /// Topics whose join the server acknowledged with `status: "ok"`.
     public var liveTopics: Set<String> { confirmedTopics }
@@ -302,8 +318,41 @@ public final class SeeLumiRealtimeClient {
 
     public func pendingJoinRef(for topic: String) -> String? { pendingJoins[topic] }
 
-    private var workspaceObservers: [NSObjectProtocol] = []
-    private var distributedObservers: [NSObjectProtocol] = []
+    private final class ObserverBag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var workspace: [NSObjectProtocol] = []
+        private var distributed: [NSObjectProtocol] = []
+
+        func addWorkspace(_ token: NSObjectProtocol) {
+            lock.lock()
+            workspace.append(token)
+            lock.unlock()
+        }
+
+        func addDistributed(_ token: NSObjectProtocol) {
+            lock.lock()
+            distributed.append(token)
+            lock.unlock()
+        }
+
+        func removeAll() {
+            lock.lock()
+            let ws = workspace
+            let dist = distributed
+            workspace.removeAll()
+            distributed.removeAll()
+            lock.unlock()
+
+            for token in ws {
+                NSWorkspace.shared.notificationCenter.removeObserver(token)
+            }
+            for token in dist {
+                DistributedNotificationCenter.default().removeObserver(token)
+            }
+        }
+    }
+
+    private let observerBag = ObserverBag()
 
     public init(
         config: SeeLumiAPIConfig = SeeLumiAPIConfig(),
@@ -319,16 +368,12 @@ public final class SeeLumiRealtimeClient {
         }
     }
 
-    public func stopObservers() {
-        for token in workspaceObservers {
-            NSWorkspace.shared.notificationCenter.removeObserver(token)
-        }
-        workspaceObservers.removeAll()
+    deinit {
+        observerBag.removeAll()
+    }
 
-        for token in distributedObservers {
-            DistributedNotificationCenter.default().removeObserver(token)
-        }
-        distributedObservers.removeAll()
+    public func stopObservers() {
+        observerBag.removeAll()
     }
 
     // MARK: - Lifecycle
@@ -338,8 +383,20 @@ public final class SeeLumiRealtimeClient {
             disconnect()
             return
         }
+        let newGroups = Set(studyGroupIds.filter { !$0.isEmpty })
+        // Avoid tearing down an already live/connecting socket for the same user & token.
+        if let current = activeSession,
+           current.userId == session.userId,
+           current.accessToken == session.accessToken,
+           socketTask != nil,
+           !isSystemAsleep {
+            for gid in newGroups where !self.studyGroupIds.contains(gid) {
+                joinStudyGroup(gid)
+            }
+            return
+        }
         self.activeSession = session
-        self.studyGroupIds = Set(studyGroupIds.filter { !$0.isEmpty })
+        self.studyGroupIds = newGroups
 
         guard !isSystemAsleep else {
             connectionState = .pausedForSleep
@@ -351,9 +408,16 @@ public final class SeeLumiRealtimeClient {
 
     public func updateAccessToken(_ newSession: SocialSession) {
         self.activeSession = newSession
+        self.needsTokenRefreshBeforeReconnect = false
+        self.authRejectedOnLastJoin = false
         guard let socket = socketTask else { return }
         for topic in confirmedTopics {
-            let frame = PhoenixFrame.accessToken(topic: topic, ref: nextRef(), token: newSession.accessToken)
+            let frame = PhoenixFrame.accessToken(
+                topic: topic,
+                ref: nextRef(),
+                token: newSession.accessToken,
+                joinRef: topicJoinRefs[topic]
+            )
             if let encoded = try? frame.encode() {
                 Task { try? await socket.sendText(encoded) }
             }
@@ -385,6 +449,8 @@ public final class SeeLumiRealtimeClient {
         extraChannels.removeAll()
         channelTracks.removeAll()
         reconnectAttempt = 0
+        needsTokenRefreshBeforeReconnect = false
+        authRejectedOnLastJoin = false
         teardownSocketAndTimers()
         connectionState = .disconnected
     }
@@ -407,10 +473,11 @@ public final class SeeLumiRealtimeClient {
         channelPresence.removeValue(forKey: topic)
         resumeWaiters(topic, ok: false)
         guard joinedTopics.contains(topic) else { return }
+        let joinRef = topicJoinRefs.removeValue(forKey: topic)
         joinedTopics.remove(topic)
         confirmedTopics.remove(topic)
         pendingJoins.removeValue(forKey: topic)
-        guard let socket = socketTask, let encoded = try? PhoenixFrame.phxLeave(topic: topic, ref: nextRef()).encode() else { return }
+        guard let socket = socketTask, let encoded = try? PhoenixFrame.phxLeave(topic: topic, ref: nextRef(), joinRef: joinRef).encode() else { return }
         Task { try? await socket.sendText(encoded) }
     }
 
@@ -437,7 +504,13 @@ public final class SeeLumiRealtimeClient {
         guard confirmedTopics.contains(topic), let socket = socketTask else {
             throw SocialError.offline("Signalling unavailable")
         }
-        let encoded = try PhoenixFrame.broadcast(topic: topic, ref: nextRef(), event: event, payload: payload).encode()
+        let encoded = try PhoenixFrame.broadcast(
+            topic: topic,
+            ref: nextRef(),
+            event: event,
+            payload: payload,
+            joinRef: topicJoinRefs[topic]
+        ).encode()
         try await socket.sendText(encoded)
     }
 
@@ -445,7 +518,14 @@ public final class SeeLumiRealtimeClient {
     public func sendStudyBroadcast(groupId: String, event: String, payload: [String: SocialJSONValue]) async throws {
         let topic = "realtime:study-\(groupId)"
         guard confirmedTopics.contains(topic), let socket = socketTask else { throw SocialError.offline("Not connected") }
-        try await socket.sendText(try PhoenixFrame.broadcast(topic: topic, ref: nextRef(), event: event, payload: payload).encode())
+        let encoded = try PhoenixFrame.broadcast(
+            topic: topic,
+            ref: nextRef(),
+            event: event,
+            payload: payload,
+            joinRef: topicJoinRefs[topic]
+        ).encode()
+        try await socket.sendText(encoded)
     }
 
     /// Tracks presence on a generic channel; re-sent after rejoin.
@@ -453,7 +533,12 @@ public final class SeeLumiRealtimeClient {
         channelTracks[sub] = payload
         let topic = "realtime:\(sub)"
         guard confirmedTopics.contains(topic), let socket = socketTask,
-              let encoded = try? PhoenixFrame.presenceTrack(topic: topic, ref: nextRef(), payload: payload).encode() else { return }
+              let encoded = try? PhoenixFrame.presenceTrack(
+                topic: topic,
+                ref: nextRef(),
+                payload: payload,
+                joinRef: topicJoinRefs[topic]
+              ).encode() else { return }
         Task { try? await socket.sendText(encoded) }
     }
 
@@ -487,14 +572,43 @@ public final class SeeLumiRealtimeClient {
     // MARK: - Sleep / Screen Lock Auto-Disconnect (Battery Guard)
 
     public func handleSystemWillSleep() {
-        isSystemAsleep = true
+        isMachineAsleep = true
+        pauseForSystemState()
+    }
+
+    public func handleSystemDidWake() {
+        isMachineAsleep = false
+        resumeIfAwakeAndUnlocked()
+    }
+
+    public func handleDisplayDidSleep() {
+        isDisplayAsleep = true
+        pauseForSystemState()
+    }
+
+    public func handleDisplayDidWake() {
+        isDisplayAsleep = false
+        resumeIfAwakeAndUnlocked()
+    }
+
+    public func handleScreenLocked() {
+        isScreenLocked = true
+        pauseForSystemState()
+    }
+
+    public func handleScreenUnlocked() {
+        isScreenLocked = false
+        resumeIfAwakeAndUnlocked()
+    }
+
+    private func pauseForSystemState() {
         reconnectAttempt = 0
         teardownSocketAndTimers()
         connectionState = activeSession != nil ? .pausedForSleep : .disconnected
     }
 
-    public func handleSystemDidWake() {
-        isSystemAsleep = false
+    private func resumeIfAwakeAndUnlocked() {
+        guard !isSystemAsleep else { return }
         guard let session = activeSession else {
             connectionState = .disconnected
             return
@@ -553,7 +667,7 @@ public final class SeeLumiRealtimeClient {
         teardownSocketAndTimers()
         connectionState = reconnectAttempt > 0 ? .reconnecting : .connecting
 
-        let wsURL = config.realtimeWebSocketURL(vsn: "1.0.0")
+        let wsURL = config.realtimeWebSocketURL(vsn: "2.0.0")
         let socket = socketFactory(wsURL)
         self.socketTask = socket
         socket.resume()
@@ -611,6 +725,12 @@ public final class SeeLumiRealtimeClient {
     }
 
     private func handleReply(_ frame: PhoenixFrame) {
+        if frame.topic == "phoenix" {
+            if frame.ref == nil || frame.ref == pendingHeartbeatRef {
+                pendingHeartbeatRef = nil
+            }
+            return
+        }
         guard let expectedRef = pendingJoins[frame.topic] else { return }
         if let ref = frame.ref, ref != expectedRef { return }
         pendingJoins.removeValue(forKey: frame.topic)
@@ -622,6 +742,8 @@ public final class SeeLumiRealtimeClient {
             if isSocial {
                 connectionState = .connected
                 reconnectAttempt = 0
+                needsTokenRefreshBeforeReconnect = false
+                authRejectedOnLastJoin = false
                 joinTimeoutTask?.cancel()
                 joinTimeoutTask = nil
             }
@@ -634,9 +756,20 @@ public final class SeeLumiRealtimeClient {
             resumeWaiters(frame.topic, ok: true)
         } else {
             joinedTopics.remove(frame.topic)
+            topicJoinRefs.removeValue(forKey: frame.topic)
             resumeWaiters(frame.topic, ok: false)
             guard isSocial, let session = activeSession else { return }
             let reason = frame.payload["response"]?.objectValue?["reason"]?.stringValue ?? "Realtime join rejected."
+            let lowerReason = reason.lowercased()
+            let isAuthRejection = lowerReason.contains("jwt")
+                || lowerReason.contains("token")
+                || lowerReason.contains("unauthorized")
+                || lowerReason.contains("expired")
+                || lowerReason.contains("401")
+            if isAuthRejection {
+                needsTokenRefreshBeforeReconnect = true
+                authRejectedOnLastJoin = true
+            }
             teardownSocketAndTimers()
             connectionState = .error(SeeLumiAuthClient.sanitizeErrorMessage(reason))
             scheduleReconnect(for: session)
@@ -645,8 +778,9 @@ public final class SeeLumiRealtimeClient {
 
     private func sendPresence(on topic: String) {
         guard let socket = socketTask else { return }
-        let frame = studyPresence.map { PhoenixFrame.presenceTrack(topic: topic, ref: nextRef(), payload: $0) }
-            ?? PhoenixFrame.presenceUntrack(topic: topic, ref: nextRef())
+        let joinRef = topicJoinRefs[topic]
+        let frame = studyPresence.map { PhoenixFrame.presenceTrack(topic: topic, ref: nextRef(), payload: $0, joinRef: joinRef) }
+            ?? PhoenixFrame.presenceUntrack(topic: topic, ref: nextRef(), joinRef: joinRef)
         if let encoded = try? frame.encode() {
             Task { try? await socket.sendText(encoded) }
         }
@@ -660,12 +794,28 @@ public final class SeeLumiRealtimeClient {
         reconnectTask = Task { [weak self] in
             let nanos = UInt64(max(0.01, delay) * 1_000_000_000)
             try? await Task.sleep(nanoseconds: nanos)
-            guard !Task.isCancelled, let self, !self.isSystemAsleep, let current = self.activeSession else {
+            guard !Task.isCancelled, let self, !self.isSystemAsleep, var current = self.activeSession else {
                 return
             }
-            if current.userId == session.userId {
-                self.openSocket(for: current)
+            guard current.userId == session.userId else { return }
+            if self.needsTokenRefreshBeforeReconnect || current.isExpired(leeway: 60) {
+                if let refresher = self.onTokenRefreshNeeded {
+                    if let refreshed = await refresher() {
+                        guard !Task.isCancelled, !self.isSystemAsleep, self.activeSession?.userId == session.userId else {
+                            return
+                        }
+                        self.activeSession = refreshed
+                        self.needsTokenRefreshBeforeReconnect = false
+                        self.authRejectedOnLastJoin = false
+                        current = refreshed
+                    } else if self.authRejectedOnLastJoin {
+                        // Refresh failed after an auth/JWT rejection; stop looping reconnects.
+                        self.needsTokenRefreshBeforeReconnect = false
+                        return
+                    }
+                }
             }
+            self.openSocket(for: current)
         }
     }
 
@@ -680,6 +830,7 @@ public final class SeeLumiRealtimeClient {
         )
         joinedTopics.insert(topic)
         pendingJoins[topic] = ref
+        topicJoinRefs[topic] = ref
         if let encoded = try? frame.encode() {
             Task { try? await socket.sendText(encoded) }
         }
@@ -710,9 +861,20 @@ public final class SeeLumiRealtimeClient {
         lastSeenTimer = timer
     }
 
+    public func triggerHeartbeatForTesting() {
+        sendHeartbeat()
+    }
+
     private func sendHeartbeat() {
         guard !isSystemAsleep, let socket = socketTask else { return }
-        let frame = PhoenixFrame.heartbeat(ref: nextRef())
+        // Zombie socket detection: previous heartbeat was never acknowledged within the interval.
+        if pendingHeartbeatRef != nil {
+            handleSocketDrop()
+            return
+        }
+        let ref = nextRef()
+        pendingHeartbeatRef = ref
+        let frame = PhoenixFrame.heartbeat(ref: ref)
         if let encoded = try? frame.encode() {
             Task { try? await socket.sendText(encoded) }
         }
@@ -733,7 +895,9 @@ public final class SeeLumiRealtimeClient {
 
         joinTimeoutTask?.cancel()
         joinTimeoutTask = nil
+        pendingHeartbeatRef = nil
         pendingJoins.removeAll()
+        topicJoinRefs.removeAll()
         confirmedTopics.removeAll()
         channelPresence.removeAll()
         for topic in Array(joinWaiters.keys) { resumeWaiters(topic, ok: false) }
@@ -826,53 +990,46 @@ public final class SeeLumiRealtimeClient {
 
     private func installSleepAndLockObservers() {
         let wsCenter = NSWorkspace.shared.notificationCenter
-        let sleepNames: [NSNotification.Name] = [
-            NSWorkspace.willSleepNotification,
-            NSWorkspace.screensDidSleepNotification
-        ]
-        for name in sleepNames {
-            let token = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.handleSystemWillSleep()
-                }
+        observerBag.addWorkspace(wsCenter.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemWillSleep()
             }
-            workspaceObservers.append(token)
-        }
-
-        let wakeNames: [NSNotification.Name] = [
-            NSWorkspace.didWakeNotification,
-            NSWorkspace.screensDidWakeNotification
-        ]
-        for name in wakeNames {
-            let token = wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.handleSystemDidWake()
-                }
+        })
+        observerBag.addWorkspace(wsCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleSystemDidWake()
             }
-            workspaceObservers.append(token)
-        }
+        })
+        observerBag.addWorkspace(wsCenter.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleDisplayDidSleep()
+            }
+        })
+        observerBag.addWorkspace(wsCenter.addObserver(forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleDisplayDidWake()
+            }
+        })
 
         let distCenter = DistributedNotificationCenter.default()
-        let lockToken = distCenter.addObserver(
+        observerBag.addDistributed(distCenter.addObserver(
             forName: NSNotification.Name("com.apple.screenIsLocked"),
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.handleSystemWillSleep()
+                self?.handleScreenLocked()
             }
-        }
-        distributedObservers.append(lockToken)
+        })
 
-        let unlockToken = distCenter.addObserver(
+        observerBag.addDistributed(distCenter.addObserver(
             forName: NSNotification.Name("com.apple.screenIsUnlocked"),
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.handleSystemDidWake()
+                self?.handleScreenUnlocked()
             }
-        }
-        distributedObservers.append(unlockToken)
+        })
     }
 }

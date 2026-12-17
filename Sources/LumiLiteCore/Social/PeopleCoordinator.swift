@@ -85,11 +85,29 @@ public enum ConversationRef: Hashable, Sendable {
     case group(String)
 }
 
+/// A friend or group a note can be shared to.
+public struct ChatShareTarget: Identifiable, Hashable, Sendable {
+    public let ref: ConversationRef
+    public let name: String
+    public let isGroup: Bool
+    public var id: ConversationRef { ref }
+
+    public static let maxLength = 2000
+
+    /// Chat body for a note: trimmed, nil when empty, cut to the 2000-char message limit with an ellipsis.
+    public static func message(fromNote body: String) -> String? {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard trimmed.count > maxLength else { return trimmed }
+        return String(trimmed.prefix(maxLength - 1)) + "…"
+    }
+}
+
 public struct SystemIdleProbe: Sendable {
     public init() {}
     /// Seconds since the last keyboard/mouse event (queried once a minute on the poll tick, no polling loop).
     public func secondsIdle() -> Double {
-        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+        CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0) ?? .null)
     }
 }
 
@@ -107,6 +125,8 @@ public final class PeopleCoordinator {
     public nonisolated static let avatarEmojis = ["😎", "🦊", "🐼", "🎧", "🐙", "🌙", "🐱", "🐻", "🦉", "🌸", "⚡️", "🍀"]
     public nonisolated static let groupColors = LumiSettings.accentSwatches
     public nonisolated static let awayAfter: Double = 300
+    public nonisolated static let maxMediaCacheEntries = 40
+    public nonisolated static let maxMediaCacheBytes = 24 * 1024 * 1024
 
     public let social: SocialCoordinator
     public let calls: CallManager
@@ -139,6 +159,9 @@ public final class PeopleCoordinator {
     /// Message ping / ringtone hooks (the app plays them; nil = silent).
     public var playMessageSound: (() -> Void)?
     public var ringtone: ((Bool) -> Void)?
+    /// Fires when an incoming 1:1 call starts (callerId) or ends (nil), for Gelombang 2 NotchViewModel wiring.
+    public var onIncomingCallChanged: ((_ callerId: String?) -> Void)?
+    public var hasIncomingCall: Bool { calls.hasIncomingCall }
 
     @ObservationIgnored private let keyStore: E2EEKeyStore
     @ObservationIgnored private let idleProbe: SystemIdleProbe
@@ -147,15 +170,49 @@ public final class PeopleCoordinator {
     @ObservationIgnored private var groupKeys: [String: [Int: Data]] = [:]
     @ObservationIgnored private var poller: FriendsRefreshPoller!
     @ObservationIgnored private var activeUserId: String?
+    @ObservationIgnored private var sessionGeneration: UInt64 = 0
+    @ObservationIgnored private var bootstrapTask: Task<Void, Never>?
+    @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var groupsRefreshTask: Task<Void, Never>?
-    @ObservationIgnored private var observers: [NSObjectProtocol] = []
-    @ObservationIgnored private var distributedObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var realtimeIngestTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private let observerBag = SystemObserverBag()
     @ObservationIgnored private let seenDefaultsKey = "lumilite.people.seen"
     @ObservationIgnored private var seen: [String: Date] = [:]
+    @ObservationIgnored private var mediaCacheOrder: [String] = []
+    @ObservationIgnored private var mediaCacheBytes = 0
+
+    private final class SystemObserverBag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var workspace: [NSObjectProtocol] = []
+        private var distributed: [NSObjectProtocol] = []
+
+        func addWorkspace(_ token: NSObjectProtocol) {
+            lock.lock(); workspace.append(token); lock.unlock()
+        }
+
+        func addDistributed(_ token: NSObjectProtocol) {
+            lock.lock(); distributed.append(token); lock.unlock()
+        }
+
+        func removeAll() {
+            lock.lock()
+            let ws = workspace
+            let dist = distributed
+            workspace.removeAll()
+            distributed.removeAll()
+            lock.unlock()
+            for o in ws { NSWorkspace.shared.notificationCenter.removeObserver(o) }
+            for o in dist { DistributedNotificationCenter.default().removeObserver(o) }
+        }
+    }
+
+    deinit {
+        observerBag.removeAll()
+    }
 
     public init(
         social: SocialCoordinator,
-        keyStore: E2EEKeyStore = KeychainE2EEKeyStore(),
+        keyStore: E2EEKeyStore = GatedE2EEKeyStore(),
         microphone: MicrophoneAuthorizer = SystemMicrophoneAuthorizer(),
         makeEngine: @escaping @MainActor () -> VoiceMediaEngine? = { WebRTCVoiceEngine() },
         observeSystem: Bool = true
@@ -202,6 +259,7 @@ public final class PeopleCoordinator {
 
     private func wire() {
         social.onAccountModeChanged = { [weak self] mode in self?.accountChanged(mode) }
+        social.resolveDisplayName = { [weak self] id in self?.displayName(id) }
         let realtime = social.realtimeClient
         realtime.auxiliaryEventHandler = { [weak self] frame in self?.handleFrame(frame) }
         realtime.onBroadcast = { [weak self] sub, event, payload in
@@ -217,33 +275,46 @@ public final class PeopleCoordinator {
             self?.calls.handleVoicePresence(sub: sub, state: state)
         }
         calls.isFriend = { [weak self] id in self?.friendProfiles.contains { $0.id == id } ?? false }
+        calls.isDoNotDisturb = { [weak self] in self?.isFocusMuted ?? false }
         calls.groupMembers = { [weak self] gid in self?.groups.first { $0.id == gid }?.memberIds ?? [] }
         calls.deviceIds = { [weak self] in
             let s = self?.settings() ?? LumiSettings()
             return (s.callMicId.isEmpty ? nil : s.callMicId, s.callSpeakerId.isEmpty ? nil : s.callSpeakerId)
         }
         calls.onRinging = { [weak self] caller in self?.ringtone?(caller != nil) }
+        calls.onIncomingCallChanged = { [weak self] caller in self?.onIncomingCallChanged?(caller) }
     }
 
     private func accountChanged(_ mode: SocialAccountMode) {
         if case .signedIn(let uid, _) = mode {
             guard activeUserId != uid else { return }
-            teardownSession()
+            teardownSession(clearSeenMetadata: false)
             activeUserId = uid
+            let gen = sessionGeneration
             calls.activate(userId: uid)
             poller.start()
-            Task { [weak self] in await self?.bootstrap() }
+            bootstrapTask = Task { [weak self] in
+                guard let self, !Task.isCancelled, gen == self.sessionGeneration else { return }
+                await self.bootstrap()
+            }
         } else {
-            teardownSession()
+            teardownSession(clearSeenMetadata: true)
         }
     }
 
     /// Releases calls, voice, timers and every cached plaintext. Runs on any sign-out path.
-    private func teardownSession() {
+    private func teardownSession(clearSeenMetadata: Bool = true) {
+        sessionGeneration &+= 1
         calls.deactivate()
         poller.stop()
+        bootstrapTask?.cancel()
+        bootstrapTask = nil
+        pollTask?.cancel()
+        pollTask = nil
         groupsRefreshTask?.cancel()
         groupsRefreshTask = nil
+        for task in realtimeIngestTasks.values { task.cancel() }
+        realtimeIngestTasks.removeAll()
         activeUserId = nil
         identity = nil
         peerKeys = [:]
@@ -266,14 +337,20 @@ public final class PeopleCoordinator {
         studyDays = [:]
         openConversation = nil
         mediaCache = [:]
+        mediaCacheOrder = []
+        mediaCacheBytes = 0
         autoAway = false
+        if clearSeenMetadata {
+            UserDefaults.standard.removeObject(forKey: seenDefaultsKey)
+            seen = [:]
+        }
     }
 
     /// Sign out from the Profile page: hang up, then the coordinator clears tokens and realtime.
     public func signOut() async {
         calls.deactivate()
         await social.signOut()
-        teardownSession()
+        teardownSession(clearSeenMetadata: true)
     }
 
     /// "Disconnect everything": sign out and also remove this Mac's encrypted-chat keys from the Keychain.
@@ -288,46 +365,64 @@ public final class PeopleCoordinator {
     public func shutdown() {
         calls.deactivate()
         poller.stop()
-        for o in observers { NSWorkspace.shared.notificationCenter.removeObserver(o) }
-        for o in distributedObservers { DistributedNotificationCenter.default().removeObserver(o) }
-        observers = []
-        distributedObservers = []
+        bootstrapTask?.cancel()
+        bootstrapTask = nil
+        pollTask?.cancel()
+        pollTask = nil
+        groupsRefreshTask?.cancel()
+        groupsRefreshTask = nil
+        for task in realtimeIngestTasks.values { task.cancel() }
+        realtimeIngestTasks.removeAll()
+        observerBag.removeAll()
     }
 
     private func installSystemObservers() {
         let ws = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification] {
-            observers.append(ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.poller.systemWillSleep() }
-            })
-        }
+        observerBag.addWorkspace(ws.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.poller.systemWillSleep()
+                self?.calls.handleSystemWillSleep()
+            }
+        })
+        observerBag.addWorkspace(ws.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.poller.systemWillSleep() }
+        })
         for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
-            observers.append(ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            observerBag.addWorkspace(ws.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in self?.poller.systemDidWake() }
             })
         }
         let dc = DistributedNotificationCenter.default()
-        distributedObservers.append(dc.addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
+        observerBag.addDistributed(dc.addObserver(forName: .init("com.apple.screenIsLocked"), object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.poller.systemWillSleep() }
         })
-        distributedObservers.append(dc.addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+        observerBag.addDistributed(dc.addObserver(forName: .init("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in self?.poller.systemDidWake() }
         })
     }
 
     private func bootstrap() async {
+        let gen = sessionGeneration
         await bootstrapE2EE()
+        guard !Task.isCancelled, gen == sessionGeneration else { return }
         await refreshInbox()
+        guard !Task.isCancelled, gen == sessionGeneration else { return }
         await refreshGroups()
+        guard !Task.isCancelled, gen == sessionGeneration else { return }
         await refreshBlocks()
     }
 
     private func pollTick() {
-        Task { [weak self] in
-            guard let self, self.social.isSignedIn else { return }
+        pollTask?.cancel()
+        let gen = sessionGeneration
+        pollTask = Task { [weak self] in
+            guard let self, !Task.isCancelled, gen == self.sessionGeneration, self.social.isSignedIn else { return }
             await self.social.refreshAll()
+            guard !Task.isCancelled, gen == self.sessionGeneration else { return }
             await self.refreshInbox()
+            guard !Task.isCancelled, gen == self.sessionGeneration else { return }
             await self.refreshGroups()
+            guard !Task.isCancelled, gen == self.sessionGeneration else { return }
             await self.updateAutoAway()
         }
     }
@@ -339,6 +434,7 @@ public final class PeopleCoordinator {
     private var client: SeeLumiSocialClient { social.socialClient }
 
     private func report(_ error: Error) {
+        if SocialError.isCancellation(error) || Task.isCancelled { return }
         errorText = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
     }
 
@@ -355,19 +451,26 @@ public final class PeopleCoordinator {
 
     public func bootstrapE2EE() async {
         guard let uid = myId else { e2ee = .off; return }
+        let gen = sessionGeneration
         e2ee = .loading
         do {
             let s = try await session()
-            let local = try keyStore.load(userId: uid)
+            guard !Task.isCancelled, gen == sessionGeneration else { return }
+            // Off the main thread: a Keychain ACL prompt must never freeze the notch.
+            let store = keyStore
+            let local = try await Task.detached(priority: .userInitiated) { try store.load(userId: uid) }.value
+            guard !Task.isCancelled, gen == sessionGeneration else { return }
             async let remoteTask = client.fetchE2EEKeys(userIds: [uid], accessToken: s.accessToken)
             async let backupTask = client.fetchE2EEBackup(userId: uid, accessToken: s.accessToken)
             let remote = try await remoteTask[uid] ?? []
             let backup = try? await backupTask
+            guard !Task.isCancelled, gen == sessionGeneration else { return }
             peerKeys[uid] = remote
             hasBackup = backup != nil
             let latest = remote.first
             if let local, latest == nil || latest?.kid == local.kid {
                 if latest == nil { try await client.publishE2EEKey(userId: uid, identity: local, accessToken: s.accessToken) }
+                guard !Task.isCancelled, gen == sessionGeneration else { return }
                 identity = local
                 myKid = local.kid
                 backedUp = backup?.kid == local.kid
@@ -383,12 +486,14 @@ public final class PeopleCoordinator {
                 let fresh = E2EECrypto.generateIdentity()
                 try keyStore.save(fresh, userId: uid)
                 try await client.publishE2EEKey(userId: uid, identity: fresh, accessToken: s.accessToken)
+                guard !Task.isCancelled, gen == sessionGeneration else { return }
                 identity = fresh
                 myKid = fresh.kid
                 e2ee = .ready
             }
             peerKeys.removeValue(forKey: uid)
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled || gen != sessionGeneration { return }
             let message = (error as? LocalizedError)?.errorDescription ?? "\(error)"
             e2ee = Self.isSchemaMissing(message) ? .unavailable : .error(message)
         }
@@ -458,6 +563,14 @@ public final class PeopleCoordinator {
             groupKeys = [:]
             return nil
         } catch { return (error as? LocalizedError)?.errorDescription ?? "\(error)" }
+    }
+
+    private func fetchKeysStrict(for userId: String) async throws -> [E2EEPublicKeyRow] {
+        let s = try await session()
+        let map = try await client.fetchE2EEKeys(userIds: [userId], accessToken: s.accessToken)
+        let rows = map[userId] ?? []
+        peerKeys[userId] = rows
+        return rows
     }
 
     private func keys(for userId: String, force: Bool = false) async -> [E2EEPublicKeyRow] {
@@ -549,9 +662,12 @@ public final class PeopleCoordinator {
         guard let me = myId, let identity, let s = try? await session(),
               let row = try? await client.fetchWrappedGroupKey(groupId: gid, epoch: epoch, userId: me, recipientKid: identity.kid, accessToken: s.accessToken),
               let wrapped = row.wrapped, let wrapperKid = row.wrapperKid, let wrapperPub = row.wrapperPub else { return nil }
-        if let by = row.wrappedBy {
-            guard let published = await key(for: by, kid: wrapperKid), published.publicKey.x == wrapperPub.x, published.publicKey.y == wrapperPub.y else { return nil }
-        }
+        // Require verified group membership and published public key match for the wrapper (never bypass when wrapped_by is nil).
+        guard let by = row.wrappedBy, !by.isEmpty else { return nil }
+        guard let group = groups.first(where: { $0.id == gid }), group.memberIds.contains(by) else { return nil }
+        guard let published = await key(for: by, kid: wrapperKid),
+              published.publicKey.x == wrapperPub.x,
+              published.publicKey.y == wrapperPub.y else { return nil }
         guard let raw = try? E2EECrypto.unwrapGroupKey(wrapped: wrapped, myId: me, identity: identity, wrapperKid: wrapperKid, wrapperJwk: wrapperPub, groupId: gid, epoch: epoch) else { return nil }
         groupKeys[gid, default: [:]][epoch] = raw
         return raw
@@ -613,7 +729,7 @@ public final class PeopleCoordinator {
             return .key(epoch: latest, raw: raw)
         }
         let epoch = latest + 1
-        let raw = E2EECrypto.randomBytes(32)
+        guard let raw = try? E2EECrypto.secureRandomBytes(32) else { return .waiting }
         let recipients = withKeys.contains(me) ? withKeys : [me] + withKeys
         let rows = await wrapRows(gid: gid, epoch: epoch, raw: raw, recipients: recipients)
         do {
@@ -632,6 +748,27 @@ public final class PeopleCoordinator {
         return g.memberIds.filter { $0 != myId && peerKeys[$0]?.isEmpty == true }
     }
 
+    // MARK: Share to chat (Notes → Chat)
+
+    /// Friends and groups a note can be sent to, in the order the People pages show them.
+    public var shareTargets: [ChatShareTarget] {
+        guard canChat else { return [] }
+        let blockedIds = Set(blocked.map(\.id))
+        let friends = friendProfiles.filter { !blockedIds.contains($0.id) }.map {
+            ChatShareTarget(ref: .direct($0.id), name: $0.effectiveDisplayName, isGroup: false)
+        }
+        let groupTargets = groups.map { ChatShareTarget(ref: .group($0.id), name: $0.name, isGroup: true) }
+        return friends + groupTargets
+    }
+
+    /// "Send note to chat": same encrypted path as the composer (`send`). Returns an error message or nil.
+    @discardableResult
+    public func sendNote(_ noteBody: String, to ref: ConversationRef) async -> String? {
+        guard canChat else { return "Sign in to SeeLumi to chat" }
+        guard let text = ChatShareTarget.message(fromNote: noteBody) else { return "This note is empty" }
+        return await send(text, to: ref)
+    }
+
     // MARK: Conversations
 
     public func open(_ ref: ConversationRef?) async {
@@ -646,10 +783,12 @@ public final class PeopleCoordinator {
 
     private func reload(_ ref: ConversationRef) async {
         guard let me = myId else { return }
+        let gen = sessionGeneration
         isLoadingThread = true
         defer { isLoadingThread = false }
         do {
             let s = try await session()
+            guard !Task.isCancelled, gen == sessionGeneration else { return }
             switch ref {
             case .direct(let peer):
                 markSeen("dm:\(peer)")
@@ -659,8 +798,9 @@ public final class PeopleCoordinator {
                 let rows = try await client.fetchDMThread(userId: me, peerId: peer, accessToken: s.accessToken)
                 var items: [ChatItem] = []
                 for r in rows { items.append(await decryptDM(r)) }
-                guard openConversation == ref else { return }
+                guard !Task.isCancelled, gen == sessionGeneration, openConversation == ref else { return }
                 dmThreads[peer] = items
+                errorText = nil
                 await loadQuotes(items, table: "messages")
             case .group(let gid):
                 markSeen("group:\(gid)")
@@ -673,14 +813,18 @@ public final class PeopleCoordinator {
                 let rows = try await client.fetchGroupThread(groupId: gid, accessToken: s.accessToken)
                 var items: [ChatItem] = []
                 for r in rows { items.append(await decryptGroupMessage(r)) }
-                guard openConversation == ref else { return }
+                guard !Task.isCancelled, gen == sessionGeneration, openConversation == ref else { return }
                 groupThreads[gid] = items
+                errorText = nil
                 await loadQuotes(items, table: "group_messages")
                 if let last = items.last?.numericId, last > 0 {
                     try? await client.markGroupRead(groupId: gid, userId: me, lastReadId: last, accessToken: s.accessToken)
                 }
             }
-        } catch { report(error) }
+        } catch {
+            guard gen == sessionGeneration else { return }
+            report(error)
+        }
     }
 
     private func loadQuotes(_ items: [ChatItem], table: String) async {
@@ -720,11 +864,17 @@ public final class PeopleCoordinator {
                     wire = payload
                 case .ready:
                     guard let identity else { return "Unlock encrypted chat on this device first" }
-                    if let theirs = await keys(for: peer, force: true).first {
+                    let peerKeyRows: [E2EEPublicKeyRow]
+                    do {
+                        peerKeyRows = try await fetchKeysStrict(for: peer)
+                    } catch {
+                        return "Could not verify recipient's encryption key. Message not sent."
+                    }
+                    if let theirs = peerKeyRows.first {
                         wire = try E2EECrypto.encryptDM(plaintext: payload, senderId: me, identity: identity, recipient: theirs.peerKey, kind: kind)
                     } else {
                         if kind == "media" { return "Photos are only sent end-to-end encrypted" }
-                        wire = payload // Lumi: peer without a key gets plaintext
+                        wire = payload // Lumi: peer explicitly has no key on server -> plaintext
                     }
                 default:
                     return "Unlock encrypted chat on this device first"
@@ -751,6 +901,7 @@ public final class PeopleCoordinator {
             }
             return nil
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled { return nil }
             let message = (error as? LocalizedError)?.errorDescription ?? "\(error)"
             if message.contains("reply_to") { return "Replies need the latest schema.sql run on the server" }
             if message.lowercased().contains("check constraint") { return "Encrypted messages and photos need e2ee.sql run on the server" }
@@ -767,7 +918,7 @@ public final class PeopleCoordinator {
         guard let prepared = ChatImageEncoder.prepare(fileURL: fileURL) else { return "Could not prepare the image" }
         do {
             let enc = try E2EECrypto.encryptMedia(prepared.bytes)
-            let path = "\(me)/\(E2EECrypto.base64URL(E2EECrypto.randomBytes(16)))"
+            let path = "\(me)/\(E2EECrypto.base64URL(try E2EECrypto.secureRandomBytes(16)))"
             let s = try await session()
             do {
                 try await client.uploadChatMedia(path: path, ciphertext: enc.ciphertext, accessToken: s.accessToken)
@@ -790,11 +941,41 @@ public final class PeopleCoordinator {
     /// Downloads + decrypts a photo (Lumi `L0`). Expired uploads (404) return nil.
     public func loadMedia(_ media: ChatMedia) async -> Data? {
         guard let path = media.path, let key = media.key, let iv = media.iv else { return nil }
-        if let hit = mediaCache[path] { return hit }
+        if let hit = mediaCache[path] {
+            touchMediaCache(path)
+            return hit
+        }
+        let gen = sessionGeneration
         guard let s = try? await session(), let blob = try? await client.downloadChatMedia(path: path, accessToken: s.accessToken),
               let plain = try? E2EECrypto.decryptMedia(blob, key: key, iv: iv) else { return nil }
-        mediaCache[path] = plain
+        guard gen == sessionGeneration else { return nil }
+        storeMediaCache(plain, for: path)
         return plain
+    }
+
+    private func touchMediaCache(_ path: String) {
+        if let idx = mediaCacheOrder.firstIndex(of: path) {
+            mediaCacheOrder.remove(at: idx)
+            mediaCacheOrder.append(path)
+        }
+    }
+
+    private func storeMediaCache(_ data: Data, for path: String) {
+        if let existing = mediaCache[path] {
+            mediaCacheBytes = max(0, mediaCacheBytes - existing.count)
+            mediaCacheOrder.removeAll { $0 == path }
+        }
+        mediaCache[path] = data
+        mediaCacheOrder.append(path)
+        mediaCacheBytes += data.count
+        while mediaCacheOrder.count > Self.maxMediaCacheEntries
+            || (mediaCacheBytes > Self.maxMediaCacheBytes && mediaCacheOrder.count > 1)
+        {
+            let evicted = mediaCacheOrder.removeFirst()
+            if let removed = mediaCache.removeValue(forKey: evicted) {
+                mediaCacheBytes = max(0, mediaCacheBytes - removed.count)
+            }
+        }
     }
 
     // MARK: Inbox / unread (Lumi friends hook `N` + groups hook `O`)
@@ -825,15 +1006,20 @@ public final class PeopleCoordinator {
     }
 
     public func refreshGroups() async {
-        guard let me = myId, let s = try? await session() else { return }
+        guard let me = myId else { return }
+        let gen = sessionGeneration
+        guard let s = try? await session(), !Task.isCancelled, gen == sessionGeneration else { return }
         do {
             let result = try await client.fetchPeopleGroups(userId: me, accessToken: s.accessToken)
+            guard !Task.isCancelled, gen == sessionGeneration else { return }
             groups = result.groups
             groupInvites = result.invites
+            errorText = nil
             for g in groups { social.realtimeClient.joinStudyGroup(g.id) }
             let ids = groups.map(\.id)
             let reads = (try? await client.fetchGroupReads(userId: me, accessToken: s.accessToken)) ?? [:]
             if let candidates = try? await client.fetchGroupUnreadCandidates(groupIds: ids, excluding: me, accessToken: s.accessToken) {
+                guard !Task.isCancelled, gen == sessionGeneration else { return }
                 var counts: [String: Int] = [:]
                 for m in candidates {
                     guard let gid = m.groupId, m.kind != "join" else { continue }
@@ -843,7 +1029,10 @@ public final class PeopleCoordinator {
                 unreadGroup = counts
             }
             await refreshStudyDays()
-        } catch { report(error) }
+        } catch {
+            guard gen == sessionGeneration else { return }
+            report(error)
+        }
     }
 
     /// 7-day `study_days` for everyone in a group, for "Goal: x/7" and today's progress.
@@ -885,15 +1074,46 @@ public final class PeopleCoordinator {
         switch table {
         case "messages" where type == "INSERT":
             guard let row = Self.message(from: record) else { return }
-            Task { await self.ingestDM(row) }
+            launchIngest { await $0.ingestDM(row) }
+        case "messages" where type == "UPDATE":
+            guard let row = Self.message(from: record) else { return }
+            applyDMReadUpdate(row)
         case "group_messages" where type == "INSERT":
             guard let row = Self.message(from: record) else { return }
-            Task { await self.ingestGroupMessage(row) }
+            launchIngest { await $0.ingestGroupMessage(row) }
+        case "group_reads":
+            applyGroupReadUpdate(record)
         case "groups", "group_members":
             scheduleGroupsRefresh()
         default:
             break
         }
+    }
+
+    private func launchIngest(_ op: @escaping @MainActor (PeopleCoordinator) async -> Void) {
+        let id = UUID()
+        let gen = sessionGeneration
+        realtimeIngestTasks[id] = Task { [weak self] in
+            defer { self?.realtimeIngestTasks.removeValue(forKey: id) }
+            guard let self, !Task.isCancelled, gen == self.sessionGeneration else { return }
+            await op(self)
+        }
+    }
+
+    private func applyDMReadUpdate(_ row: ChatMessage) {
+        guard let me = myId, let readAt = row.readAt else { return }
+        let peer = row.senderId == me ? (row.recipientId ?? "") : row.senderId
+        guard !peer.isEmpty, var items = dmThreads[peer],
+              let idx = items.firstIndex(where: { $0.id == row.id }) else { return }
+        items[idx].readAt = readAt
+        dmThreads[peer] = items
+    }
+
+    private func applyGroupReadUpdate(_ record: [String: SocialJSONValue]) {
+        guard let gid = record["group_id"]?.stringValue,
+              let uid = record["user_id"]?.stringValue,
+              let lastRead = record["last_read_id"]?.intValue else { return }
+        groupReads[gid, default: [:]][uid] = max(groupReads[gid]?[uid] ?? 0, lastRead)
     }
 
     static func message(from record: [String: SocialJSONValue]) -> ChatMessage? {
@@ -970,6 +1190,7 @@ public final class PeopleCoordinator {
             await social.refreshAll()
             await refreshBlocks()
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled { return }
             let m = (error as? LocalizedError)?.errorDescription ?? ""
             errorText = m.lowercased().contains("block_user") || m.lowercased().contains("function") ? "Blocking needs blocks.sql run on the server" : m
         }
@@ -1143,7 +1364,10 @@ public final class PeopleCoordinator {
                 if message.contains("presence") { return "Run the presence update in supabase/schema.sql first" }
             }
             return err.localizedDescription
-        } catch { return error.localizedDescription }
+        } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled { return nil }
+            return error.localizedDescription
+        }
     }
 
     public func usernameChecker() -> UsernameAvailabilityChecker {

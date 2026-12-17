@@ -5,9 +5,6 @@ public struct NotchRootView: View {
     @Bindable var viewModel: NotchViewModel
     @Environment(\.colorScheme) private var systemColorScheme
 
-    @State private var isExpandSettled: Bool = false
-    @State private var expandSettleWorkItem: DispatchWorkItem?
-
     private let onDragBegan: ((CGPoint) -> Void)?
     private let onDragChanged: ((CGPoint) -> Void)?
     private let onDragEnded: ((CGPoint) -> Void)?
@@ -42,6 +39,7 @@ public struct NotchRootView: View {
             && !viewModel.isExpanded
             && !viewModel.isPeeking
             && viewModel.activeAlert == nil
+            && viewModel.activeBriefing == nil
             && !viewModel.isHoveringNotch
             && !viewModel.isDraggingPanel
 
@@ -69,7 +67,6 @@ public struct NotchRootView: View {
                         viewModel: viewModel,
                         palette: palette,
                         contentTop: expandedLayout.contentTop,
-                        isExpandSettled: isExpandSettled,
                         onDragBegan: onDragBegan,
                         onDragChanged: onDragChanged,
                         onDragEnded: onDragEnded
@@ -103,14 +100,12 @@ public struct NotchRootView: View {
                     )
                     .frame(width: bodyW, height: capsuleH, alignment: frameAlignment)
                     .padding(.horizontal, layout.earHorizontalOverhang)
-                    .transition(.asymmetric(insertion: .opacity, removal: .identity))
+                    .transition(.asymmetric(insertion: .opacity, removal: .opacity.animation(.linear(duration: 0.01))))
                 } else {
                     CollapsedNotchView(viewModel: viewModel, palette: palette, layout: layout)
                         .frame(width: bodyW, height: capsuleH, alignment: frameAlignment)
                         .padding(.horizontal, layout.earHorizontalOverhang)
-                        // Removal is immediate: the live strip ("Title · Artist" / lyric) sits on the same
-                        // row as the expanded header and must never fade underneath it during the spring.
-                        .transition(.asymmetric(insertion: .opacity, removal: .identity))
+                        .transition(.asymmetric(insertion: .opacity, removal: .opacity.animation(.linear(duration: 0.01))))
                 }
             }
             .frame(width: capsuleW, height: capsuleH, alignment: frameAlignment)
@@ -167,35 +162,6 @@ public struct NotchRootView: View {
         .onChange(of: layout) { _, _ in
             viewModel.onCapsuleGeometryChanged?()
         }
-        .onChange(of: viewModel.isExpanded) { _, expanded in
-            scheduleExpandSettle(expanded: expanded)
-        }
-        .onAppear {
-            if viewModel.isExpanded {
-                isExpandSettled = true
-            }
-        }
-        .onDisappear {
-            expandSettleWorkItem?.cancel()
-            expandSettleWorkItem = nil
-        }
-    }
-
-    private func scheduleExpandSettle(expanded: Bool) {
-        expandSettleWorkItem?.cancel()
-        expandSettleWorkItem = nil
-        guard expanded else {
-            isExpandSettled = false
-            return
-        }
-        isExpandSettled = false
-        let work = DispatchWorkItem {
-            if viewModel.isExpanded {
-                isExpandSettled = true
-            }
-        }
-        expandSettleWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.34, execute: work)
     }
 
     private func canvasAlignment(

@@ -37,7 +37,7 @@ public struct NowPlayingTrack: Equatable, Sendable {
     }
 
     public var identityKey: String {
-        "\(source.rawValue)|\(artist.lowercased())|\(title.lowercased())|\(Int(duration.rounded()))"
+        "\(source.rawValue)|\(artist.lowercased())|\(title.lowercased())"
     }
 }
 

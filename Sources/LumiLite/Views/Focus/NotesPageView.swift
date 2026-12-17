@@ -39,6 +39,14 @@ public struct NotesTabView: View {
                 )
             }
         }
+        .background {
+            if store.recentlyDeleted != nil && store.selectedNote == nil {
+                Button("") { store.undoDelete() }
+                    .keyboardShortcut("z", modifiers: .command)
+                    .opacity(0)
+                    .allowsHitTesting(false)
+            }
+        }
     }
 
     private var listView: some View {
@@ -195,6 +203,8 @@ struct NoteEditorView: View {
     let mode: Mode
 
     @State private var confirmDelete = false
+    @State var sendStatus: String?
+    @State var isSendingToChat = false
 
     private var store: NotesStore { viewModel.notesStore }
     private var lang: AppLanguage { viewModel.settings.language }
@@ -204,12 +214,20 @@ struct NoteEditorView: View {
         if let note = store.note(id: noteID) {
             VStack(alignment: .leading, spacing: 6) {
                 header(note)
+                if let sendStatus {
+                    Text(sendStatus)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(palette.text3)
+                        .lineLimit(2)
+                        .onTapGesture { self.sendStatus = nil }
+                }
                 ZStack(alignment: .topLeading) {
                     TextEditor(text: Binding(
                         get: { store.note(id: noteID)?.body ?? "" },
                         set: { newValue in
                             let old = store.note(id: noteID)?.body ?? ""
                             store.updateBody(id: noteID, newValue)
+                            if sendStatus != nil { sendStatus = nil }
                             if newValue.count > old.count {
                                 viewModel.soundPlayer.play(.typeKey, settings: viewModel.settings)
                             }
@@ -298,6 +316,7 @@ struct NoteEditorView: View {
                     }
                 }
             }
+            sendToChatMenu(note)
             FocusIconButton(systemImage: "doc.on.doc", help: isID ? "Salin catatan" : "Copy note", palette: palette, size: 22) {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(note.body, forType: .string)
@@ -306,6 +325,46 @@ struct NoteEditorView: View {
                 store.deleteNote(id: noteID)
             }
         }
+    }
+}
+
+extension NoteEditorView {
+    /// "Send note to chat": lists friends and groups; sends through `PeopleCoordinator.sendNote` (E2EE path).
+    @ViewBuilder
+    func sendToChatMenu(_ note: Note) -> some View {
+        let people = viewModel.peopleCoordinator
+        let targets = people.shareTargets
+        Menu {
+            if targets.isEmpty {
+                Text(people.canChat
+                     ? (isID ? "Belum ada teman atau grup" : "No friends or groups yet")
+                     : (isID ? "Masuk ke People untuk chat" : "Sign in on People to chat"))
+            } else {
+                ForEach(targets) { target in
+                    Button {
+                        guard !isSendingToChat else { return }
+                        isSendingToChat = true
+                        let body = note.body
+                        sendStatus = isID ? "Mengirim ke \(target.name)…" : "Sending to \(target.name)…"
+                        Task { @MainActor in
+                            defer { isSendingToChat = false }
+                            let error = await people.sendNote(body, to: target.ref)
+                            sendStatus = error ?? (isID ? "Terkirim ke \(target.name)" : "Sent to \(target.name)")
+                        }
+                    } label: {
+                        Label(target.name, systemImage: target.isGroup ? "person.3" : "person")
+                    }
+                    .disabled(isSendingToChat)
+                }
+            }
+        } label: {
+            Image(systemName: "paperplane").font(.system(size: 10.5, weight: .medium))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(isSendingToChat || ChatShareTarget.message(fromNote: note.body) == nil)
+        .help(isID ? "Kirim catatan ke chat" : "Send note to chat")
     }
 }
 
@@ -375,11 +434,25 @@ struct FloatingNoteView: View {
 
     var body: some View {
         let palette = ThemePalette.resolve(settings: viewModel.settings, accent: viewModel.effectiveAccentColor, systemColorScheme: colorScheme)
+        let lang = viewModel.settings.language
+        let isID = lang.isID
         NoteEditorView(viewModel: viewModel, noteID: noteID, palette: palette, mode: .floating)
             .padding(.horizontal, 10)
             .padding(.top, 26) // under the transparent title bar
             .padding(.bottom, 10)
             .frame(minWidth: FloatingNoteFrame.minWidth, minHeight: FloatingNoteFrame.minHeight)
+            .overlay(alignment: .bottom) {
+                if let deleted = viewModel.notesStore.recentlyDeleted, deleted.note.id == noteID {
+                    UndoToast(
+                        message: isID ? "“\(deleted.note.displayTitle(language: lang))” dihapus" : "Deleted “\(deleted.note.displayTitle(language: lang))”",
+                        undoTitle: isID ? "Urungkan" : "Undo",
+                        palette: palette,
+                        onUndo: { viewModel.notesStore.undoDelete() },
+                        onDismiss: { viewModel.notesStore.clearUndo() }
+                    )
+                    .padding(.bottom, 8)
+                }
+            }
             .background {
                 if viewModel.settings.theme == .glass {
                     LiquidGlassBackdropView(isLight: palette.isLight)

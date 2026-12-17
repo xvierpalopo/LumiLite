@@ -122,7 +122,8 @@ public struct DueDateParser: Sendable {
         // 4. "jam 9", "pukul 14.30", "at 9", "@9".
         if time == nil, let m = firstMatch(#"(?:\b(?:jam|pukul|pk|at)\s*|@\s*)(\d{1,2})(?:[:.](\d{2}))?(?=\s|$)"#, in: s) {
             guard let hour = Int(m[1]), let minute = Int(m[2].isEmpty ? "0" : m[2]),
-                  (0...24).contains(hour), (0...59).contains(minute) else { return nil }
+                  (0...59).contains(minute),
+                  (0...23).contains(hour) || (hour == 24 && minute == 0) else { return nil }
             time = (hour, minute)
             s = remove(m[0], from: s)
         }
@@ -130,7 +131,8 @@ public struct DueDateParser: Sendable {
         // 5. Bare 24h "17:00" / "21.30".
         if time == nil, let m = firstMatch(#"\b(\d{1,2})[:.](\d{2})(?=\s|$)"#, in: s) {
             guard let hour = Int(m[1]), let minute = Int(m[2]),
-                  (0...24).contains(hour), (0...59).contains(minute) else { return nil }
+                  (0...59).contains(minute),
+                  (0...23).contains(hour) || (hour == 24 && minute == 0) else { return nil }
             time = (hour, minute)
             s = remove(m[0], from: s)
         }
@@ -158,7 +160,8 @@ public struct DueDateParser: Sendable {
             time = t
         }
         if let t = time, t.hour == 24 {
-            time = (0, t.minute)
+            guard t.minute == 0 else { return nil }
+            time = (0, 0)
             dayOffsetForMidnight = 1
         }
 
@@ -360,23 +363,36 @@ public struct DueDateParser: Sendable {
 
     private func makeDate(year: Int?, month: Int?, day: Int?, now: Date, yearGiven: Bool) -> Date? {
         guard let month, let day, (1...12).contains(month), (1...31).contains(day) else { return nil }
-        let currentYear = calendar.component(.year, from: now)
-        var comps = DateComponents(year: year ?? currentYear, month: month, day: day)
-        guard let date = calendar.date(from: comps),
-              calendar.component(.day, from: date) == day else { return nil } // rejects 31/2
-        if !yearGiven && date < calendar.startOfDay(for: now) {
-            comps.year = currentYear + 1
-            return calendar.date(from: comps)
+        if yearGiven {
+            let comps = DateComponents(year: year, month: month, day: day)
+            guard let date = calendar.date(from: comps),
+                  calendar.component(.month, from: date) == month,
+                  calendar.component(.day, from: date) == day else { return nil }
+            return date
         }
-        return date
+
+        let currentYear = calendar.component(.year, from: now)
+        let todayStart = calendar.startOfDay(for: now)
+        // Search up to 8 years ahead so Feb 29 lands on the next valid leap year (including century boundaries).
+        for offset in 0...8 {
+            let comps = DateComponents(year: currentYear + offset, month: month, day: day)
+            guard let date = calendar.date(from: comps),
+                  calendar.component(.month, from: date) == month,
+                  calendar.component(.day, from: date) == day else { continue }
+            if date >= todayStart {
+                return date
+            }
+        }
+        return nil
     }
 
     // MARK: Text helpers
 
     private func normalize(_ raw: String) -> String {
         var s = raw.lowercased()
-            .replacingOccurrences(of: "jum'at", with: "jumat")
             .replacingOccurrences(of: "’", with: "'")
+            .replacingOccurrences(of: "‘", with: "'")
+            .replacingOccurrences(of: "jum'at", with: "jumat")
             .replacingOccurrences(of: ",", with: " ")
         s = s.replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
         return s.trimmingCharacters(in: .whitespacesAndNewlines)

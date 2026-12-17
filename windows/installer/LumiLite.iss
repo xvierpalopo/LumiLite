@@ -96,11 +96,10 @@ Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; WorkingDir: "{app}"; Tasks: desktopicon
 
-[Registry]
-; Same per-user Run entry the app's own "Launch at login" switch writes, so the switch stays in charge afterwards.
-Root: HKCU; Subkey: "{#RunKey}"; ValueType: string; ValueName: "{#RunValue}"; ValueData: """{app}\{#AppExe}"" --autostart"; Tasks: startup
-
 [Run]
+; Write the per-user Run entry as the original signed-in user (not the elevated admin account on OTS UAC)
+; so the in-app "Launch at login" toggle sees the exact same HKCU entry on standard user accounts.
+Filename: "{sys}\reg.exe"; Parameters: "add ""HKCU\{#RunKey}"" /v ""{#RunValue}"" /t REG_SZ /d ""\""{app}\{#AppExe}\"" --autostart"" /f"; Tasks: startup; Flags: runasoriginaluser runhidden waituntilterminated
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
@@ -148,13 +147,15 @@ var
   ResultCode: Integer;
 begin
   { The runtime is a set of MSIX packages: the 1.8 framework plus its DDLM package (needed to bootstrap
-    unpackaged apps), both x64 and at least the version the app was built with. MSIX major 8000 = 1.8. }
+    unpackaged apps), both x64 and at least the version the app was built with. MSIX major 8000 = 1.8.
+    Query -AllUsers when elevated so over-the-shoulder admin UAC sees packages provisioned for standard users,
+    falling back to current-user Appx query if needed. }
   Script :=
     '$min = [version]''{#WinAppRuntimeMinVersion}''; ' +
-    '$fw = Get-AppxPackage -Name ''Microsoft.WindowsAppRuntime.{#WinAppSdkMajorMinor}'' | ' +
-      'Where-Object { $_.Architecture -eq ''X64'' -and [version]$_.Version -ge $min }; ' +
-    '$ddlm = Get-AppxPackage -Name ''Microsoft.WinAppRuntime.DDLM.*-x6'' | ' +
-      'Where-Object { $v = [version]$_.Version; $v -ge $min -and $v.Major -eq $min.Major }; ' +
+    '$pkgs = @(Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue); ' +
+    'if ($pkgs.Count -eq 0) { $pkgs = @(Get-AppxPackage -ErrorAction SilentlyContinue) }; ' +
+    '$fw = $pkgs | Where-Object { $_.Name -eq ''Microsoft.WindowsAppRuntime.{#WinAppSdkMajorMinor}'' -and $_.Architecture -eq ''X64'' -and [version]$_.Version -ge $min }; ' +
+    '$ddlm = $pkgs | Where-Object { $_.Name -like ''Microsoft.WinAppRuntime.DDLM.*-x6'' -and ([version]$_.Version) -ge $min -and ([version]$_.Version).Major -eq $min.Major }; ' +
     'if ($fw -and $ddlm) { exit 0 } else { exit 1 }';
   Result := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + Script + '"',

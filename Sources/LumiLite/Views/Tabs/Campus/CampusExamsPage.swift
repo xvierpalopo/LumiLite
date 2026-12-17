@@ -59,6 +59,11 @@ struct CampusExamsPage: View {
                 }
             }
         }
+        // Lumi `fresh`: seeing the page clears the dot; a sync that lands while it is open counts as seen.
+        .onAppear { hub.markExamsSeen() }
+        .onChange(of: hub.isExamsFresh) { _, fresh in
+            if fresh { hub.markExamsSeen() }
+        }
     }
 
     private func statusBar(period: ExamPeriod?, seats: [SibangkuExamSeat], now: Date) -> some View {
@@ -81,7 +86,7 @@ struct CampusExamsPage: View {
                 .lineLimit(1)
             }
             Spacer(minLength: 4)
-            if hub.sibangkuState == .loading {
+            if hub.sibangkuState == .loading || viewModel.unifiedSSOSyncService.isSyncing {
                 HStack(spacing: 4) {
                     ProgressView().controlSize(.mini)
                     Text(isID ? "Membuka SIBANGKU…" : "Opening SIBANGKU…").font(.system(size: 9.5)).foregroundStyle(palette.text2)
@@ -91,7 +96,7 @@ struct CampusExamsPage: View {
                                  systemImage: "arrow.clockwise",
                                  prominent: hub.sibangku == nil || hub.sibangkuState == .needsSignIn,
                                  palette: palette) {
-                    Task { await hub.refreshSibangku() }
+                    viewModel.triggerUnifiedCampusSSOSync()
                 }
             }
         }
@@ -209,9 +214,9 @@ struct CampusExamsPage: View {
                                  systemImage: isOpen ? "chevron.up" : "list.bullet", palette: palette) {
                     if isOpen { expanded.remove(seat.id) } else { expanded.insert(seat.id) }
                 }
-                if let map = seat.seatMapURL {
+                if let map = seat.seatMapURL, CampusSafeURL.isAllowed(map) {
                     CampusChipButton(label: isID ? "Peta bangku" : "Seat map", systemImage: "map", palette: palette) {
-                        NSWorkspace.shared.open(map)
+                        openSafeCampusURL(map)
                     }
                     .help(isID ? "Buka peta bangku di SIBANGKU" : "Open the seat map on SIBANGKU")
                 }

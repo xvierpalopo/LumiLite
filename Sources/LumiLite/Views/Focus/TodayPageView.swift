@@ -187,7 +187,7 @@ public struct TodayTabView: View {
                 Text(isID ? "Timer berjalan" : "Timer running")
                     .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(palette.foreground)
-                Text("· " + (isID ? "sisa \(parts.remaining)" : "\(parts.remaining) left"))
+                Text("· \(parts.remaining)")
                     .font(.system(size: 11))
                     .monospacedDigit()
                     .foregroundStyle(palette.text2)

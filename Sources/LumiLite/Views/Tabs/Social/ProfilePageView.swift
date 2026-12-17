@@ -51,7 +51,10 @@ struct ProfilePageView: View {
         }
         .onAppear(perform: load)
         .onChange(of: profile?.id) { _, _ in load() }
-        .onDisappear { checker?.cancel() }
+        .onDisappear {
+            checker?.cancel()
+            passphrase = ""
+        }
         .confirmationDialog(isID ? "Ganti username?" : "Change your username?", isPresented: $confirmUsername) {
             Button(isID ? "Ya, ganti" : "Yes, change it") { saveIdentity(force: true) }
             Button((isID ? "Tetap @" : "Keep @") + (profile?.username ?? ""), role: .cancel) {}
@@ -385,6 +388,9 @@ struct ProfilePageView: View {
             Text(isID ? "Token login dan kunci chat terenkripsi disimpan di Keychain. Riwayat belajar lokal tetap ada saat keluar."
                       : "Sign-in tokens and the encrypted-chat key are kept in the Keychain. Local study history stays when you sign out.")
                 .font(.system(size: 10)).foregroundStyle(palette.text2).fixedSize(horizontal: false, vertical: true)
+            Text(isID ? "Data Campus tetap di Mac ini dan tidak dihapus oleh Putuskan semuanya: cache kursi ujian SIBANGKU, nama & pilihan mata kuliah, serta Inbox/Nilai/Forum. Nama & pilihan direset lewat Campus › Kelas › Mulai ulang; cache lain diperbarui saat sinkron berikutnya."
+                      : "Campus data stays on this Mac and isn't removed by Disconnect everything: the SIBANGKU exam-seat cache, course names & picks, and Inbox/Grades/Forum. Reset names & picks from Campus › Classes › Start over; the other caches refresh on the next sync.")
+                .font(.system(size: 10)).foregroundStyle(palette.text3).fixedSize(horizontal: false, vertical: true)
             HStack {
                 PeopleButton(palette: palette, title: isID ? "Keluar" : "Sign out", icon: "rectangle.portrait.and.arrow.right", kind: .danger) {
                     Task { await people.signOut() }

@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 @preconcurrency import WebKit
 
 // MARK: - Ephemeral WebView Sync Types
@@ -178,6 +179,11 @@ public protocol EphemeralWebSyncRunning: AnyObject {
     var isActive: Bool { get }
     func run(request: EphemeralWebSyncRequest) async throws -> EphemeralWebSyncResult
     func cancel()
+    func bringToFront()
+}
+
+extension EphemeralWebSyncRunning {
+    public func bringToFront() {}
 }
 
 public struct EphemeralWebSyncStep: Equatable, Sendable {
@@ -321,8 +327,18 @@ private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
 /// handlers/scripts, clears ephemeral website data, closes its window, and nils all references
 /// so idle RAM and battery usage return to zero.
 @MainActor
-public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, EphemeralWebSequenceRunning, WKNavigationDelegate, NSWindowDelegate {
+public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, EphemeralWebSequenceRunning, WKNavigationDelegate, WKUIDelegate, NSWindowDelegate {
+    /// Process-wide single-flight: at most one ephemeral sync session (and one SSO window)
+    /// may exist at a time, whichever provider or engine instance asked for it.
+    /// Live sessions across all engines. Lock-backed so `deinit` can release a slot too.
+    nonisolated private static let activeSessionCount = OSAllocatedUnfairLock(initialState: 0)
+    nonisolated public static var isAnySessionActive: Bool { activeSessionCount.withLock { $0 > 0 } }
+    nonisolated private let holdsGate = OSAllocatedUnfairLock(initialState: false)
+
+    nonisolated static let log = Logger(subsystem: "com.lumilite", category: "CampusSSO")
+
     private let presentsWindow: Bool
+    private var sequenceDeadlineTask: Task<Void, Never>?
 
     private var webView: WKWebView?
     private var contentController: WKUserContentController?
@@ -345,6 +361,8 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
     private var lastHTTPStatusCode: Int?
     private var lastNavigationURL: URL?
     private var isFinishing = false
+    private var stepGeneration: UInt64 = 0
+    private var isCollectingForCurrentStep = false
 
     public private(set) var registeredHandlerCount: Int = 0
     public private(set) var teardownCount: Int = 0
@@ -359,6 +377,16 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
     public init(presentsWindow: Bool = true) {
         self.presentsWindow = presentsWindow
         super.init()
+    }
+
+    deinit {
+        releaseGate()
+    }
+
+    nonisolated private func releaseGate() {
+        if holdsGate.withLock({ held in defer { held = false }; return held }) {
+            Self.activeSessionCount.withLock { $0 -= 1 }
+        }
     }
 
     // MARK: - Reusable Read-Only JS Injection Builders
@@ -562,7 +590,8 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
     // MARK: - EphemeralWebSyncRunning
 
     public func run(request: EphemeralWebSyncRequest) async throws -> EphemeralWebSyncResult {
-        guard !isActive else {
+        guard !isActive, !Self.isAnySessionActive else {
+            Self.log.info("single-flight: ignored second run '\(request.title, privacy: .public)'")
             throw EphemeralWebSyncError.alreadyRunning
         }
 
@@ -579,7 +608,8 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
     }
 
     public func runSequence(_ sequence: EphemeralWebSequenceRequest) async throws -> EphemeralWebSequenceResult {
-        guard !isActive else {
+        guard !isActive, !Self.isAnySessionActive else {
+            Self.log.info("single-flight: ignored second sequence '\(sequence.windowTitle, privacy: .public)'")
             throw EphemeralWebSyncError.alreadyRunning
         }
         guard let firstStep = sequence.steps.first else {
@@ -613,6 +643,7 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
                     )
                 }
                 self.startSession(request: firstRequest)
+                self.armSequenceDeadline(seconds: sequence.totalTimeout)
             }
         } onCancel: {
             Task { @MainActor [weak self] in
@@ -622,7 +653,105 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
     }
 
     public func cancel() {
+        guard isActive else { return }
         finish(with: .failure(EphemeralWebSyncError.cancelled))
+    }
+
+    /// Surfaces the active SSO login window above other apps (essential for `LSUIElement` apps).
+    public func bringToFront() {
+        guard let win = window else { return }
+        if win.isMiniaturized {
+            win.deminiaturize(nil)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        win.makeKeyAndOrderFront(nil)
+        win.orderFrontRegardless()
+    }
+
+    /// Computes the effective hard-cap deadline for a sequence, honoring per-campus timeouts.
+    nonisolated public static func effectiveSequenceDeadline(seconds: TimeInterval) -> TimeInterval {
+        max(seconds, 1)
+    }
+
+    /// Hard cap for a whole sequence (login + every step). Step timeouts are idle timeouts
+    /// that restart on each main-frame navigation, so a user typing a password is never cut off.
+    private func armSequenceDeadline(seconds: TimeInterval) {
+        sequenceDeadlineTask?.cancel()
+        let cap = Self.effectiveSequenceDeadline(seconds: seconds)
+        sequenceDeadlineTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(cap * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.isActive, self.activeSequence != nil else { return }
+            Self.log.error("sequence: hard cap reached")
+            self.finishSequence(with: .success(EphemeralWebSequenceResult(stepOutcomes: self.sequenceOutcomes)))
+        }
+    }
+
+    /// (Re)starts the idle timeout for the current step.
+    private func armStepTimeout(seconds: TimeInterval) {
+        timeoutTask?.cancel()
+        let timeoutSeconds = max(seconds, 1)
+        timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.isActive else { return }
+            Self.log.error("timeout: step '\(self.currentStepID, privacy: .public)' at \(Self.safeLocation(self.webView?.url ?? self.lastNavigationURL), privacy: .public)")
+            if self.activeSequence != nil && self.currentStepIndex > 0 {
+                let diagnostic = Self.formatSafeDiagnostic(
+                    stage: "timeout",
+                    httpStatus: self.lastHTTPStatusCode,
+                    url: self.webView?.url ?? self.lastNavigationURL,
+                    reason: EphemeralWebSyncError.timeout.localizedDescription
+                )
+                self.advanceSequence(with: nil, errorMessage: diagnostic)
+            } else {
+                self.finish(with: .failure(EphemeralWebSyncError.timeout))
+            }
+        }
+    }
+
+    private var currentStepID: String {
+        if let sequence = activeSequence, currentStepIndex < sequence.steps.count {
+            return sequence.steps[currentStepIndex].id
+        }
+        return activeRequest?.title ?? "-"
+    }
+
+    /// `host/path` only: never the query (CAS `ticket`, tokens) or fragment.
+    nonisolated public static func safeLocation(_ url: URL?) -> String {
+        guard let url else { return "-" }
+        return "\(url.host ?? "")\(url.path)"
+    }
+
+    nonisolated public static func isCASTicketCallback(_ url: URL?) -> Bool {
+        guard let query = url?.query?.lowercased() else { return false }
+        return query.hasPrefix("ticket=") || query.contains("&ticket=")
+    }
+
+    /// Hosts and step bookkeeping, for single-flight tests.
+    internal var currentStepIndexForTesting: Int { currentStepIndex }
+    internal var stepGenerationForTesting: UInt64 { stepGeneration }
+    internal func advanceSequenceForTesting(result: EphemeralWebSyncResult?) {
+        advanceSequence(with: result)
+    }
+    internal func triggerCollectAndFinishForTesting() {
+        collectAndFinish()
+    }
+    internal func startSequenceForTesting(_ sequence: EphemeralWebSequenceRequest) {
+        activeSequence = sequence
+        currentStepIndex = 0
+        sequenceOutcomes = []
+        guard let first = sequence.steps.first else { return }
+        var req = first.toSyncRequest()
+        req = EphemeralWebSyncRequest(
+            title: sequence.windowTitle, startURL: req.startURL,
+            allowedHosts: req.allowedHosts.union(sequence.allowedHosts),
+            userScripts: req.userScripts, timeout: req.timeout
+        )
+        startSession(request: req)
+    }
+    internal var dataStoreIdentityForTesting: ObjectIdentifier? { dataStore.map(ObjectIdentifier.init) }
+    internal var webViewIdentityForTesting: ObjectIdentifier? { webView.map(ObjectIdentifier.init) }
+    internal func simulateWindowCloseForTesting() {
+        windowWillClose(Notification(name: NSWindow.willCloseNotification))
     }
 
     // MARK: - Session Lifecycle
@@ -644,6 +773,8 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
         self.lastNavigationURL = request.startURL
         self.notFoundRedirectCount = 0
         self.isFinishing = false
+        self.stepGeneration &+= 1
+        self.isCollectingForCurrentStep = false
 
         let store = WKWebsiteDataStore.nonPersistent()
         let controller = WKUserContentController()
@@ -668,6 +799,7 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
 
         let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 920, height: 680), configuration: config)
         wv.navigationDelegate = self
+        wv.uiDelegate = self
         // Use a standard Safari-compatible User-Agent so Microsoft Entra / SSO pages accept login cleanly.
         wv.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15"
 
@@ -675,6 +807,10 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
         self.contentController = controller
         self.messageProxy = proxy
         self.webView = wv
+        if holdsGate.withLock({ held in defer { held = true }; return !held }) {
+            Self.activeSessionCount.withLock { $0 += 1 }
+        }
+        Self.log.info("session: start '\(request.title, privacy: .public)' at \(Self.safeLocation(request.startURL), privacy: .public)")
 
         if presentsWindow {
             let panel = NSWindow(
@@ -693,21 +829,27 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
             self.window = panel
         }
 
-        let timeoutSeconds = max(request.timeout, 1)
-        timeoutTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-            guard !Task.isCancelled, let self, self.isActive else { return }
-            self.finish(with: .failure(EphemeralWebSyncError.timeout))
-        }
+        armStepTimeout(seconds: request.timeout)
 
         wv.load(URLRequest(url: request.startURL))
     }
 
     /// Immediately destroys the `WKWebView`, removes it from superview, clears `WKUserContentController`,
     /// wipes ephemeral `WKWebsiteDataStore` data, closes the window, and nils all references.
+    /// Any active continuation is resumed with `.cancelled` so callers never leak or hang.
     public func teardown() {
+        let pendingContinuation = continuation
+        let pendingSequenceContinuation = sequenceContinuation
+        continuation = nil
+        sequenceContinuation = nil
+
         timeoutTask?.cancel()
         timeoutTask = nil
+        sequenceDeadlineTask?.cancel()
+        sequenceDeadlineTask = nil
+        stepGeneration &+= 1
+        isCollectingForCurrentStep = false
+        releaseGate()
 
         if let wv = webView {
             wv.stopLoading()
@@ -762,6 +904,14 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
         lastHTTPStatusCode = nil
         lastNavigationURL = nil
         teardownCount += 1
+        Self.log.info("session: torn down")
+
+        if let pendingContinuation {
+            pendingContinuation.resume(throwing: EphemeralWebSyncError.cancelled)
+        }
+        if let pendingSequenceContinuation {
+            pendingSequenceContinuation.resume(throwing: EphemeralWebSyncError.cancelled)
+        }
     }
 
     private func finish(with result: Result<EphemeralWebSyncResult, Error>) {
@@ -835,6 +985,8 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
         }
 
         currentStepIndex = nextIndex
+        stepGeneration &+= 1
+        isCollectingForCurrentStep = false
         let nextStep = sequence.steps[nextIndex]
         interceptedPayloads = [:]
         capturedLocalStorageValue = nil
@@ -875,19 +1027,8 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
             }
         }
 
-        timeoutTask?.cancel()
-        let timeoutSeconds = max(nextStep.timeout, 1)
-        timeoutTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
-            guard !Task.isCancelled, let self, self.isActive else { return }
-            let diagnostic = Self.formatSafeDiagnostic(
-                stage: "timeout",
-                httpStatus: self.lastHTTPStatusCode,
-                url: self.webView?.url ?? self.lastNavigationURL,
-                reason: EphemeralWebSyncError.timeout.localizedDescription
-            )
-            self.advanceSequence(with: nil, errorMessage: diagnostic)
-        }
+        armStepTimeout(seconds: nextStep.timeout)
+        Self.log.info("step: '\(currentStep.id, privacy: .public)' -> '\(nextStep.id, privacy: .public)' (\(errorMessage == nil ? "done" : "failed", privacy: .public)) same WKWebView + data store")
 
         webView?.load(URLRequest(url: nextStep.startURL))
     }
@@ -961,18 +1102,21 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
     }
 
     private func collectAndFinish() {
-        guard let request = activeRequest, !isFinishing else { return }
+        guard let request = activeRequest, !isFinishing, !isCollectingForCurrentStep else { return }
+        isCollectingForCurrentStep = true
+        let expectedGeneration = stepGeneration
         let finalURL = webView?.url
         let payloads = interceptedPayloads
         let localStorageVal = capturedLocalStorageValue
         let htmlVal = capturedHTML
 
         Task { @MainActor [weak self] in
-            guard let self, !self.isFinishing else { return }
+            guard let self, !self.isFinishing, self.stepGeneration == expectedGeneration else { return }
             var capturedCookies: [CapturedCookie] = []
 
             if let store = self.dataStore {
                 let allCookies = await store.httpCookieStore.allCookies()
+                guard !self.isFinishing, self.stepGeneration == expectedGeneration else { return }
                 let targetHost = request.cookiesTargetURL?.host?.lowercased()
                 capturedCookies = allCookies.compactMap { cookie in
                     if let targetHost {
@@ -991,8 +1135,10 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
             var resolvedHTML = htmlVal
             if resolvedHTML == nil, request.capturePageHTMLOnCompletion, let wv = self.webView {
                 resolvedHTML = try? await wv.evaluateJavaScript("document.documentElement.outerHTML") as? String
+                guard !self.isFinishing, self.stepGeneration == expectedGeneration else { return }
             }
 
+            guard !self.isFinishing, self.stepGeneration == expectedGeneration else { return }
             let result = EphemeralWebSyncResult(
                 finalURL: finalURL,
                 lastHTTPStatusCode: self.lastHTTPStatusCode,
@@ -1011,7 +1157,7 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
 
     // MARK: - WKNavigationDelegate
 
-    public static func resolveNavigationActionPolicy(
+    nonisolated public static func resolveNavigationActionPolicy(
         url: URL,
         allowedHosts: Set<String>,
         isMainFrame: Bool
@@ -1026,7 +1172,9 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
         let isAllowedHost = isHostAllowed(host, allowedDomains: allowedHosts)
 
         if scheme == "https" {
-            return isAllowedHost ? .allow : .cancel
+            // Subframes (CAPTCHA, embedded widgets) cannot move the top-level page, so they may
+            // load from any https host; the main frame stays on the campus allowlist.
+            return (isAllowedHost || !isMainFrame) ? .allow : .cancel
         }
 
         if scheme == "http", isMainFrame, !host.isEmpty, isAllowedHost {
@@ -1090,15 +1238,19 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
         let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
         if isMainFrame {
             lastNavigationURL = url
+            // Idle timeout: every main-frame hop (login POST, CAS redirect) restarts the clock.
+            armStepTimeout(seconds: request.timeout)
         }
 
-        switch Self.resolveNavigationActionPolicy(
+        let decision = Self.resolveNavigationActionPolicy(
             url: url,
             allowedHosts: request.allowedHosts,
             isMainFrame: isMainFrame
-        ) {
+        )
+        switch decision {
         case .allow:
             if navigationAction.targetFrame == nil {
+                // target="_blank" / window.open: keep it in this one WKWebView (same cookies).
                 decisionHandler(.cancel)
                 webView.load(navigationAction.request)
             } else {
@@ -1106,9 +1258,14 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
             }
         case .upgradeToHTTPS(let upgradedURL):
             decisionHandler(.cancel)
-            webView.load(URLRequest(url: upgradedURL))
+            // Keep method/body (a CAS login POST must not turn into a bare GET).
+            var upgraded = navigationAction.request
+            upgraded.url = upgradedURL
+            webView.load(upgraded)
+            Self.log.info("nav: upgraded http->https \(Self.safeLocation(upgradedURL), privacy: .public)")
         case .cancel:
             decisionHandler(.cancel)
+            Self.log.error("nav: blocked \(isMainFrame ? "main" : "sub", privacy: .public) frame \(Self.safeLocation(url), privacy: .public) (not in allowlist) step '\(self.currentStepID, privacy: .public)'")
         }
     }
 
@@ -1124,6 +1281,7 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
             if let responseURL = navigationResponse.response.url {
                 lastNavigationURL = responseURL
             }
+            Self.log.debug("resp: \(self.lastHTTPStatusCode ?? 0, privacy: .public) \(Self.safeLocation(navigationResponse.response.url), privacy: .public)")
         }
         decisionHandler(.allow)
     }
@@ -1146,6 +1304,9 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard let request = activeRequest, !isFinishing else { return }
         guard let currentHost = webView.url?.host?.lowercased() else { return }
+        Self.log.info("finish: step '\(self.currentStepID, privacy: .public)' \(Self.safeLocation(webView.url), privacy: .public)")
+        // Still on the CAS `?ticket=ST-…` hop: the portal has not swapped it for its session cookie yet.
+        guard !Self.isCASTicketCallback(webView.url) else { return }
 
         let onCompletionHost = request.completionHostSuffixes.isEmpty || request.completionHostSuffixes.contains { suffix in
             let s = suffix.lowercased()
@@ -1179,6 +1340,7 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
 
     private func continueDidFinish(webView: WKWebView, request: EphemeralWebSyncRequest) {
         guard !isFinishing else { return }
+        let expectedGeneration = stepGeneration
         if let sequence = activeSequence,
            currentStepIndex < sequence.steps.count,
            let postLoadJS = sequence.steps[currentStepIndex].postLoadJavaScript,
@@ -1195,7 +1357,8 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
             let escapedKey = storageKey.replacingOccurrences(of: "'", with: "\\'")
             webView.evaluateJavaScript("window.localStorage.getItem('\(escapedKey)')") { [weak self] value, _ in
                 Task { @MainActor [weak self] in
-                    guard let self, let str = value as? String, !str.isEmpty else { return }
+                    guard let self, !self.isFinishing, self.stepGeneration == expectedGeneration,
+                          let str = value as? String, !str.isEmpty else { return }
                     self.capturedLocalStorageValue = str
                     self.evaluateCompletionIfReady()
                 }
@@ -1209,10 +1372,11 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
 
             webView.evaluateJavaScript("Boolean(document.querySelector('a[href*=\"/logout\"]'))") { [weak self] hasLogout, _ in
                 Task { @MainActor [weak self] in
-                    guard let self, !self.isFinishing else { return }
+                    guard let self, !self.isFinishing, self.stepGeneration == expectedGeneration else { return }
                     guard (hasLogout as? Bool) == true else { return }
                     guard let store = self.dataStore else { return }
                     let allCookies = await store.httpCookieStore.allCookies()
+                    guard !self.isFinishing, self.stepGeneration == expectedGeneration else { return }
                     let hasAll = request.cookieNamesToCapture.allSatisfy { name in
                         allCookies.contains { $0.name == name && !$0.value.isEmpty }
                     }
@@ -1256,8 +1420,51 @@ public final class EphemeralWebSyncEngine: NSObject, EphemeralWebSyncRunning, Ep
     // MARK: - NSWindowDelegate
 
     public func windowWillClose(_ notification: Notification) {
-        if !isFinishing {
+        guard !isFinishing, isActive else { return }
+        Self.log.info("session: window closed by user, cancelling")
+        if activeSequence != nil {
+            finishSequence(with: .failure(EphemeralWebSyncError.cancelled))
+        } else {
             finish(with: .failure(EphemeralWebSyncError.cancelled))
         }
+    }
+
+    // MARK: - WKUIDelegate
+
+    /// Resolves whether a popup (`window.open` / `target="_blank"`) should be loaded into the main frame.
+    /// Never loads `about:` URLs (such as `about:blank`) into the main frame, which would wipe the active SSO session.
+    nonisolated public static func resolvePopupNavigationPolicy(
+        url: URL,
+        allowedHosts: Set<String>
+    ) -> EphemeralNavigationActionDecision {
+        let scheme = (url.scheme ?? "").lowercased()
+        guard scheme == "https" || scheme == "http" else {
+            return .cancel
+        }
+        return resolveNavigationActionPolicy(url: url, allowedHosts: allowedHosts, isMainFrame: true)
+    }
+
+    /// `window.open` / `target="_blank"`: load in the same WKWebView instead of a second one.
+    public func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if navigationAction.targetFrame == nil || navigationAction.targetFrame?.isMainFrame == false,
+           let url = navigationAction.request.url,
+           let request = activeRequest {
+            switch Self.resolvePopupNavigationPolicy(url: url, allowedHosts: request.allowedHosts) {
+            case .allow:
+                webView.load(navigationAction.request)
+            case .upgradeToHTTPS(let upgradedURL):
+                var upgraded = navigationAction.request
+                upgraded.url = upgradedURL
+                webView.load(upgraded)
+            case .cancel:
+                break
+            }
+        }
+        return nil
     }
 }

@@ -594,13 +594,20 @@ public final class EdunexITBProvider: LMSProvider {
     private let credentialStore: any ScheduleCredentialStore
     private let cache: ITBLMSOfflineCache
 
+    private let credentialRestore: CampusCredentialRestore
+    /// Background Keychain read started by `init` (`.background` only); tests await it.
+    public private(set) var credentialRestoreTask: Task<Void, Never>?
+    public func waitForCredentialRestore() async { await credentialRestoreTask?.value }
+
     public init(
         campus: CampusProfile = CampusIDResolver.itbCampusProfileFallback,
         syncEngine: (any EphemeralWebSyncRunning)? = nil,
         credentialStore: any ScheduleCredentialStore = KeychainScheduleCredentialStore(),
         cache: ITBLMSOfflineCache = ITBLMSOfflineCache(),
-        transport: any URLDataTransport = URLSession.shared
+        transport: any URLDataTransport = URLSession.shared,
+        credentialRestore: CampusCredentialRestore = .immediate
     ) {
+        self.credentialRestore = credentialRestore
         self.campus = campus
         self.client = EdunexRESTClient(campus: campus, transport: transport)
         self.syncEngine = syncEngine ?? EphemeralWebSyncEngine()
@@ -626,8 +633,11 @@ public final class EdunexITBProvider: LMSProvider {
                 "sso-edunex.itb.ac.id",
                 "edunex.itb.ac.id",
                 "login.microsoftonline.com",
+                "login.microsoft.com",
                 "login.live.com",
-                "sso.itb.ac.id"
+                "account.live.com",
+                "sso.itb.ac.id",
+                "sts.itb.ac.id"
             ],
             userScripts: [
                 EphemeralUserScript(source: storageScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
@@ -695,7 +705,10 @@ public final class EdunexITBProvider: LMSProvider {
     }
 
     public func fetchDeadlines() async throws -> [AcademicDeadline] {
-        guard let data = try? credentialStore.load(service: Self.keychainService, account: Self.keychainAccount),
+        let store = credentialStore
+        let service = Self.keychainService
+        let account = Self.keychainAccount
+        guard let data = await CampusKeychainRead.offMain({ try? store.load(service: service, account: account) }),
               let stored = try? JSONDecoder().decode(EdunexStoredCredentials.self, from: data) else {
             connectionState = .disconnected
             return []
@@ -763,13 +776,25 @@ public final class EdunexITBProvider: LMSProvider {
             lastSyncedAt = cached.syncedAt
             accountFullName = cached.fullName
         }
-        if let data = try? credentialStore.load(service: Self.keychainService, account: Self.keychainAccount),
-           let stored = try? JSONDecoder().decode(EdunexStoredCredentials.self, from: data),
-           !stored.accessToken.isEmpty {
-            accountFullName = stored.fullName
-            connectionState = .connected(accountLabel: stored.accountLabel)
-        } else {
-            connectionState = .disconnected
+        connectionState = .disconnected
+
+        let store = credentialStore
+        let service = Self.keychainService
+        let account = Self.keychainAccount
+        let read: @Sendable () -> Data? = { try? store.load(service: service, account: account) }
+        let apply: (Data?) -> Void = { [weak self] data in
+            guard let self, let data,
+                  let stored = try? JSONDecoder().decode(EdunexStoredCredentials.self, from: data),
+                  !stored.accessToken.isEmpty else { return }
+            self.accountFullName = stored.fullName
+            self.connectionState = .connected(accountLabel: stored.accountLabel)
+        }
+        guard credentialRestore == .background else { return apply(read()) }
+        let initial = connectionState
+        credentialRestoreTask = Task { [weak self] in
+            let data = await CampusKeychainRead.offMain(read)
+            guard let self, self.connectionState == initial else { return }
+            apply(data)
         }
     }
 }

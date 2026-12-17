@@ -646,9 +646,13 @@ public struct SeeLumiSocialClient: Sendable {
         let response: URLResponse
         do {
             (data, response) = try await transport.data(for: req)
-        } catch let urlErr as URLError {
-            throw SocialError.offline("Offline: \(urlErr.localizedDescription)")
         } catch {
+            if SocialError.isCancellation(error) {
+                throw CancellationError()
+            }
+            if let urlErr = error as? URLError {
+                throw SocialError.offline("Offline: \(urlErr.localizedDescription)")
+            }
             throw SocialError.offline("Network unavailable.")
         }
 

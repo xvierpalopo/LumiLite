@@ -127,7 +127,7 @@ struct CampusInboxPage: View {
                             ForEach(gradeNotices) { notice in
                                 Button {
                                     hub.customization.markGradesSeen([notice.id])
-                                    if let url = notice.grade.url { NSWorkspace.shared.open(url) }
+                                    openSafeCampusURL(notice.grade.url)
                                 } label: {
                                     HStack(spacing: 7) {
                                         Circle().fill(palette.legibleAccent).frame(width: 6, height: 6)
@@ -152,7 +152,7 @@ struct CampusInboxPage: View {
                             ForEach(fresh.prefix(6)) { item in
                                 Button {
                                     hub.customization.markInboxRead([item.id])
-                                    if let url = item.url { NSWorkspace.shared.open(url) }
+                                    openSafeCampusURL(item.url)
                                 } label: {
                                     HStack(spacing: 7) {
                                         Circle().fill(palette.infoColor).frame(width: 6, height: 6)
@@ -222,17 +222,12 @@ struct CampusInboxPage: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.leading, 13)
                 }
-                HStack(spacing: 5) {
-                    Spacer().frame(width: 8)
-                    if hub.isUnread(item) {
-                        CampusChipButton(label: isID ? "Tandai dibaca" : "Mark as read", systemImage: "checkmark", palette: palette) {
-                            hub.customization.markInboxRead([item.id])
-                        }
-                    }
-                    if let url = item.url {
+                if let url = item.url, CampusSafeURL.isAllowed(url) {
+                    HStack(spacing: 5) {
+                        Spacer().frame(width: 8)
                         CampusChipButton(label: isID ? "Buka di browser" : "Open in browser", systemImage: "safari", palette: palette) {
                             hub.customization.markInboxRead([item.id])
-                            NSWorkspace.shared.open(url)
+                            openSafeCampusURL(url)
                         }
                     }
                 }
@@ -354,9 +349,10 @@ struct CampusGradesPage: View {
                     .padding(.leading, 14)
                     .padding(.vertical, 2)
                 }
-                if let url = URL(string: group.source.baseURL.absoluteString + "/grade/report/user/index.php?id=\(group.course.id)") {
+                if let url = URL(string: group.source.baseURL.absoluteString + "/grade/report/user/index.php?id=\(group.course.id)"),
+                   CampusSafeURL.isAllowed(url) {
                     CampusChipButton(label: isID ? "Buka laporan nilai" : "Open grade report", systemImage: "arrow.up.right", palette: palette) {
-                        NSWorkspace.shared.open(url)
+                        openSafeCampusURL(url)
                     }
                     .padding(.leading, 14)
                 }
@@ -480,9 +476,9 @@ struct CampusForumPage: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.leading, 17)
                 }
-                if let url = post.url {
+                if let url = post.url, CampusSafeURL.isAllowed(url) {
                     CampusChipButton(label: isID ? "Buka di \(post.source.displayName)" : "Open in \(post.source.displayName)", systemImage: "arrow.up.right", palette: palette) {
-                        NSWorkspace.shared.open(url)
+                        openSafeCampusURL(url)
                     }
                     .padding(.leading, 17)
                 }

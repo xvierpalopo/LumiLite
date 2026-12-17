@@ -18,7 +18,9 @@ public struct WeatherTabView: View {
     @State private var dragStartScrollX: CGFloat? = nil
     @State private var isHoveringHourlyChart: Bool = false
     @State private var hasInitializedHourlyScroll: Bool = false
+    #if DEBUG
     @State private var lastPreviewedAlert: ProactiveWeatherAlert? = nil
+    #endif
 
     private static let slotWidth: CGFloat = 50
     private static let splineHeight: CGFloat = 68
@@ -80,7 +82,9 @@ public struct WeatherTabView: View {
                             weatherAlertsRow(isOn: binding)
                         }
 
+                        #if DEBUG
                         proactiveAlertPreviewSection()
+                        #endif
                     }
                     .padding(.bottom, 16)
                 }
@@ -745,7 +749,7 @@ public struct WeatherTabView: View {
                 detailTile(
                     icon: "sun.max.fill",
                     tint: ThemePalette.warn,
-                    label: "UV Index",
+                    label: isID ? "Indeks UV" : "UV Index",
                     value: "\(Int(uvVal.rounded())) · \(uvCategoryLabel(uvVal))"
                 )
             }
@@ -845,6 +849,7 @@ public struct WeatherTabView: View {
         )
     }
 
+    #if DEBUG
     private func proactiveAlertPreviewSection() -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
@@ -941,6 +946,7 @@ public struct WeatherTabView: View {
             lastPreviewedAlert = sample
         }
     }
+    #endif
 
     // MARK: - Spline Drawing
 

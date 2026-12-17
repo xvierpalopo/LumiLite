@@ -19,8 +19,16 @@ public final class WeatherMonitor {
     private let bmkgClient: BMKGClient
     private let openMeteoClient: OpenMeteoClient
     private var refreshTimer: Timer?
+    private var initialRefreshTask: Task<Void, Never>?
     private var isStarted = false
     private var deliveredProactiveAlertKeys: Set<String> = []
+    private var pendingAlertQueue: [ProactiveWeatherAlert] = []
+    private var alertDrainTask: Task<Void, Never>?
+    /// Spacing between queued proactive alerts so simultaneous alerts do not overwrite each other.
+    public var alertQueueSpacingNanoseconds: UInt64 = 3_600_000_000
+
+    public var isMonitoring: Bool { isStarted }
+    public var queuedAlertCount: Int { pendingAlertQueue.count }
 
     private let refreshInterval: TimeInterval = 30 * 60 // 30 minutes power-saving interval
     private let cacheWindow: TimeInterval = 20 * 60 // 20 minutes weather cache
@@ -39,10 +47,13 @@ public final class WeatherMonitor {
         guard !isStarted else { return }
         isStarted = true
 
-        Task { [weak self] in
-            await self?.refresh(force: true)
+        initialRefreshTask?.cancel()
+        let forceInitial = (snapshot == nil)
+        initialRefreshTask = Task { @MainActor [weak self] in
+            await self?.refresh(force: forceInitial)
         }
 
+        refreshTimer?.invalidate()
         let timer = Timer(timeInterval: refreshInterval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 await self?.refresh(force: false)
@@ -56,8 +67,12 @@ public final class WeatherMonitor {
     public func stop() {
         guard isStarted else { return }
         isStarted = false
+        initialRefreshTask?.cancel()
+        initialRefreshTask = nil
         refreshTimer?.invalidate()
         refreshTimer = nil
+        alertDrainTask?.cancel()
+        alertDrainTask = nil
     }
 
     public func refresh(force: Bool = false) async {
@@ -83,7 +98,9 @@ public final class WeatherMonitor {
         }
 
         guard let om = openMeteoResult else {
-            errorMessage = "Unable to fetch forecast right now."
+            errorMessage = alertLanguage == .id
+                ? "Tidak dapat memuat prakiraan cuaca saat ini."
+                : "Unable to fetch forecast right now."
             return
         }
 
@@ -94,7 +111,9 @@ public final class WeatherMonitor {
             windows: windows,
             now: Date(),
             upcomingClassName: nextClass?.name,
-            upcomingClassStart: nextClass?.start
+            upcomingClassStart: nextClass?.start,
+            language: alertLanguage,
+            utcOffsetSeconds: om.utcOffsetSeconds
         )
 
         var sources = ["Open-Meteo (\(om.modelCount) models)"]
@@ -148,11 +167,41 @@ public final class WeatherMonitor {
             deliveredProactiveAlertKeys.insert(alert.dedupKey)
         }
         activeProactiveAlerts = triggered
-        latestProactiveAlert = triggered.first
-        for alert in triggered {
-            onProactiveWeatherAlert?(alert)
-        }
+        enqueueProactiveAlerts(triggered)
         return triggered
+    }
+
+    private func enqueueProactiveAlerts(_ alerts: [ProactiveWeatherAlert]) {
+        guard !alerts.isEmpty else { return }
+        let wasIdle = pendingAlertQueue.isEmpty && alertDrainTask == nil
+        pendingAlertQueue.append(contentsOf: alerts)
+        guard wasIdle else { return }
+
+        // Deliver the first alert immediately, then drain remaining alerts sequentially so banners never overwrite each other.
+        let first = pendingAlertQueue.removeFirst()
+        latestProactiveAlert = first
+        onProactiveWeatherAlert?(first)
+
+        if !pendingAlertQueue.isEmpty {
+            scheduleAlertQueueDrain()
+        }
+    }
+
+    private func scheduleAlertQueueDrain() {
+        alertDrainTask?.cancel()
+        let spacing = alertQueueSpacingNanoseconds
+        alertDrainTask = Task { @MainActor [weak self] in
+            while let self, !Task.isCancelled, !self.pendingAlertQueue.isEmpty {
+                if spacing > 0 {
+                    try? await Task.sleep(nanoseconds: spacing)
+                }
+                guard !Task.isCancelled, !self.pendingAlertQueue.isEmpty else { break }
+                let next = self.pendingAlertQueue.removeFirst()
+                self.latestProactiveAlert = next
+                self.onProactiveWeatherAlert?(next)
+            }
+            self?.alertDrainTask = nil
+        }
     }
 
     @discardableResult
@@ -176,5 +225,8 @@ public final class WeatherMonitor {
         deliveredProactiveAlertKeys.removeAll()
         activeProactiveAlerts = []
         latestProactiveAlert = nil
+        pendingAlertQueue.removeAll()
+        alertDrainTask?.cancel()
+        alertDrainTask = nil
     }
 }

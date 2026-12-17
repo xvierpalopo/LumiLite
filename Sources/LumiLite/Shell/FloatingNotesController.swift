@@ -18,6 +18,8 @@ final class FloatingNotesController: NSObject, NSWindowDelegate {
 
     private weak var viewModel: NotchViewModel?
     private var panels: [UUID: FloatingNotePanel] = [:]
+    private var pendingFrameSaves: [UUID: DispatchWorkItem] = [:]
+    private static let frameSaveDebounceInterval: TimeInterval = 0.25
 
     func attach(viewModel: NotchViewModel) {
         self.viewModel = viewModel
@@ -45,8 +47,11 @@ final class FloatingNotesController: NSObject, NSWindowDelegate {
         let wanted = Dictionary(floating, uniquingKeysWith: { a, _ in a })
 
         for (id, panel) in panels where wanted[id] == nil {
+            pendingFrameSaves[id]?.cancel()
+            pendingFrameSaves[id] = nil
             panels[id] = nil
             panel.delegate = nil
+            panel.contentView = nil
             panel.close()
         }
         for (id, keepOnTop) in wanted {
@@ -119,24 +124,49 @@ final class FloatingNotesController: NSObject, NSWindowDelegate {
     }
 
     nonisolated func windowDidMove(_ notification: Notification) {
-        MainActor.assumeIsolated { saveFrame(notification) }
+        MainActor.assumeIsolated { scheduleDebouncedFrameSave(notification) }
     }
 
     nonisolated func windowDidEndLiveResize(_ notification: Notification) {
-        MainActor.assumeIsolated { saveFrame(notification) }
+        MainActor.assumeIsolated {
+            guard let (id, window) = noteID(of: notification) else { return }
+            pendingFrameSaves[id]?.cancel()
+            pendingFrameSaves[id] = nil
+            persistFrame(for: id, window: window)
+        }
     }
 
     nonisolated func windowWillClose(_ notification: Notification) {
         MainActor.assumeIsolated {
-            guard let (id, _) = noteID(of: notification), panels[id] != nil else { return }
+            guard let (id, window) = noteID(of: notification) else { return }
+            if let pending = pendingFrameSaves.removeValue(forKey: id) {
+                pending.cancel()
+                persistFrame(for: id, window: window)
+            }
+            window.delegate = nil
+            window.contentView = nil
+            guard panels[id] != nil else { return }
             panels[id] = nil
             // Closing the window puts the note back in the notch.
             viewModel?.notesStore.setFloating(id: id, false)
         }
     }
 
-    private func saveFrame(_ notification: Notification) {
+    private func scheduleDebouncedFrameSave(_ notification: Notification) {
         guard let (id, window) = noteID(of: notification) else { return }
+        pendingFrameSaves[id]?.cancel()
+        let work = DispatchWorkItem { [weak self, weak window] in
+            Task { @MainActor [weak self, weak window] in
+                guard let self, let window else { return }
+                self.pendingFrameSaves[id] = nil
+                self.persistFrame(for: id, window: window)
+            }
+        }
+        pendingFrameSaves[id] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.frameSaveDebounceInterval, execute: work)
+    }
+
+    private func persistFrame(for id: UUID, window: NSWindow) {
         let f = window.frame
         viewModel?.notesStore.updateFloatingFrame(id: id, FloatingNoteFrame(x: f.origin.x, y: f.origin.y, width: f.width, height: f.height))
     }

@@ -222,6 +222,7 @@ public final class StopwatchEngine {
     public var onAutoStopped: (() -> Void)?
 
     private var autoStopTimer: Timer?
+    private var autoStopThreshold: TimeInterval = StopwatchEngine.autoStopSeconds
 
     public init() {}
 
@@ -264,6 +265,7 @@ public final class StopwatchEngine {
         baseSeconds = 0
         laps = []
         lastStoppedAt = nil
+        autoStopThreshold = Self.autoStopSeconds
     }
 
     /// Rows for `Lap {n}` with split durations (lap − previous lap), newest first.
@@ -274,16 +276,20 @@ public final class StopwatchEngine {
         }
     }
 
-    /// Exposed for tests: fires the auto-stop if 4 h of running time has passed.
+    /// Exposed for tests: fires the auto-stop once cumulative elapsed time reaches the 4 h threshold.
     public func checkAutoStop(now: Date = Date()) {
-        guard isRunning, let startedAt, now.timeIntervalSince(startedAt) >= Self.autoStopSeconds else { return }
-        stop(now: now)
+        guard isRunning, let startedAt, elapsed(at: now) >= autoStopThreshold else { return }
+        let remainingBeforeCap = max(0, autoStopThreshold - baseSeconds)
+        let cappedNow = min(now, startedAt.addingTimeInterval(remainingBeforeCap))
+        stop(now: cappedNow)
+        autoStopThreshold += Self.autoStopSeconds
         onAutoStopped?()
     }
 
     private func scheduleAutoStop(now: Date) {
         cancelAutoStop()
-        let t = Timer(timeInterval: Self.autoStopSeconds, repeats: false) { [weak self] _ in
+        let remaining = max(1, autoStopThreshold - baseSeconds)
+        let t = Timer(timeInterval: remaining, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in self?.checkAutoStop() }
         }
         t.tolerance = 5

@@ -45,16 +45,14 @@ public final class FocusExtras {
 
     /// "Start working on {title}" / "Start a focus session": a focus countdown with the task as goal.
     public func startFocus(on item: TodoItem, viewModel: NotchViewModel) {
-        viewModel.todoStore.startWorking(on: item.id)
-        let seconds = max(60, viewModel.pomodoroTimer.config.focusDuration)
-        viewModel.focusSession.mode = .timer
-        viewModel.focusSession.startCountdown(seconds: seconds, goal: item.title, todoId: item.id)
+        guard viewModel.focusSession.startWorking(
+            on: item, todos: viewModel.todoStore, focusSeconds: viewModel.pomodoroTimer.config.focusDuration
+        ) else { return }
         viewModel.selectPage(.timer)
     }
 
     public func isWorking(on item: TodoItem, viewModel: NotchViewModel) -> Bool {
-        let c = viewModel.focusSession.countdown
-        return c.isActive && c.todoId == item.id
+        viewModel.focusSession.isWorking(on: item.id)
     }
 }
 

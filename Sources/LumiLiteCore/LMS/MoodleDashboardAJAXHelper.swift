@@ -48,9 +48,9 @@ public enum MoodleDashboardAJAXSource: String, CaseIterable, Equatable, Sendable
         case .elokUGM:
             return ["elok.ugm.ac.id", "sso.ugm.ac.id"]
         case .sceleUI:
-            return ["scele.cs.ui.ac.id", "sso.ui.ac.id", "login.ui.ac.id", "accounts.ui.ac.id"]
+            return ["scele.cs.ui.ac.id", "sso.ui.ac.id", "login.ui.ac.id", "accounts.ui.ac.id", "cas.ui.ac.id", "academic.ui.ac.id"]
         case .emas3UI:
-            return ["emas3.ui.ac.id", "sso.ui.ac.id", "login.ui.ac.id", "accounts.ui.ac.id"]
+            return ["emas3.ui.ac.id", "sso.ui.ac.id", "login.ui.ac.id", "accounts.ui.ac.id", "cas.ui.ac.id", "academic.ui.ac.id"]
         }
     }
 }

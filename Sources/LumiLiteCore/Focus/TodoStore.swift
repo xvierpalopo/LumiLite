@@ -174,6 +174,8 @@ public final class TodoStore {
     }
     public private(set) var workingOnID: UUID?
     public private(set) var undoStack: [TodoUndoEntry] = []
+    /// Fired when a task is completed or deleted so an active countdown bound to that task can stop.
+    public var onTaskFinishedOrDeleted: ((UUID) -> Void)?
 
     public nonisolated static let ungroupedFilterID = UUID(uuidString: "00000000-0000-0000-0000-000000000000")!
 
@@ -319,9 +321,13 @@ public final class TodoStore {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
         recordUndo(items[idx].isDone ? .reopened : .completed, subject: items[idx].title)
         items[idx].isDone.toggle()
-        items[idx].completedAt = items[idx].isDone ? now : nil
-        if items[idx].isDone && workingOnID == id { setWorkingOn(nil) }
+        let becameDone = items[idx].isDone
+        items[idx].completedAt = becameDone ? now : nil
+        if becameDone && workingOnID == id { setWorkingOn(nil) }
         persistItems()
+        if becameDone {
+            onTaskFinishedOrDeleted?(id)
+        }
     }
 
     public func remove(id: UUID) {
@@ -330,6 +336,7 @@ public final class TodoStore {
         items.remove(at: idx)
         if workingOnID == id { setWorkingOn(nil) }
         persistItems()
+        onTaskFinishedOrDeleted?(id)
     }
 
     public func clearCompleted() {

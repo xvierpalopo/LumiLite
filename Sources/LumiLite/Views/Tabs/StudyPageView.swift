@@ -240,8 +240,9 @@ public struct StudyPageView: View {
     }
 
     private func face(for userId: String) -> some View {
-        let profile = social.friends.first { $0.peerProfile?.id == userId }?.peerProfile
-        let name = profile?.displayName ?? profile?.username ?? "?"
+        // Friends and group-only members (People 5D) both resolve through PeopleCoordinator.
+        let profile = viewModel.peopleCoordinator.profile(for: userId)
+        let name = profile?.effectiveDisplayName ?? "?"
         let hue = StudyDashboard.labelHue(userId)
         return Text(String(name.prefix(1)).uppercased())
             .font(.system(size: 11, weight: .bold))

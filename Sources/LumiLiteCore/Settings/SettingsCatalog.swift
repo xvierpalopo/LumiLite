@@ -60,27 +60,42 @@ public struct SettingsItem: Identifiable, Sendable, Equatable {
     public let title: String
     public let titleID: String
     public let detail: String
+    public let detailID: String
     public let keywords: String
     public let isLumiLiteExtra: Bool
 
-    public init(_ id: String, _ group: SettingsGroupID, _ title: String, id titleID: String, detail: String = "", keywords: String = "", extra: Bool = false) {
+    public init(
+        _ id: String,
+        _ group: SettingsGroupID,
+        _ title: String,
+        id titleID: String,
+        detail: String = "",
+        detailID: String = "",
+        keywords: String = "",
+        extra: Bool = false
+    ) {
         self.id = id
         self.group = group
         self.title = title
         self.titleID = titleID
         self.detail = detail
+        self.detailID = detailID
         self.keywords = keywords
         self.isLumiLiteExtra = extra
     }
 
     public func title(isID: Bool) -> String { isID ? titleID : title }
+    public func detail(isID: Bool) -> String { (isID && !detailID.isEmpty) ? detailID : detail }
 
     var searchText: String {
-        [title, titleID, detail, keywords].joined(separator: " ").lowercased()
+        [title, titleID, detail, detailID, keywords].joined(separator: " ").lowercased()
     }
 }
 
 public enum SettingsCatalog {
+    /// Minimum sidebar width (pt) so all 5 EN/ID category labels stay on one line without mid-word breaks.
+    public static let recommendedSidebarWidth: Double = 132
+
     public static let categories: [SettingsCategory] = [
         .init(id: .general, title: "General", titleID: "Umum", colorHex: "#8e8e93", symbol: "gearshape.fill",
               groups: [.general, .experiments, .updates]),
@@ -127,34 +142,80 @@ public enum SettingsCatalog {
 
     public static let items: [SettingsItem] = [
         // General
-        .init("language", .general, "Language", id: "Bahasa", detail: "The language Lumi is shown in. Pages not translated yet stay in English", keywords: "english bahasa indonesia"),
-        .init("openAtLogin", .general, "Open at login", id: "Buka saat login", detail: "The island is ready as soon as you sign in", keywords: "launch startup smappservice autostart"),
-        .init("setupGuide", .general, "Setup guide", id: "Panduan pengaturan", detail: "Connect your accounts, or take the tour of every page again", keywords: "set up tour onboarding panduan tur"),
-        .init("campusAccounts", .general, "Campus & accounts", id: "Kampus & akun", detail: "Active campus, UI faculty and one-door SSO sync", keywords: "ui ugm itb fasilkom scele emas3 slcm sibangku simaster elok edunex teams six sso fakultas", extra: true),
-        .init("catchUp", .general, "Catch up when I'm back", id: "Rangkuman saat kembali", detail: "After 10 minutes away, sleep or a shutdown, one card shows what you missed", keywords: "briefing"),
-        .init("sceleAutoTodo", .general, "Add assignments to To-Do", id: "Tambah tugas ke To-Do", detail: "Each new SCELE assignment lands in a SCELE group on To-Do", keywords: "lms assignment"),
-        .init("studyPlan", .general, "Suggest study plans", id: "Sarankan rencana belajar", detail: "Lumi finds free time around your classes. Shows on Calendar", keywords: "calendar plan"),
-        .init("lumi", .general, "Lumi", id: "Lumi", detail: "The little character in the island. Off: the plain clock and plain alerts", keywords: "mascot maskot character"),
-        .init("lumiSpeak", .general, "Let Lumi speak up", id: "Biarkan Lumi bicara", detail: "Good morning, a sip of water and other little moments", keywords: "speak"),
+        .init("language", .general, "Language", id: "Bahasa",
+              detail: "The language Lumi is shown in. Pages not translated yet stay in English",
+              detailID: "Bahasa tampilan Lumi. Halaman yang belum diterjemahkan tetap berbahasa Inggris",
+              keywords: "english bahasa indonesia"),
+        .init("openAtLogin", .general, "Open at login", id: "Buka saat login",
+              detail: "The island is ready as soon as you sign in",
+              detailID: "Island langsung siap begitu kamu masuk ke Mac",
+              keywords: "launch startup smappservice autostart"),
+        .init("setupGuide", .general, "Setup guide", id: "Panduan pengaturan",
+              detail: "Connect your accounts, or take the tour of every page again",
+              detailID: "Hubungkan akunmu, atau ulangi tur setiap halaman",
+              keywords: "set up tour onboarding panduan tur"),
+        .init("campusAccounts", .general, "Campus & accounts", id: "Kampus & akun",
+              detail: "Active campus, UI faculty and one-door SSO sync",
+              detailID: "Kampus aktif, fakultas UI, dan sinkronisasi SSO satu pintu",
+              keywords: "ui ugm itb fasilkom scele emas3 slcm sibangku simaster elok edunex teams six sso fakultas", extra: true),
+        .init("catchUp", .general, "Catch up when I'm back", id: "Rangkuman saat kembali",
+              detail: "After 10 minutes away, sleep or a shutdown, one card shows what you missed",
+              detailID: "Setelah 10 menit pergi, tidur, atau dimatikan, satu kartu merangkum yang terlewat",
+              keywords: "briefing"),
+        .init("sceleAutoTodo", .general, "Add assignments to To-Do", id: "Tambah tugas ke To-Do",
+              detail: "Each new SCELE assignment lands in a SCELE group on To-Do",
+              detailID: "Setiap tugas baru dari SCELE otomatis masuk ke grup SCELE di To-Do",
+              keywords: "lms assignment"),
+        .init("studyPlan", .general, "Suggest study plans", id: "Sarankan rencana belajar",
+              detail: "Lumi finds free time around your classes. Shows on Calendar",
+              detailID: "Lumi mencari waktu luang di sekitar jadwal kelasmu. Tampil di Kalender",
+              keywords: "calendar plan"),
+        .init("lumi", .general, "Lumi", id: "Lumi",
+              detail: "The little character in the island. Off: the plain clock and plain alerts",
+              detailID: "Karakter kecil di island. Jika mati: jam polos dan alert sederhana",
+              keywords: "mascot maskot character"),
         .init("lumiClock", .general, "Show the time beside her", id: "Tampilkan jam di sampingnya", keywords: "clock time"),
-        .init("calm", .general, "Calm mode", id: "Mode tenang", detail: "Gentler moments. Always on if your system asks for less motion", keywords: "reduce motion"),
-        .init("callMe", .general, "What Lumi calls you", id: "Nama panggilanmu", detail: "Your name", keywords: "name nama"),
+        .init("calm", .general, "Calm mode", id: "Mode tenang",
+              detail: "Gentler moments. Always on if your system asks for less motion",
+              detailID: "Animasi lebih lembut. Selalu aktif jika sistem meminta pengurangan gerak",
+              keywords: "reduce motion"),
+        .init("callMe", .general, "What Lumi calls you", id: "Nama panggilanmu",
+              detail: "Your name",
+              detailID: "Namamu",
+              keywords: "name nama"),
         .init("hideFullscreen", .general, "Hide in fullscreen apps", id: "Sembunyikan di app layar penuh", keywords: "fullscreen"),
-        .init("smartMode", .general, "Smart mode", id: "Mode pintar", detail: "Keeps the island out of sight until your cursor reaches the top of the screen", keywords: "auto hide"),
+        .init("smartMode", .general, "Smart mode", id: "Mode pintar",
+              detail: "Keeps the island out of sight until your cursor reaches the top of the screen",
+              detailID: "Menyembunyikan island sampai kursormu menyentuh tepi atas layar",
+              keywords: "auto hide"),
         .init("clock24", .general, "24-hour clock", id: "Jam 24 jam", keywords: "time format"),
         .init("fahrenheit", .general, "Fahrenheit", id: "Fahrenheit", keywords: "celsius temperature suhu"),
-        .init("weatherAlerts", .general, "Weather alerts", id: "Peringatan cuaca", detail: "Rain on its way, and more. Needs a city on the Weather page", keywords: "rain hujan bmkg open-meteo ensemble"),
-        .init("followLocation", .general, "Follow my location", id: "Ikuti lokasiku", detail: "Use where you are for the weather", keywords: "gps location lokasi"),
-        .init("monitor", .general, "Show the island on", id: "Tampilkan island di", detail: "Main screen is the one with the menu bar", keywords: "screen display monitor layar"),
+        .init("weatherAlerts", .general, "Weather alerts", id: "Peringatan cuaca",
+              detail: "Rain on its way, and more. Needs a city on the Weather page",
+              detailID: "Peringatan hujan dan cuaca ekstrem. Perlu kota aktif di halaman Cuaca",
+              keywords: "rain hujan bmkg open-meteo ensemble"),
+        .init("monitor", .general, "Show the island on", id: "Tampilkan island di",
+              detail: "Main screen is the one with the menu bar",
+              detailID: "Layar utama adalah layar dengan menu bar",
+              keywords: "screen display monitor layar"),
         .init("quit", .general, "Leave Lumi", id: "Keluar dari Lumi", keywords: "quit exit keluar"),
         // Updates
-        .init("checkUpdates", .updates, "Check for updates", id: "Cek pembaruan", detail: "Version, release notes and download", keywords: "version update github release dmg versi"),
+        .init("checkUpdates", .updates, "Check for updates", id: "Cek pembaruan",
+              detail: "Version, release notes and download",
+              detailID: "Versi, catatan rilis, dan unduhan",
+              keywords: "version update github release dmg versi"),
         // Appearance
         .init("theme", .appearance, "Theme", id: "Tema", keywords: "dark light glass gradient auto gelap terang"),
         .init("glassStyle", .appearance, "Glass style", id: "Gaya kaca", keywords: "liquid glass auto dark light"),
         .init("transparency", .appearance, "Transparency", id: "Transparansi", keywords: "opacity glass liquid bening"),
-        .init("glassClarity", .appearance, "Clarity", id: "Kejernihan", detail: "Frosted, Clear or Crystal", keywords: "frosted clear crystal liquid glass", extra: true),
-        .init("glassColour", .appearance, "Glass colour", id: "Warna kaca", detail: "Follows the accent colour", keywords: "tint"),
+        .init("glassClarity", .appearance, "Clarity", id: "Kejernihan",
+              detail: "Frosted, Clear or Crystal",
+              detailID: "Buram, Jernih, atau Kristal",
+              keywords: "frosted clear crystal liquid glass", extra: true),
+        .init("glassColour", .appearance, "Glass colour", id: "Warna kaca",
+              detail: "Follows the accent colour",
+              detailID: "Mengikuti warna aksen",
+              keywords: "tint"),
         .init("shine", .appearance, "Shine", id: "Kilau", keywords: "glass rim"),
         .init("gradient", .appearance, "Gradient", id: "Gradien", keywords: "cobalt graphite dusk aurora ember background main glow top glow corner glow"),
         .init("grain", .appearance, "Grain", id: "Butiran", keywords: "noise"),
@@ -167,14 +228,24 @@ public enum SettingsCatalog {
         .init("eqColor", .restingPill, "Equalizer colour", id: "Warna equalizer", keywords: "album accent custom color warna"),
         .init("clockSize", .restingPill, "Text size", id: "Ukuran teks", keywords: "font"),
         .init("lyricOffset", .restingPill, "Lyrics timing", id: "Waktu lirik", keywords: "offset sync"),
-        .init("position", .restingPill, "Position", id: "Posisi", detail: "Drag the pill to move it; Reset puts it back at the top", keywords: "reset dock top bottom left right floating snap magnetic atas bawah kiri kanan"),
+        .init("position", .restingPill, "Position", id: "Posisi",
+              detail: "Drag the pill to move it; Reset puts it back at the top",
+              detailID: "Seret pil untuk memindahkannya; Reset mengembalikannya ke atas",
+              keywords: "reset dock top bottom left right floating snap magnetic atas bawah kiri kanan"),
         .init("hoverPeek", .restingPill, "Hover peek", id: "Intip saat hover", keywords: "dwell delay", extra: true),
         .init("marquee", .restingPill, "Scroll long lyrics", id: "Gulir lirik panjang", keywords: "marquee", extra: true),
         // System pop-ups
-        .init("popVolume", .systemPopups, "Volume", id: "Volume", detail: "Show the volume meter when you turn the sound up or down, or mute it", keywords: "mute"),
-        .init("popBrightness", .systemPopups, "Brightness", id: "Kecerahan", detail: "Show the brightness meter when you change the screen brightness"),
-        .init("popLockKeys", .systemPopups, "Caps Lock and Num Lock", id: "Caps Lock dan Num Lock", detail: "Say when Caps Lock or Num Lock turns on or off"),
-        .init("popCharging", .systemPopups, "Charging", id: "Pengisian daya", detail: "Say when the charger is plugged in or out. Low battery is always said", keywords: "battery baterai"),
+        .init("popVolume", .systemPopups, "Volume", id: "Volume",
+              detail: "Show the volume meter when you turn the sound up or down, or mute it",
+              detailID: "Tampilkan indikator volume saat suara dinaikkan, diturunkan, atau dibisukan",
+              keywords: "mute"),
+        .init("popLockKeys", .systemPopups, "Caps Lock and Num Lock", id: "Caps Lock dan Num Lock",
+              detail: "Say when Caps Lock or Num Lock turns on or off",
+              detailID: "Beri tahu saat Caps Lock atau Num Lock menyala atau mati"),
+        .init("popCharging", .systemPopups, "Charging", id: "Pengisian daya",
+              detail: "Say when the charger is plugged in or out. Low battery is always said",
+              detailID: "Beri tahu saat pengisi daya dipasang atau dilepas. Baterai lemah selalu diberitahukan",
+              keywords: "battery baterai"),
         // Size
         .init("islandSize", .size, "Island size", id: "Ukuran island", keywords: "scale"),
         .init("cardWidth", .size, "Card width", id: "Lebar kartu"),
@@ -189,20 +260,32 @@ public enum SettingsCatalog {
         .init("keyboardSounds", .sound, "Keyboard sounds", id: "Suara keyboard", keywords: "typing ketik"),
         .init("messageSound", .sound, "Message sound", id: "Suara pesan", keywords: "chat ping notification"),
         // Calls
-        .init("microphone", .calls, "Microphone", id: "Mikrofon", detail: "A new microphone applies from your next call", keywords: "mic input device voice"),
+        .init("microphone", .calls, "Microphone", id: "Mikrofon",
+              detail: "A new microphone applies from your next call",
+              detailID: "Mikrofon baru berlaku mulai panggilan berikutnya",
+              keywords: "mic input device voice"),
         .init("speaker", .calls, "Speaker", id: "Speaker", keywords: "output device headphones"),
-        .init("deviceNames", .calls, "Show device names", id: "Tampilkan nama perangkat", detail: "Allow microphone access so your devices show their names", keywords: "permission izin"),
+        .init("deviceNames", .calls, "Show device names", id: "Tampilkan nama perangkat",
+              detail: "Allow microphone access so your devices show their names",
+              detailID: "Izinkan akses mikrofon agar nama perangkatmu ditampilkan",
+              keywords: "permission izin"),
         // Pages
         .init("pageToggles", .pages, "Pages", id: "Halaman", keywords: "today calendar playing weather classes due exams inbox todo timer study notes clipboard deadlines prompter friends groups ranks profile shelf apps lumi"),
         // Study and focus
         .init("focusMute", .studyAndFocus, "Mute alerts while focusing", id: "Bisukan alert saat fokus"),
-        .init("nextClass", .studyAndFocus, "Next class in the pill", id: "Kelas berikutnya di pil"),
-        .init("classMode", .studyAndFocus, "Class mode", id: "Mode kelas", detail: "Mutes alerts while you're in class"),
+        .init("classMode", .studyAndFocus, "Class mode", id: "Mode kelas",
+              detail: "Mutes alerts while you're in class",
+              detailID: "Membisukan alert selama kamu sedang di kelas"),
         .init("urgentDeadlines", .studyAndFocus, "Urgent deadlines take over the pill", id: "Tenggat mendesak mengambil alih pil"),
-        .init("wellbeing", .studyAndFocus, "Eye-rest and stretch reminders", id: "Pengingat istirahat mata dan peregangan"),
-        .init("shareStudy", .studyAndFocus, "Share my study time with friends", id: "Bagikan waktu belajarku ke teman", detail: "Off: friends don't see what you're studying, when you started or today's minutes", keywords: "presence privacy"),
+        .init("shareStudy", .studyAndFocus, "Share my study time with friends", id: "Bagikan waktu belajarku ke teman",
+              detail: "Off: friends don't see what you're studying, when you started or today's minutes",
+              detailID: "Jika mati: teman tidak melihat apa yang kamu pelajari, kapan mulai, atau menit belajar hari ini",
+              keywords: "presence privacy"),
         // Chat privacy
-        .init("readReceipts", .chatPrivacy, "Read receipts", id: "Tanda dibaca", detail: "When off, friends don't see that you read their private messages, and you don't see theirs", keywords: "seen read dibaca"),
+        .init("readReceipts", .chatPrivacy, "Read receipts", id: "Tanda dibaca",
+              detail: "When off, friends don't see that you read their private messages, and you don't see theirs",
+              detailID: "Jika mati, teman tidak melihat saat kamu membaca pesan pribadinya, dan sebaliknya",
+              keywords: "seen read dibaca"),
         // Clipboard privacy
         .init("clipPaused", .clipboardPrivacy, "Pause history", id: "Jeda riwayat"),
         .init("clipMask", .clipboardPrivacy, "Hide entries until hovered", id: "Sembunyikan isi sampai di-hover"),

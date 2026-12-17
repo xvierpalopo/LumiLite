@@ -131,6 +131,29 @@ struct PeopleBanner: View {
 
 // MARK: - Avatar & presence
 
+private final class AvatarImageCache: @unchecked Sendable {
+    static let shared = AvatarImageCache()
+    private let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 128
+        return c
+    }()
+
+    func image(for key: String) -> NSImage? {
+        cache.object(forKey: key as NSString)
+    }
+
+    func store(_ image: NSImage, for key: String) {
+        cache.setObject(image, forKey: key as NSString)
+    }
+
+    static func decodeDataURLBytes(_ url: String) -> Data? {
+        guard url.hasPrefix("data:image/"),
+              let comma = url.firstIndex(of: ",") else { return nil }
+        return Data(base64Encoded: String(url[url.index(after: comma)...]))
+    }
+}
+
 /// Lumi `XL`: data-URL picture, else emoji on the profile colour, else initial.
 struct PeopleAvatar: View {
     let profile: SocialProfile?
@@ -138,16 +161,24 @@ struct PeopleAvatar: View {
     var presence: SocialPresenceState? = nil
     var speaking = false
 
-    private var image: NSImage? {
-        guard let url = profile?.avatarURL?.absoluteString, url.hasPrefix("data:image/"),
-              let comma = url.firstIndex(of: ","), let data = Data(base64Encoded: String(url[url.index(after: comma)...])) else { return nil }
-        return NSImage(data: data)
+    @State private var decodedImage: NSImage?
+    @State private var decodedKey: String?
+
+    private var avatarKey: String? {
+        guard let url = profile?.avatarURL?.absoluteString, url.hasPrefix("data:image/") else { return nil }
+        return url
+    }
+
+    private var displayImage: NSImage? {
+        guard let key = avatarKey else { return nil }
+        if decodedKey == key, let decodedImage { return decodedImage }
+        return AvatarImageCache.shared.image(for: key)
     }
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
             Group {
-                if let image {
+                if let image = displayImage {
                     Image(nsImage: image).resizable().scaledToFill()
                 } else if let emoji = profile?.avatarEmoji, !emoji.isEmpty {
                     Text(emoji).font(.system(size: size * 0.55))
@@ -164,6 +195,27 @@ struct PeopleAvatar: View {
 
             if let presence {
                 PresenceDot(state: presence).offset(x: 1, y: 1)
+            }
+        }
+        .task(id: avatarKey) {
+            guard let key = avatarKey else {
+                decodedImage = nil
+                decodedKey = nil
+                return
+            }
+            if let cached = AvatarImageCache.shared.image(for: key) {
+                decodedImage = cached
+                decodedKey = key
+                return
+            }
+            let data = await Task.detached(priority: .utility) {
+                AvatarImageCache.decodeDataURLBytes(key)
+            }.value
+            guard !Task.isCancelled else { return }
+            if let data, let image = NSImage(data: data) {
+                AvatarImageCache.shared.store(image, for: key)
+                decodedImage = image
+                decodedKey = key
             }
         }
     }

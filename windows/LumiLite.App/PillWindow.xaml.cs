@@ -34,6 +34,7 @@ public sealed partial class PillWindow : Window
     private readonly DispatcherQueueTimer _clockTimer;
     private readonly DispatcherQueueTimer _lyricsTimer;
     private readonly DispatcherQueueTimer _bannerTimer;
+    private readonly DispatcherQueueTimer _glassSaveTimer;
     private readonly WindowMessageHub _messages;
     private readonly GlassBackdropService _backdrop;
     private readonly IdleEyeMicroAnimator _eyes;
@@ -58,6 +59,7 @@ public sealed partial class PillWindow : Window
     private (int X, int Y) _dragCursorStart;
     private bool _initializing = true;
     private bool _modalOpen;
+    private bool _shuttingDown;
 
     public PillWindow()
     {
@@ -106,6 +108,7 @@ public sealed partial class PillWindow : Window
         _lyricsTimer.Tick += (_, _) => UpdateLyricLine();
         _pomodoroTimer = OneShot(OnPomodoroTick);
         _clipboardExpiryTimer = OneShot(PruneClipboard);
+        _glassSaveTimer = OneShot(() => LocalStorage.SaveSettings(_settings));
 
         _eyes = new IdleEyeMicroAnimator(new DispatcherOneShotScheduler(DispatcherQueue));
         _eyes.FrameChanged += _ => RenderEyes();
@@ -461,6 +464,22 @@ public sealed partial class PillWindow : Window
 
     private void Shutdown()
     {
+        if (_shuttingDown) return;
+        _shuttingDown = true;
+
+        _hoverTimer.Stop();
+        _clockTimer.Stop();
+        _lyricsTimer.Stop();
+        _bannerTimer.Stop();
+        _pomodoroTimer.Stop();
+        _clipboardExpiryTimer.Stop();
+        if (_glassSaveTimer.IsRunning)
+        {
+            _glassSaveTimer.Stop();
+            LocalStorage.SaveSettings(_settings);
+        }
+
+        _syncCts?.Cancel();
         _realtime.Dispose();
         _eyes.StopAll();
         _messages.Dispose();

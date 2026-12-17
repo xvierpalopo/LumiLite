@@ -85,6 +85,9 @@ public final class FocusSessionCoordinator {
         self.countdown = countdown ?? CountdownTimerEngine()
         self.stopwatch = stopwatch ?? StopwatchEngine()
         wire()
+        if !self.countdown.isActive && !self.pomodoro.isActive && !self.stopwatch.isRunning && self.tracker.activeSession != nil {
+            self.tracker.reconcileStaleActiveSession(userId: userIdProvider())
+        }
     }
 
     // MARK: - Derived state
@@ -220,8 +223,19 @@ public final class FocusSessionCoordinator {
             stopwatch.lap(now: now)
         } else {
             stopwatch.reset()
+            if tracker.activeSession?.mode == .stopwatch {
+                tracker.finishSession(userId: userIdProvider(), now: now)
+            }
             onPresenceChanged?()
         }
+    }
+
+    /// Cleanly terminates all timers and finishes any active study session on app quit/shutdown.
+    public func shutdown(now: Date = Date()) {
+        restExpiryWork?.cancel()
+        restExpiryWork = nil
+        endEverything(now: now)
+        onPresenceChanged?()
     }
 
     // MARK: - Study banner Stop (with optional note)
@@ -315,9 +329,52 @@ public final class FocusSessionCoordinator {
 
         stopwatch.onAutoStopped = { [weak self] in
             guard let self else { return }
-            self.tracker.finishSession(userId: self.userIdProvider())
+            let stopTime = self.stopwatch.lastStoppedAt ?? Date()
+            self.tracker.finishSession(userId: self.userIdProvider(), now: stopTime)
             self.onNotice?(.stopwatchLogged(hours: Int(StopwatchEngine.autoStopSeconds / 3600)))
             self.onPresenceChanged?()
         }
+    }
+}
+
+// MARK: - Study ↔ People presence
+
+extension SocialCoordinator {
+    /// Single wiring point between the Timer/Pomodoro/Stopwatch stack and SeeLumi presence:
+    /// every studying/resting/here change re-publishes `study-<gid>` presence for the signed-in user.
+    public func bindFocusSession(_ focus: FocusSessionCoordinator) {
+        focus.userIdProvider = { [weak self] in self?.currentUserId ?? "local" }
+        focus.onPresenceChanged = { [weak self] in self?.publishStudyPresence() }
+        presenceStateProvider = { [weak focus] in focus?.presenceState() ?? .here }
+    }
+}
+
+// MARK: - To-do → Timer ("Start working on {title}")
+
+extension FocusSessionCoordinator {
+    /// Starts a focus countdown with the task as goal and marks it "Working on it now" in To-do.
+    @discardableResult
+    public func startWorking(on item: TodoItem, todos: TodoStore, focusSeconds: TimeInterval, now: Date = Date()) -> Bool {
+        guard !item.isDone else { return false }
+        mode = .timer
+        guard startCountdown(seconds: max(60, focusSeconds), goal: item.title, todoId: item.id, now: now) else { return false }
+        todos.startWorking(on: item.id)
+        bindTodoStore(todos)
+        return true
+    }
+
+    /// Stops an active task-bound countdown whenever that task is completed or deleted in `TodoStore`.
+    public func bindTodoStore(_ todos: TodoStore) {
+        todos.onTaskFinishedOrDeleted = { [weak self] taskID in
+            guard let self else { return }
+            if self.countdown.isActive && self.countdown.todoId == taskID {
+                self.cancelTimed()
+            }
+        }
+    }
+
+    /// True while this task's countdown occupies the timer slot (drives "Working on it now").
+    public func isWorking(on itemID: UUID) -> Bool {
+        countdown.isActive && countdown.todoId == itemID
     }
 }

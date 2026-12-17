@@ -125,6 +125,9 @@ public final class UnifiedCampusSSOSyncService {
     public private(set) var lastReport: UnifiedCampusSyncReport? = nil
 
     private let sequenceEngine: any EphemeralWebSequenceRunning
+    /// Single-flight: a second `sync` while one runs awaits this same task (no second window).
+    private var inFlight: Task<UnifiedCampusSyncReport, Error>?
+    public private(set) var coalescedCallCount: Int = 0
     private let scheduleCache: ScheduleOfflineCache
     private let lmsCache: LMSOfflineCache
     private let emas3Cache: Emas3OfflineCache
@@ -144,9 +147,84 @@ public final class UnifiedCampusSSOSyncService {
         self.itbCache = itbCache
     }
 
+    /// Cancel button / window close: stops the task, tears the WebView down, frees the lock.
     public func cancel() {
+        inFlight?.cancel()
+        inFlight = nil
         sequenceEngine.cancel()
         isSyncing = false
+    }
+
+    /// Surfaces the active ephemeral SSO login window above other apps (essential for `LSUIElement`).
+    public func bringToFront() {
+        guard isSyncing else { return }
+        sequenceEngine.bringToFront()
+    }
+
+    // MARK: - SSO Host Allowlists
+
+    /// SSO UI hosts shared by every UI step. Explicit (not `ui.ac.id`) so non-Fasilkom
+    /// never reaches SCELE/SIBANGKU.
+    nonisolated public static let uiSSOHosts: Set<String> = [
+        "sso.ui.ac.id", "login.ui.ac.id", "accounts.ui.ac.id", "cas.ui.ac.id",
+        "academic.ui.ac.id", "slcm.ui.ac.id"
+    ]
+
+    /// Core SSO UI hosts without SLCM, used when `uiFacultyMode.supportsSLCM == false`.
+    nonisolated public static let uiCoreSSOHosts: Set<String> = [
+        "sso.ui.ac.id", "login.ui.ac.id", "accounts.ui.ac.id", "cas.ui.ac.id",
+        "academic.ui.ac.id"
+    ]
+
+    /// Every UGM portal sits under `ugm.ac.id` (sso, simaster, oauth.simaster, elok).
+    nonisolated public static let ugmSSOHosts: Set<String> = ["ugm.ac.id"]
+
+    /// Shared ITB Microsoft Entra / INA / MFA hosts.
+    nonisolated public static let itbEntraSSOHosts: Set<String> = [
+        "login.microsoftonline.com",
+        "login.microsoft.com",
+        "login.live.com",
+        "account.live.com",
+        "sso.itb.ac.id",
+        "sts.itb.ac.id"
+    ]
+
+    /// Portal-side "Sign in with SSO" auto-continue: on a portal login page (host-guarded, so never
+    /// on the CAS form itself), follows the SSO link at most twice per tab so the CAS session (`CASTGC`) carries
+    /// the user through without another click.
+    nonisolated public static func ssoAutoContinueScript(portalHosts: [String]) -> String {
+        let hostGuard = EphemeralWebSyncEngine.makeHostGuardJS(allowedHosts: portalHosts)
+        return #"""
+        (function() {
+          \#(hostGuard)
+          try {
+            if (/[?&]ticket=/.test(location.search)) return;
+            var path = (location.pathname || '').toLowerCase();
+            var body = document.body;
+            var hasSimasterSignIn = Boolean(document.querySelector('a[href*="/ugmfw/signin_simaster/signin_proses"]'));
+            var loginPage = /login|signin|sign-in|auth|accounts/.test(path) ||
+              (body && body.classList && body.classList.contains('notloggedin')) ||
+              ((path === '/' || path === '') && hasSimasterSignIn);
+            if (!loginPage) return;
+            var n = Number(sessionStorage.getItem('lumi-sso-continue') || 0);
+            if (n >= 2) return;
+            var links = document.querySelectorAll('a[href]');
+            for (var i = 0; i < links.length; i++) {
+              var href = String(links[i].href || '');
+              var text = String((links[i].textContent || '')).toLowerCase();
+              if (/logout|signout|help|bantuan|faq|forgot|lupa|reset|register|daftar|panduan|guide/i.test(href)) continue;
+              if (/\b(lupa|forgot|reset|bantuan|help|faq|panduan|daftar|register)\b/i.test(text)) continue;
+              if (/[?&]authCAS=CAS\b/i.test(href) ||
+                  /\/ugmfw\/signin_simaster\/signin_proses(?:[/?#]|$)/i.test(href) ||
+                  /^https:\/\/sso\.(ui|ugm)\.ac\.id\/(?:cas\d*\/)?login(?:[/?#]|$)/i.test(href)) {
+                sessionStorage.setItem('lumi-sso-continue', String(n + 1));
+                location.assign(href);
+                return;
+              }
+            }
+          } catch (_) {}
+        })();
+        """#
     }
 
     // MARK: - Pure Plan Builder (Unit-Testable)
@@ -163,32 +241,41 @@ public final class UnifiedCampusSSOSyncService {
     }
 
     private static func buildUIPlan(options: UnifiedCampusSyncOptions) -> UnifiedCampusSyncPlan {
-        let slcmBase = SlcmUIProvider.makeSyncRequest()
-        let slcmStep = EphemeralWebSyncStep(
-            id: UnifiedSyncServiceStepID.slcmSchedule.rawValue,
-            title: "Login via SSO UI · SLCM",
-            startURL: slcmBase.startURL,
-            allowedHosts: slcmBase.allowedHosts,
-            userScripts: slcmBase.userScripts,
-            messageHandlerName: slcmBase.messageHandlerName,
-            cookiesTargetURL: slcmBase.cookiesTargetURL,
-            cookieNamesToCapture: slcmBase.cookieNamesToCapture,
-            completionHostSuffixes: slcmBase.completionHostSuffixes,
-            requiredPayloadKeys: slcmBase.requiredPayloadKeys,
-            capturePageHTMLOnCompletion: false,
-            timeout: 240
-        )
+        var steps: [EphemeralWebSyncStep] = []
+        var stepIDs: [UnifiedSyncServiceStepID] = []
+        var allowedHosts: Set<String> = options.uiFacultyMode.supportsSLCM ? uiSSOHosts : uiCoreSSOHosts
 
-        var steps: [EphemeralWebSyncStep] = [slcmStep]
-        var stepIDs: [UnifiedSyncServiceStepID] = [.slcmSchedule]
-        var allowedHosts = slcmBase.allowedHosts.union(["accounts.ui.ac.id"])
+        if options.uiFacultyMode.supportsSLCM {
+            let slcmBase = SlcmUIProvider.makeSyncRequest()
+            let slcmStep = EphemeralWebSyncStep(
+                id: UnifiedSyncServiceStepID.slcmSchedule.rawValue,
+                title: "Login via SSO UI · SLCM",
+                startURL: slcmBase.startURL,
+                allowedHosts: slcmBase.allowedHosts,
+                userScripts: slcmBase.userScripts,
+                messageHandlerName: slcmBase.messageHandlerName,
+                cookiesTargetURL: slcmBase.cookiesTargetURL,
+                cookieNamesToCapture: slcmBase.cookieNamesToCapture,
+                completionHostSuffixes: slcmBase.completionHostSuffixes,
+                requiredPayloadKeys: slcmBase.requiredPayloadKeys,
+                capturePageHTMLOnCompletion: false,
+                timeout: 240
+            )
+            let slcmStepWithSSO = slcmStep.addingUserScripts([
+                EphemeralUserScript(source: ssoAutoContinueScript(portalHosts: ["slcm.ui.ac.id"]), injectionTime: .atDocumentEnd)
+            ])
+            steps.append(slcmStepWithSSO)
+            stepIDs.append(.slcmSchedule)
+            allowedHosts.formUnion(slcmBase.allowedHosts)
+        }
 
         switch options.uiFacultyMode {
         case .fasilkom:
             let sceleStep = makeMoodleStep(
                 id: .sceleLMS,
                 source: .sceleUI,
-                title: "Sync SCELE UI"
+                title: "Sync SCELE UI",
+                startURLOverride: casLoginURL(for: .sceleUI)
             )
             steps.append(sceleStep)
             stepIDs.append(.sceleLMS)
@@ -198,7 +285,8 @@ public final class UnifiedCampusSSOSyncService {
                 let emasStep = makeMoodleStep(
                     id: .emas3LMS,
                     source: .emas3UI,
-                    title: "Sync EMAS 3 UI"
+                    title: "Sync EMAS 3 UI",
+                    startURLOverride: casLoginURL(for: .emas3UI)
                 )
                 steps.append(emasStep)
                 stepIDs.append(.emas3LMS)
@@ -207,17 +295,21 @@ public final class UnifiedCampusSSOSyncService {
 
             if options.includeSIBANGKU && CampusExamsGate.isSibangkuAvailable(campus: .ui, uiFacultyMode: options.uiFacultyMode) {
                 // Last step: a slow or empty SIBANGKU never holds up schedule or deadlines.
-                steps.append(SibangkuSync.makeSequenceStep(id: UnifiedSyncServiceStepID.sibangkuExams.rawValue))
+                steps.append(SibangkuSync.makeSequenceStep(id: UnifiedSyncServiceStepID.sibangkuExams.rawValue).addingUserScripts([
+                    EphemeralUserScript(source: ssoAutoContinueScript(portalHosts: ["ujian.cs.ui.ac.id"]), injectionTime: .atDocumentEnd)
+                ]))
                 stepIDs.append(.sibangkuExams)
                 allowedHosts.formUnion(SibangkuSync.allowedHosts)
             }
 
         case .nonFasilkom:
-            // Non-Fasilkom UI: SLCM + EMAS 3 only. NEVER touch or allow SCELE.
+            // Non-Fasilkom UI: EMAS 3 only (no SLCM when supportsSLCM == false). NEVER touch or allow SCELE/SIBANGKU.
             let emasStep = makeMoodleStep(
                 id: .emas3LMS,
                 source: .emas3UI,
-                title: "Sync EMAS 3 UI"
+                title: "Login via SSO UI · EMAS 3",
+                startURLOverride: casLoginURL(for: .emas3UI),
+                timeout: 240
             )
             steps.append(emasStep)
             stepIDs.append(.emas3LMS)
@@ -228,12 +320,18 @@ public final class UnifiedCampusSSOSyncService {
             windowTitle: "Login via SSO UI",
             allowedHosts: allowedHosts,
             steps: steps,
-            totalTimeout: 360
+            totalTimeout: 900
         )
         return UnifiedCampusSyncPlan(options: options, stepIDs: stepIDs, sequenceRequest: sequence)
     }
 
-    public static let ugmElokLoginURL = URL(string: "https://elok.ugm.ac.id/login/index.php")!
+    /// Moodle `auth_cas` entry: skips the local login form and goes straight to CAS, which
+    /// passes through silently once the first step has set the SSO session.
+    public static func casLoginURL(for source: MoodleDashboardAJAXSource) -> URL {
+        URL(string: source.baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/login/index.php?authCAS=CAS")!
+    }
+
+    public static let ugmElokLoginURL = URL(string: "https://elok.ugm.ac.id/login/index.php?authCAS=CAS")!
 
     private static func buildUGMPlan(options: UnifiedCampusSyncOptions) -> UnifiedCampusSyncPlan {
         let elokStep = makeMoodleStep(
@@ -261,12 +359,17 @@ public final class UnifiedCampusSSOSyncService {
             timeout: 300
         )
 
-        let allowedHosts = simasterBase.allowedHosts.union(MoodleDashboardAJAXSource.elokUGM.ssoAllowedHosts)
+        let allowedHosts = simasterBase.allowedHosts
+            .union(MoodleDashboardAJAXSource.elokUGM.ssoAllowedHosts)
+            .union(ugmSSOHosts)
+        let simasterWithSSO = simasterStep.addingUserScripts([
+            EphemeralUserScript(source: ssoAutoContinueScript(portalHosts: ["simaster.ugm.ac.id"]), injectionTime: .atDocumentEnd)
+        ])
         let sequence = EphemeralWebSequenceRequest(
             windowTitle: "Login via SSO UGM",
             allowedHosts: allowedHosts,
-            steps: [elokStep, simasterStep],
-            totalTimeout: 540
+            steps: [elokStep, simasterWithSSO],
+            totalTimeout: 900
         )
         return UnifiedCampusSyncPlan(
             options: options,
@@ -302,7 +405,7 @@ public final class UnifiedCampusSSOSyncService {
 
         var steps: [EphemeralWebSyncStep] = [sixStep, edunexStep]
         var stepIDs: [UnifiedSyncServiceStepID] = [.sixSchedule, .edunexLMS]
-        var allowedHosts = sixBase.allowedHosts.union(edunexBase.allowedHosts)
+        var allowedHosts = sixBase.allowedHosts.union(edunexBase.allowedHosts).union(itbEntraSSOHosts)
 
         if options.includeITBTeams {
             let teamsBase = TeamsAssignmentsProvider.makeSyncRequest()
@@ -344,7 +447,8 @@ public final class UnifiedCampusSSOSyncService {
             startURL: startURLOverride ?? source.dashboardURL,
             allowedHosts: source.ssoAllowedHosts,
             userScripts: [
-                EphemeralUserScript(source: ajaxScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true)
+                EphemeralUserScript(source: ajaxScript, injectionTime: .atDocumentEnd, forMainFrameOnly: true),
+                EphemeralUserScript(source: ssoAutoContinueScript(portalHosts: [source.host]), injectionTime: .atDocumentEnd, forMainFrameOnly: true)
             ],
             cookiesTargetURL: source.baseURL,
             completionHostSuffixes: [source.host],
@@ -366,10 +470,50 @@ public final class UnifiedCampusSSOSyncService {
         itbLMSProvider: ITBAggregatedLMSProvider? = nil,
         now: Date = Date()
     ) async throws -> UnifiedCampusSyncReport {
+        if let running = inFlight {
+            coalescedCallCount += 1
+            EphemeralWebSyncEngine.log.info("unified sync: coalesced into the running session")
+            return try await running.value
+        }
+
+        let task = Task<UnifiedCampusSyncReport, Error> { @MainActor [weak self] in
+            guard let self else { throw EphemeralWebSyncError.cancelled }
+            return try await self.performSync(
+                options: options,
+                scheduleProvider: scheduleProvider,
+                uiLMSProvider: uiLMSProvider,
+                moodleLMSProvider: moodleLMSProvider,
+                itbLMSProvider: itbLMSProvider,
+                now: now
+            )
+        }
+        inFlight = task
         isSyncing = true
         lastError = nil
-        defer { isSyncing = false }
+        do {
+            let report = try await task.value
+            release(task)
+            return report
+        } catch {
+            release(task)
+            throw error
+        }
+    }
 
+    private func release(_ task: Task<UnifiedCampusSyncReport, Error>) {
+        guard inFlight == task else { return }
+        inFlight = nil
+        isSyncing = false
+    }
+
+    private func performSync(
+        options: UnifiedCampusSyncOptions,
+        scheduleProvider: (any ScheduleProvider)?,
+        uiLMSProvider: UIAggregatedLMSProvider?,
+        moodleLMSProvider: MoodleLMSProvider?,
+        itbLMSProvider: ITBAggregatedLMSProvider?,
+        now: Date
+    ) async throws -> UnifiedCampusSyncReport {
         let plan = Self.buildPlan(options: options)
 
         do {
@@ -723,8 +867,22 @@ public final class UnifiedCampusSSOSyncService {
             }
             return report
         } catch {
-            lastError = error.localizedDescription
+            // A user-closed window is not an error worth a red banner.
+            lastError = (error as? EphemeralWebSyncError) == .cancelled ? nil : error.localizedDescription
             throw error
         }
+    }
+}
+
+extension EphemeralWebSyncStep {
+    func addingUserScripts(_ extra: [EphemeralUserScript]) -> EphemeralWebSyncStep {
+        EphemeralWebSyncStep(
+            id: id, title: title, startURL: startURL, allowedHosts: allowedHosts,
+            userScripts: userScripts + extra, messageHandlerName: messageHandlerName,
+            cookiesTargetURL: cookiesTargetURL, cookieNamesToCapture: cookieNamesToCapture,
+            localStorageKey: localStorageKey, completionHostSuffixes: completionHostSuffixes,
+            requiredPayloadKeys: requiredPayloadKeys, capturePageHTMLOnCompletion: capturePageHTMLOnCompletion,
+            postLoadJavaScript: postLoadJavaScript, notFoundFallbackURL: notFoundFallbackURL, timeout: timeout
+        )
     }
 }

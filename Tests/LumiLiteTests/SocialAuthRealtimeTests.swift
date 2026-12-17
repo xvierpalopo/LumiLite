@@ -281,12 +281,12 @@ struct SocialAuthRealtimeTests {
         #expect(socialConfig["broadcast"] == .object(["ack": .bool(false), "self": .bool(false)]))
         let tables = socialConfig["postgres_changes"]?.arrayValue?.compactMap { $0.objectValue }
             .map { "\($0["event"]?.stringValue ?? ""):\($0["table"]?.stringValue ?? "")" }
-        #expect(tables == ["*:friendships", "*:activity", "UPDATE:profiles", "INSERT:messages"])
+        #expect(tables == ["*:friendships", "*:activity", "UPDATE:profiles", "INSERT:messages", "UPDATE:messages"])
 
         let groups = PhoenixFrame.joinPayload(topic: "realtime:groups-u1", userId: "u1", accessToken: "tok")
         let groupTables = groups["config"]?.objectValue?["postgres_changes"]?.arrayValue?
             .compactMap { $0.objectValue?["table"]?.stringValue }
-        #expect(groupTables == ["groups", "group_members", "group_messages"])
+        #expect(groupTables == ["groups", "group_members", "group_messages", "group_reads"])
 
         let study = PhoenixFrame.joinPayload(topic: "realtime:study-g1", userId: "u1", accessToken: "tok")
         #expect(study["config"]?.objectValue?["presence"] == .object(["key": .string("u1"), "enabled": .bool(true)]))

@@ -117,7 +117,7 @@ struct FocusTimerEngineTests {
         #expect(!s.hasActiveTimer)
     }
 
-    @Test("Pomodoro start focus, status line, skip auto-advances, Stop resets")
+    @Test("Pomodoro start focus, status line, skip auto-advances without inflating done, Stop resets")
     func pomodoroLumiFlow() {
         let p = PomodoroTimer(config: PomodoroConfig(focusDuration: 1500, shortBreakDuration: 300, longBreakDuration: 900, cyclesBeforeLongBreak: 2, soundEnabled: false))
         var advanced: [(PomodoroPhase, Int)] = []
@@ -125,14 +125,20 @@ struct FocusTimerEngineTests {
         p.startFocusCycle()
         #expect(p.isRunning)
         #expect(p.statusLine(isID: false) == "Focus · 0 done")
+        // Skipping advances to short break without inflating completed focus count.
         p.skipPhase()
         #expect(p.phase == .shortBreak && p.isRunning)
-        #expect(p.statusLine(isID: false) == "Short break · 1 done")
+        #expect(p.statusLine(isID: false) == "Short break · 0 done")
         #expect(p.isOnBreak)
         p.skipPhase()
+        #expect(p.phase == .focus)
+        // Two naturally completed focus cycles reach long break.
+        p.tick(now: Date().addingTimeInterval(1501))
+        #expect(p.phase == .shortBreak && p.completedFocusSessions == 1)
         p.skipPhase()
-        #expect(p.phase == .longBreak)
-        #expect(advanced.map(\.0) == [.shortBreak, .focus, .longBreak])
+        p.tick(now: Date().addingTimeInterval(1501))
+        #expect(p.phase == .longBreak && p.completedFocusSessions == 2)
+        #expect(advanced.map(\.0) == [.shortBreak, .focus, .shortBreak, .focus, .longBreak])
         p.stopSession()
         #expect(!p.isActive && p.phase == .focus && p.completedFocusSessions == 0)
         #expect(!p.hasActiveTimer)

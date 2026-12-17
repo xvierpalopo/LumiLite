@@ -15,6 +15,8 @@ public enum E2EECrypto {
     public static let dmPrefix = "wp1.d."
     public static let groupPrefix = "wp1.g."
     public static let backupIterations = 600_000
+    public static let minBackupIterations = 100_000
+    public static let maxBackupIterations = 5_000_000
 
     public enum CryptoError: Error, Equatable {
         case invalidKey
@@ -22,6 +24,9 @@ public enum E2EECrypto {
         case notAGroupKey
         case wrongPassphrase
         case backupKeyMismatch
+        case randomGenerationFailed(OSStatus)
+        case keyDerivationFailed(Int32)
+        case invalidIterations
     }
 
     // MARK: - base64url (WebCrypto `Co` / `wo`)
@@ -40,10 +45,23 @@ public enum E2EECrypto {
         return Data(base64Encoded: s)
     }
 
-    public static func randomBytes(_ count: Int) -> Data {
+    public static func secureRandomBytes(_ count: Int) throws -> Data {
+        guard count >= 0 else { throw CryptoError.randomGenerationFailed(errSecParam) }
+        if count == 0 { return Data() }
         var bytes = [UInt8](repeating: 0, count: count)
-        _ = SecRandomCopyBytes(kSecRandomDefault, count, &bytes)
+        let status = SecRandomCopyBytes(kSecRandomDefault, count, &bytes)
+        guard status == errSecSuccess else {
+            throw CryptoError.randomGenerationFailed(status)
+        }
         return Data(bytes)
+    }
+
+    public static func randomBytes(_ count: Int) -> Data {
+        do {
+            return try secureRandomBytes(count)
+        } catch {
+            preconditionFailure("SecRandomCopyBytes failed: \(error)")
+        }
     }
 
     // MARK: - Keys
@@ -161,7 +179,12 @@ public enum E2EECrypto {
     // MARK: - AES-GCM (Lumi `Fo` / `Io`)
 
     public static func seal(_ plaintext: Data, key: SymmetricKey, aad: String, iv: Data? = nil) throws -> (iv: String, ct: String) {
-        let nonceData = iv ?? randomBytes(12)
+        let nonceData: Data
+        if let iv {
+            nonceData = iv
+        } else {
+            nonceData = try secureRandomBytes(12)
+        }
         let nonce = try AES.GCM.Nonce(data: nonceData)
         let box = try AES.GCM.seal(plaintext, using: key, nonce: nonce, authenticating: Data(aad.utf8))
         return (base64URL(nonceData), base64URL(box.ciphertext + box.tag))
@@ -324,7 +347,7 @@ public enum E2EECrypto {
     // MARK: - Media (photos in `chat-media`, AAD "waypoint-media-v1")
 
     public static func encryptMedia(_ bytes: Data) throws -> (key: String, iv: String, ciphertext: Data) {
-        let raw = randomBytes(32)
+        let raw = try secureRandomBytes(32)
         let sealed = try seal(bytes, key: SymmetricKey(data: raw), aad: mediaAAD)
         guard let ct = fromBase64URL(sealed.ct) else { throw CryptoError.invalidCiphertext }
         return (base64URL(raw), sealed.iv, ct)
@@ -353,11 +376,16 @@ public enum E2EECrypto {
         }
     }
 
-    public static func pbkdf2Key(passphrase: String, salt: Data, iterations: Int) -> SymmetricKey {
+    public static func pbkdf2Key(passphrase: String, salt: Data, iterations: Int) throws -> SymmetricKey {
+        guard iterations >= minBackupIterations,
+              iterations <= maxBackupIterations,
+              !salt.isEmpty else {
+            throw CryptoError.invalidIterations
+        }
         let password = Array(passphrase.precomposedStringWithCompatibilityMapping.utf8)
         var derived = [UInt8](repeating: 0, count: 32)
         let saltBytes = [UInt8](salt)
-        _ = password.withUnsafeBufferPointer { pw in
+        let status: Int32 = password.withUnsafeBufferPointer { pw in
             CCKeyDerivationPBKDF(
                 CCPBKDFAlgorithm(kCCPBKDF2),
                 pw.baseAddress.map { UnsafeRawPointer($0).assumingMemoryBound(to: Int8.self) },
@@ -370,20 +398,27 @@ public enum E2EECrypto {
                 derived.count
             )
         }
+        guard status == Int32(kCCSuccess) else {
+            throw CryptoError.keyDerivationFailed(status)
+        }
         return SymmetricKey(data: Data(derived))
     }
 
     public static func makeBackup(identity: Identity, passphrase: String, iterations: Int = backupIterations) throws -> Backup {
-        let salt = randomBytes(16)
-        let key = pbkdf2Key(passphrase: passphrase, salt: salt, iterations: iterations)
+        let salt = try secureRandomBytes(16)
+        let key = try pbkdf2Key(passphrase: passphrase, salt: salt, iterations: iterations)
         let json = try JSONEncoder().encode(identity.privateJWK)
         let sealed = try seal(json, key: key, aad: "backup|\(identity.kid)")
         return Backup(kid: identity.kid, salt: base64URL(salt), iterations: iterations, iv: sealed.iv, blob: sealed.ct)
     }
 
     public static func restoreBackup(_ backup: Backup, passphrase: String) throws -> Identity {
-        guard let salt = fromBase64URL(backup.salt) else { throw CryptoError.invalidCiphertext }
-        let key = pbkdf2Key(passphrase: passphrase, salt: salt, iterations: backup.iterations)
+        guard backup.iterations >= minBackupIterations,
+              backup.iterations <= maxBackupIterations else {
+            throw CryptoError.invalidIterations
+        }
+        guard let salt = fromBase64URL(backup.salt), !salt.isEmpty else { throw CryptoError.invalidCiphertext }
+        let key = try pbkdf2Key(passphrase: passphrase, salt: salt, iterations: backup.iterations)
         let plain: Data
         do {
             plain = try open(iv: backup.iv, ct: backup.blob, key: key, aad: "backup|\(backup.kid)")

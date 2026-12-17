@@ -101,6 +101,28 @@ public struct DueBoard: Equatable, Sendable {
     public let emptyState: DueEmptyState
 
     public var openCount: Int { sections.reduce(0) { $0 + $1.items.count } + assessments.filter { !$0.isSubmitted }.count }
+
+    /// Open items (including assessments such as quizzes, labs, and exams) that are overdue or due today.
+    public func urgentBadgeCount(now: Date = Date(), calendar: Calendar = .current) -> Int {
+        let startTomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)) ?? now
+        let regularUrgent = sections
+            .filter { $0.bucket == .overdue || $0.bucket == .today }
+            .reduce(0) { $0 + $1.items.count }
+        let assessmentUrgent = assessments
+            .filter { !$0.isSubmitted && $0.dueDate < startTomorrow }
+            .count
+        return regularUrgent + assessmentUrgent
+    }
+}
+
+/// Validates external URLs opened from Campus views so only `http`/`https` links with a host are opened.
+public enum CampusSafeURL {
+    public static func isAllowed(_ url: URL?) -> Bool {
+        guard let url, let scheme = url.scheme?.lowercased() else { return false }
+        guard scheme == "https" || scheme == "http" else { return false }
+        guard let host = url.host, !host.isEmpty else { return false }
+        return true
+    }
 }
 
 public enum CampusDueSections {

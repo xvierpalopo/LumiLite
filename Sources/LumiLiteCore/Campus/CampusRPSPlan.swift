@@ -134,18 +134,29 @@ public enum RPSDocumentError: LocalizedError, Equatable, Sendable {
     case unreadable
     case noTopics
     case unsupportedLink
+    case fileTooLarge(maxBytes: Int)
 
     public var errorDescription: String? {
         switch self {
         case .unreadable: return "Couldn't read that file · try a PDF or Word file"
         case .noTopics: return "No dates or week numbers found in that file"
         case .unsupportedLink: return "Only public Google Docs links can be read"
+        case .fileTooLarge(let maxBytes):
+            let mb = max(1, maxBytes / 1_048_576)
+            return "That file is too large (max \(mb) MB)"
         }
     }
 }
 
 public enum RPSDocumentLoader {
-    public static func extractText(fileURL: URL) throws -> String {
+    /// Maximum allowed RPS file/download size (20 MB) to prevent memory spikes.
+    public static let maxFileSizeBytes: Int = 20 * 1_048_576
+
+    public static func extractText(fileURL: URL, maxBytes: Int = maxFileSizeBytes) throws -> String {
+        if let fileSize = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+           fileSize > maxBytes {
+            throw RPSDocumentError.fileTooLarge(maxBytes: maxBytes)
+        }
         let ext = fileURL.pathExtension.lowercased()
         if ext == "pdf" {
             guard let doc = PDFDocument(url: fileURL), let text = doc.string, !text.isEmpty else {
@@ -164,10 +175,17 @@ public enum RPSDocumentLoader {
         throw RPSDocumentError.unreadable
     }
 
-    public static func plan(fromFile fileURL: URL, now: Date = Date()) throws -> CourseRPSPlan {
-        let topics = RPSTopicParser.parse(text: try extractText(fileURL: fileURL))
+    public static func plan(fromFile fileURL: URL, maxBytes: Int = maxFileSizeBytes, now: Date = Date()) throws -> CourseRPSPlan {
+        let topics = RPSTopicParser.parse(text: try extractText(fileURL: fileURL, maxBytes: maxBytes))
         guard !topics.isEmpty else { throw RPSDocumentError.noTopics }
         return CourseRPSPlan(sourceName: fileURL.lastPathComponent, sourceURL: nil, topicsByWeek: topics, addedAt: now)
+    }
+
+    /// Reads and parses a local RPS file off the main thread with a safe file-size cap.
+    public static func loadPlanAsync(fromFile fileURL: URL, maxBytes: Int = maxFileSizeBytes, now: Date = Date()) async throws -> CourseRPSPlan {
+        try await Task.detached(priority: .userInitiated) {
+            try plan(fromFile: fileURL, maxBytes: maxBytes, now: now)
+        }.value
     }
 
     /// `https://docs.google.com/document/d/<id>/...` -> plain-text export URL.
@@ -180,13 +198,16 @@ public enum RPSDocumentLoader {
         return URL(string: "https://docs.google.com/document/d/\(id)/export?format=txt")
     }
 
-    public static func plan(fromGoogleDocsLink link: URL, transport: any URLDataTransport = URLSession.shared, now: Date = Date()) async throws -> CourseRPSPlan {
+    public static func plan(fromGoogleDocsLink link: URL, transport: any URLDataTransport = URLSession.shared, maxBytes: Int = maxFileSizeBytes, now: Date = Date()) async throws -> CourseRPSPlan {
         guard let exportURL = googleDocsExportURL(link) else { throw RPSDocumentError.unsupportedLink }
         var request = URLRequest(url: exportURL)
         request.timeoutInterval = 15
         let (data, response) = try await transport.data(for: request)
         if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
             throw RPSDocumentError.unreadable
+        }
+        guard data.count <= maxBytes else {
+            throw RPSDocumentError.fileTooLarge(maxBytes: maxBytes)
         }
         guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { throw RPSDocumentError.unreadable }
         let topics = RPSTopicParser.parse(text: text)

@@ -18,6 +18,7 @@ public final class NotchTrackingView: NSView {
     public var onDragEnded: ((CGPoint) -> Void)?
     public var onResetPositionRequested: (() -> Void)?
     public var resetPositionMenuTitle: String = "Reset position to Notch"
+    public var shouldAcceptExternalFileDrop: (() -> Bool)?
     public var onFileDragEntered: (() -> Void)?
     public var onFileDragExited: (() -> Void)?
     public var onFilesDropped: (([URL]) -> Bool)?
@@ -261,8 +262,15 @@ public final class NotchTrackingView: NSView {
         return targetRect.insetBy(dx: -18, dy: -18).contains(local)
     }
 
+    private func isExternalFileDrag(_ sender: NSDraggingInfo) -> Bool {
+        // Ignore internal drags (e.g. dragging a tile out of File Shelf) so the drop overlay never covers Shelf.
+        guard sender.draggingSource == nil else { return false }
+        guard shouldAcceptExternalFileDrop?() ?? true else { return false }
+        return hasFileURLs(in: sender.draggingPasteboard)
+    }
+
     public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard hasFileURLs(in: sender.draggingPasteboard) else { return [] }
+        guard isExternalFileDrag(sender) else { return [] }
         if isDragPointNearCapsule(sender) {
             isDraggingFiles = true
             onFileDragEntered?()
@@ -272,7 +280,13 @@ public final class NotchTrackingView: NSView {
     }
 
     public override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
-        guard hasFileURLs(in: sender.draggingPasteboard) else { return [] }
+        guard isExternalFileDrag(sender) else {
+            if isDraggingFiles {
+                isDraggingFiles = false
+                onFileDragExited?()
+            }
+            return []
+        }
         let near = isDragPointNearCapsule(sender)
         if near && !isDraggingFiles {
             isDraggingFiles = true
@@ -300,6 +314,7 @@ public final class NotchTrackingView: NSView {
     public override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let wasDragging = isDraggingFiles
         isDraggingFiles = false
+        guard isExternalFileDrag(sender) else { return false }
         guard wasDragging || isDragPointNearCapsule(sender) else { return false }
         let urls = extractFileURLs(from: sender.draggingPasteboard)
         guard !urls.isEmpty else {

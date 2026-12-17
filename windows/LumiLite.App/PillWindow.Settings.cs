@@ -74,10 +74,10 @@ public sealed partial class PillWindow
     {
         if (_initializing) return;
         var t = ThemeRules.ClampTransparency(e.NewValue / 100.0);
-        // Live: the acrylic tint/luminosity update immediately while dragging.
+        // Live: the acrylic tint/luminosity update immediately while dragging; disk write is debounced.
         _settings = _settings with { GlassTransparency = t };
         _backdrop.Apply(_settings.Theme, t, _hover.IsExpanded);
-        LocalStorage.SaveSettings(_settings);
+        Arm(_glassSaveTimer, TimeSpan.FromMilliseconds(250));
     }
 
     private void DwellSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)

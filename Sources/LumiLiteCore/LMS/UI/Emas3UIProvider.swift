@@ -115,6 +115,11 @@ public final class Emas3UIProvider: LMSProvider {
     private let client: MoodleRESTClient
     private let credentialStore: any ScheduleCredentialStore
     private let cache: Emas3OfflineCache
+
+    private let credentialRestore: CampusCredentialRestore
+    /// Background Keychain read started by `init` (`.background` only); tests await it.
+    public private(set) var credentialRestoreTask: Task<Void, Never>?
+    public func waitForCredentialRestore() async { await credentialRestoreTask?.value }
     private let syncEngine: any EphemeralWebSyncRunning
 
     private var syncTimer: Timer?
@@ -131,8 +136,10 @@ public final class Emas3UIProvider: LMSProvider {
         credentialStore: any ScheduleCredentialStore = KeychainScheduleCredentialStore(),
         cache: Emas3OfflineCache = Emas3OfflineCache(),
         syncEngine: (any EphemeralWebSyncRunning)? = nil,
-        transport: any URLDataTransport = URLSession.shared
+        transport: any URLDataTransport = URLSession.shared,
+        credentialRestore: CampusCredentialRestore = .immediate
     ) {
+        self.credentialRestore = credentialRestore
         self.baseURL = baseURL
         self.credentialStore = credentialStore
         self.cache = cache
@@ -153,7 +160,10 @@ public final class Emas3UIProvider: LMSProvider {
         var allowedHosts: Set<String> = [
             "emas3.ui.ac.id",
             "sso.ui.ac.id",
-            "accounts.ui.ac.id"
+            "login.ui.ac.id",
+            "accounts.ui.ac.id",
+            "cas.ui.ac.id",
+            "academic.ui.ac.id"
         ]
         if let customHost = baseURL.host?.lowercased(), !customHost.isEmpty {
             allowedHosts.insert(customHost)
@@ -192,7 +202,7 @@ public final class Emas3UIProvider: LMSProvider {
     // MARK: - LMSProvider Protocol
 
     public func connect() async throws {
-        if let stored = loadStoredCredentials(), !stored.token.isEmpty {
+        if let stored = await loadStoredCredentialsAsync(), !stored.token.isEmpty {
             try await validateAndPersist(token: stored.token)
             return
         }
@@ -356,7 +366,7 @@ public final class Emas3UIProvider: LMSProvider {
     }
 
     public func fetchDeadlines() async throws -> [AcademicDeadline] {
-        if let stored = loadStoredCredentials(), !stored.token.isEmpty {
+        if let stored = await loadStoredCredentialsAsync(), !stored.token.isEmpty {
             return try await fetchDeadlinesWithToken(stored)
         }
 
@@ -566,7 +576,7 @@ public final class Emas3UIProvider: LMSProvider {
 
     /// Inbox, grades, forum posts and TA roles via the stored EMAS 3 token (REST mode only).
     public func fetchCampusExtrasWithToken(since: Date?, now: Date = Date()) async -> CampusExtrasSnapshot? {
-        guard let stored = loadStoredCredentials(), !stored.token.isEmpty else { return nil }
+        guard let stored = await loadStoredCredentialsAsync(), !stored.token.isEmpty else { return nil }
         let userID: Int
         if let cached = stored.userId {
             userID = cached
@@ -651,8 +661,11 @@ public final class Emas3UIProvider: LMSProvider {
         try credentialStore.save(encoded, service: Self.keychainService, account: Self.keychainAccount)
     }
 
-    private func loadStoredCredentials() -> LMSStoredCredentials? {
-        guard let data = try? credentialStore.load(service: Self.keychainService, account: Self.keychainAccount) else {
+    private func loadStoredCredentialsAsync() async -> LMSStoredCredentials? {
+        let store = credentialStore
+        let service = Self.keychainService
+        let account = Self.keychainAccount
+        guard let data = await CampusKeychainRead.offMain({ try? store.load(service: service, account: account) }) else {
             return nil
         }
         return try? JSONDecoder().decode(LMSStoredCredentials.self, from: data)
@@ -666,16 +679,35 @@ public final class Emas3UIProvider: LMSProvider {
             accountFullName = cached.fullName
         }
 
-        if let stored = loadStoredCredentials(), !stored.token.isEmpty {
-            accountFullName = stored.fullName ?? accountFullName
-            activeAuthMode = .restToken
-            connectionState = .connected(accountLabel: stored.accountLabel)
-        } else if let cached, cached.authMode == .ephemeralWebView {
+        if let cached, cached.authMode == .ephemeralWebView {
             activeAuthMode = .ephemeralWebView
             connectionState = .connected(accountLabel: cached.accountLabel)
         } else {
             activeAuthMode = nil
             connectionState = .disconnected
+        }
+
+        let store = credentialStore
+        let service = Self.keychainService
+        let account = Self.keychainAccount
+        let read: @Sendable () -> Data? = { try? store.load(service: service, account: account) }
+        let apply: (Data?) -> Void = { [weak self] data in
+            guard let self, let data,
+                  let stored = try? JSONDecoder().decode(LMSStoredCredentials.self, from: data),
+                  !stored.token.isEmpty else { return }
+            self.accountFullName = stored.fullName ?? self.accountFullName
+            self.activeAuthMode = .restToken
+            self.connectionState = .connected(accountLabel: stored.accountLabel)
+        }
+        guard credentialRestore == .background else { return apply(read()) }
+        let initial = connectionState
+        credentialRestoreTask = Task { [weak self] in
+            let data = await CampusKeychainRead.offMain(read)
+            guard let self, self.connectionState == initial else { return }
+            apply(data)
+            if self.isBackgroundSyncRunning, self.isConnected, self.activeAuthMode == .restToken {
+                await self.syncIfConnected(force: false)
+            }
         }
     }
 

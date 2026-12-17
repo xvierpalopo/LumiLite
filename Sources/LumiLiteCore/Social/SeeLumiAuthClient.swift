@@ -224,16 +224,30 @@ private final class LoopbackAttempt: @unchecked Sendable {
         return true
     }
 
-    func setListener(_ listener: NWListener) {
+    @discardableResult
+    func setListener(_ listener: NWListener) -> Bool {
         lock.lock()
+        if finished {
+            lock.unlock()
+            listener.cancel()
+            return false
+        }
         self.listener = listener
         lock.unlock()
+        return true
     }
 
-    func setTimeout(_ item: DispatchWorkItem) {
+    @discardableResult
+    func setTimeout(_ item: DispatchWorkItem) -> Bool {
         lock.lock()
+        if finished {
+            lock.unlock()
+            item.cancel()
+            return false
+        }
         self.timeoutItem = item
         lock.unlock()
+        return true
     }
 
     func finish(_ result: Result<OAuthCallbackPayload, Error>) {
@@ -314,7 +328,9 @@ public final class LoopbackOAuthCallbackServer: OAuthCallbackProvider, @unchecke
                     attempt.finish(.failure(Self.listenerError(error, port: port)))
                     return
                 }
-                attempt.setListener(listener)
+                guard attempt.setListener(listener) else {
+                    return
+                }
 
                 listener.stateUpdateHandler = { state in
                     switch state {
@@ -331,12 +347,11 @@ public final class LoopbackOAuthCallbackServer: OAuthCallbackProvider, @unchecke
 
                 listener.newConnectionHandler = { [weak self] connection in
                     connection.start(queue: queue)
-                    connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { data, _, _, error in
-                        if error != nil {
-                            connection.cancel()
+                    Self.receiveFullHTTPRequest(on: connection) { [weak self] rawRequest in
+                        guard let rawRequest else {
+                            Self.send(Self.httpResponse(statusCode: 400, body: ""), on: connection)
                             return
                         }
-                        let rawRequest = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
                         let action: LoopbackCallbackAction
                         if !Self.isAllowedLoopbackHostHeader(rawRequest, expectedPort: port) {
                             action = .ignore(statusCode: 400)
@@ -365,13 +380,16 @@ public final class LoopbackOAuthCallbackServer: OAuthCallbackProvider, @unchecke
                 let work = DispatchWorkItem {
                     attempt.finish(.failure(SocialError.oauthTimedOut))
                 }
-                attempt.setTimeout(work)
+                guard attempt.setTimeout(work) else {
+                    return
+                }
                 queue.asyncAfter(deadline: .now() + clampedTimeout, execute: work)
 
                 listener.start(queue: queue)
             }
         } onCancel: {
             attempt.finish(.failure(SocialError.oauthCancelled))
+            self.completeCallback(success: false, message: "Sign-in was cancelled.")
         }
     }
 
@@ -431,19 +449,116 @@ public final class LoopbackOAuthCallbackServer: OAuthCallbackProvider, @unchecke
         })
     }
 
+    public enum HTTPRequestReadState: Equatable, Sendable {
+        case incomplete
+        case complete(String)
+        case invalid
+    }
+
+    /// Evaluates whether accumulated TCP bytes contain a complete HTTP/1.x request
+    /// (including the full POST body according to `Content-Length`).
+    public static func evaluateHTTPRequestBuffer(_ buffer: Data, maxBytes: Int = 32768) -> HTTPRequestReadState {
+        if buffer.count > maxBytes {
+            return .invalid
+        }
+        guard !buffer.isEmpty else {
+            return .incomplete
+        }
+        let crlfSep = Data("\r\n\r\n".utf8)
+        let lfSep = Data("\n\n".utf8)
+        let headerRange: Range<Data.Index>
+        if let r = buffer.range(of: crlfSep) {
+            headerRange = r
+        } else if let r = buffer.range(of: lfSep) {
+            headerRange = r
+        } else {
+            return .incomplete
+        }
+
+        let headerData = buffer[..<headerRange.lowerBound]
+        guard let headerString = String(data: headerData, encoding: .utf8) else {
+            return .invalid
+        }
+        let headerLines = headerString
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
+        let contentLengthLines = headerLines.filter { $0.lowercased().hasPrefix("content-length:") }
+        if contentLengthLines.count > 1 {
+            return .invalid
+        }
+        var expectedBodyLength = 0
+        if let clLine = contentLengthLines.first {
+            let rawVal = clLine.dropFirst("content-length:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let parsed = Int(rawVal), parsed >= 0, headerRange.upperBound + parsed <= maxBytes else {
+                return .invalid
+            }
+            expectedBodyLength = parsed
+        }
+
+        let bodyByteCount = buffer.count - headerRange.upperBound
+        if bodyByteCount < expectedBodyLength {
+            return .incomplete
+        }
+        let sliceEnd = min(buffer.count, headerRange.upperBound + expectedBodyLength)
+        let finalData = expectedBodyLength > 0 ? buffer[..<sliceEnd] : buffer
+        guard let rawRequest = String(data: finalData, encoding: .utf8) else {
+            return .invalid
+        }
+        return .complete(rawRequest)
+    }
+
+    private static func receiveFullHTTPRequest(
+        on connection: NWConnection,
+        accumulated: Data = Data(),
+        maxBytes: Int = 32768,
+        completion: @escaping @Sendable (String?) -> Void
+    ) {
+        let remaining = maxBytes - accumulated.count
+        guard remaining > 0 else {
+            completion(nil)
+            return
+        }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: min(16384, remaining)) { data, _, isComplete, error in
+            if error != nil {
+                connection.cancel()
+                return
+            }
+            var next = accumulated
+            if let data {
+                next.append(data)
+            }
+            switch Self.evaluateHTTPRequestBuffer(next, maxBytes: maxBytes) {
+            case .complete(let request):
+                completion(request)
+            case .invalid:
+                completion(nil)
+            case .incomplete:
+                if isComplete {
+                    completion(String(data: next, encoding: .utf8))
+                } else {
+                    Self.receiveFullHTTPRequest(on: connection, accumulated: next, maxBytes: maxBytes, completion: completion)
+                }
+            }
+        }
+    }
+
     public static func isAllowedLoopbackHostHeader(_ rawHTTP: String, expectedPort: UInt16?) -> Bool {
-        let lines = rawHTTP.components(separatedBy: "\r\n")
-        guard let hostLine = lines.first(where: { $0.lowercased().hasPrefix("host:") }) else {
-            return true
+        let normalized = rawHTTP.replacingOccurrences(of: "\r\n", with: "\n")
+        let headerBlock = normalized.components(separatedBy: "\n\n").first ?? normalized
+        let lines = headerBlock.components(separatedBy: "\n")
+        let hostLines = lines.filter { $0.lowercased().hasPrefix("host:") }
+        // Fail-closed: require exactly one non-empty Host header.
+        guard hostLines.count == 1, let hostLine = hostLines.first else {
+            return false
         }
         let value = hostLine.dropFirst(5).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if value == "127.0.0.1" {
-            return true
+        guard !value.isEmpty else {
+            return false
         }
-        if let expectedPort, value == "127.0.0.1:\(expectedPort)" {
-            return true
+        if let expectedPort {
+            return value == "127.0.0.1:\(expectedPort)" || value == "localhost:\(expectedPort)"
         }
-        return false
+        return value == "127.0.0.1" || value == "localhost"
     }
 
     /// GoTrue redirects to exactly `http://127.0.0.1:53682/?code=<auth_code>` (or `?error=…&error_description=…`).
@@ -529,11 +644,18 @@ public final class LoopbackOAuthCallbackServer: OAuthCallbackProvider, @unchecke
         }
 
         if let accessToken = value("access_token"), let refreshToken = value("refresh_token") {
+            if allowBridgeFallback {
+                // Reject raw implicit tokens delivered in GET query parameters (PKCE code required).
+                return .finish(.failure(.oauthFailed("Implicit OAuth tokens in query parameters are not allowed. Use PKCE authorization code.")))
+            }
             guard stateMatches() else {
                 return .finish(.failure(.oauthFailed("OAuth state validation failed.")))
             }
             let expiresIn = value("expires_in").flatMap(TimeInterval.init)
             return .finish(.success(.implicitTokens(accessToken: accessToken, refreshToken: refreshToken, expiresIn: expiresIn)))
+        }
+        if allowBridgeFallback && (value("access_token") != nil || value("refresh_token") != nil) {
+            return .finish(.failure(.oauthFailed("Implicit OAuth tokens in query parameters are not allowed. Use PKCE authorization code.")))
         }
 
         // No code in the query: tokens may sit in the URL fragment, which only the browser can read.
@@ -566,7 +688,7 @@ public final class LoopbackOAuthCallbackServer: OAuthCallbackProvider, @unchecke
           var hash = window.location.hash ? window.location.hash.substring(1) : '';
           var search = window.location.search ? window.location.search.substring(1) : '';
           var params = new URLSearchParams(hash || search);
-          if (!params.get('access_token') && !params.get('code') && !params.get('error')) {
+          if (!params.get('code') && !params.get('error')) {
             params.set('error', 'missing_code');
           }
           fetch('/callback', {
@@ -624,8 +746,17 @@ private actor TokenRefreshCoordinator {
         }
         let task = Task { try await operation() }
         inFlightTask = task
-        defer { inFlightTask = nil }
+        defer {
+            if inFlightTask == task {
+                inFlightTask = nil
+            }
+        }
         return try await task.value
+    }
+
+    func cancelInFlight() {
+        inFlightTask?.cancel()
+        inFlightTask = nil
     }
 }
 
@@ -638,6 +769,9 @@ public final class SeeLumiAuthClient: Sendable {
     private let refreshCoordinator = TokenRefreshCoordinator()
     private let refreshHandlerLock = NSLock()
     private nonisolated(unsafe) var refreshHandlerStorage: (@Sendable (SocialSession) -> Void)?
+    private let sessionCacheLock = NSLock()
+    private nonisolated(unsafe) var cachedSessionStorage: SocialSession?
+    private nonisolated(unsafe) var sessionEpochStorage: UInt64 = 0
 
     public var onSessionRefreshed: (@Sendable (SocialSession) -> Void)? {
         get {
@@ -670,8 +804,50 @@ public final class SeeLumiAuthClient: Sendable {
         self.openExternalURL = openExternalURL
     }
 
+    private func currentSessionEpoch() -> UInt64 {
+        sessionCacheLock.lock()
+        defer { sessionCacheLock.unlock() }
+        return sessionEpochStorage
+    }
+
+    private func readCachedSession() -> SocialSession? {
+        sessionCacheLock.lock()
+        defer { sessionCacheLock.unlock() }
+        return cachedSessionStorage
+    }
+
+    private func recordAuthenticatedSession(_ session: SocialSession) {
+        sessionCacheLock.lock()
+        sessionEpochStorage &+= 1
+        cachedSessionStorage = session
+        sessionCacheLock.unlock()
+    }
+
+    private func cacheLoadedSession(_ session: SocialSession?, expectedEpoch: UInt64) {
+        sessionCacheLock.lock()
+        if sessionEpochStorage == expectedEpoch {
+            cachedSessionStorage = session
+        }
+        sessionCacheLock.unlock()
+    }
+
+    private func invalidateSessionForSignOut() -> SocialSession? {
+        sessionCacheLock.lock()
+        sessionEpochStorage &+= 1
+        let previous = cachedSessionStorage
+        cachedSessionStorage = nil
+        sessionCacheLock.unlock()
+        return previous
+    }
+
     public func loadStoredSession() -> SocialSession? {
-        try? sessionStore.load()
+        if let cached = readCachedSession() {
+            return cached
+        }
+        let epoch = currentSessionEpoch()
+        let loaded = try? sessionStore.load()
+        cacheLoadedSession(loaded, expectedEpoch: epoch)
+        return loaded
     }
 
     // MARK: - Email & Password (Campus-Agnostic)
@@ -694,6 +870,7 @@ public final class SeeLumiAuthClient: Sendable {
         let data = try await sendAuthRequest(url: url, method: "POST", body: body, bearerToken: nil)
         let session = try Self.decodeSession(from: data)
         try sessionStore.save(session)
+        recordAuthenticatedSession(session)
         return session
     }
 
@@ -712,6 +889,7 @@ public final class SeeLumiAuthClient: Sendable {
         let data = try await sendAuthRequest(url: url, method: "POST", body: body, bearerToken: nil)
         if let session = try? Self.decodeSession(from: data) {
             try sessionStore.save(session)
+            recordAuthenticatedSession(session)
             return .authenticated(session)
         }
         return .confirmationRequired(email: trimmedEmail)
@@ -759,6 +937,7 @@ public final class SeeLumiAuthClient: Sendable {
         let data = try await sendAuthRequest(url: url, method: "POST", body: body, bearerToken: nil)
         let session = try Self.decodeSession(from: data)
         try sessionStore.save(session)
+        recordAuthenticatedSession(session)
         return session
     }
 
@@ -788,46 +967,47 @@ public final class SeeLumiAuthClient: Sendable {
         switch payload {
         case .pkceCode(let code):
             return try await exchangePKCECode(authCode: code, codeVerifier: codeVerifier)
-        case .implicitTokens(let accessToken, let refreshToken, let expiresIn):
-            let userURL = config.authURL.appendingPathComponent("user")
-            let userData = try await sendAuthRequest(url: userURL, method: "GET", body: nil, bearerToken: accessToken)
-            let userDTO = try JSONDecoder().decode(ImplicitUserDTO.self, from: userData)
-            guard !userDTO.id.isEmpty else {
-                throw SocialError.decodingError("Unable to resolve user ID from Google OAuth session.")
-            }
-            let session = SocialSession(
-                accessToken: accessToken,
-                refreshToken: refreshToken,
-                expiresAt: Date().addingTimeInterval(expiresIn ?? 3600),
-                userId: userDTO.id,
-                email: userDTO.email
-            )
-            try sessionStore.save(session)
-            return session
+        case .implicitTokens:
+            throw SocialError.oauthFailed("Implicit OAuth tokens are not accepted. PKCE authorization code exchange is required.")
         }
-    }
-
-    private struct ImplicitUserDTO: Decodable {
-        let id: String
-        let email: String?
     }
 
     // MARK: - Auto-Refresh & Sign Out
 
     public func validSession(now: Date = Date()) async throws -> SocialSession {
+        if let cached = readCachedSession() {
+            if !cached.isExpired(now: now, leeway: 60) {
+                return cached
+            }
+            return try await refreshSession(force: false, now: now)
+        }
+        let epoch = currentSessionEpoch()
         guard let existing = try sessionStore.load() else {
             throw SocialError.unauthorized("You are not signed in to SeeLumi Social.")
         }
+        cacheLoadedSession(existing, expectedEpoch: epoch)
         if !existing.isExpired(now: now, leeway: 60) {
             return existing
         }
-        return try await refreshSession()
+        return try await refreshSession(force: false, now: now)
     }
 
-    public func refreshSession() async throws -> SocialSession {
-        try await refreshCoordinator.coalesce { [self] in
-            guard let existing = try self.sessionStore.load(), !existing.refreshToken.isEmpty else {
+    public func refreshSession(force: Bool = true, now: Date = Date()) async throws -> SocialSession {
+        let refreshed = try await refreshCoordinator.coalesce { [self] in
+            let startEpoch = self.currentSessionEpoch()
+            let existing: SocialSession?
+            if let cached = self.readCachedSession() {
+                existing = cached
+            } else {
+                existing = try self.sessionStore.load()
+            }
+            guard let existing, !existing.refreshToken.isEmpty else {
                 throw SocialError.unauthorized("Session expired. Please sign in again.")
+            }
+            // If another caller just refreshed the session right before we entered coalesce,
+            // reuse the fresh session instead of re-sending an already rotated refresh token.
+            if !force, !existing.isExpired(now: now, leeway: 60) {
+                return existing
             }
 
             let url = Self.appendingQuery(
@@ -838,26 +1018,41 @@ public final class SeeLumiAuthClient: Sendable {
             do {
                 let data = try await self.sendAuthRequest(url: url, method: "POST", body: body, bearerToken: nil)
                 let refreshed = try Self.decodeSession(from: data)
+                // Guard against reviving a session that was signed out or replaced while refresh was in flight.
+                guard !Task.isCancelled, self.currentSessionEpoch() == startEpoch else {
+                    throw SocialError.unauthorized("Session was signed out during refresh.")
+                }
                 try self.sessionStore.save(refreshed)
+                self.cacheLoadedSession(refreshed, expectedEpoch: startEpoch)
                 self.onSessionRefreshed?(refreshed)
                 return refreshed
             } catch let err as SocialError {
                 switch err {
                 case .invalidCredentials, .unauthorized:
-                    try? self.sessionStore.delete()
+                    if self.currentSessionEpoch() == startEpoch {
+                        self.cacheLoadedSession(nil, expectedEpoch: startEpoch)
+                        try? self.sessionStore.delete()
+                    }
                 default:
                     break
                 }
                 throw err
             }
         }
+        if Task.isCancelled {
+            throw CancellationError()
+        }
+        return refreshed
     }
 
     /// Per lumi-social-spec.md §2.1: marks `profiles.last_seen = 1970-01-01T00:00:00.000Z` before signing out.
     public func signOut(
         markOfflineHandler: (@Sendable (_ userId: String, _ accessToken: String) async -> Void)? = nil
     ) async {
-        let existing = try? sessionStore.load()
+        let cached = invalidateSessionForSignOut()
+        await refreshCoordinator.cancelInFlight()
+        let existing = cached ?? (try? sessionStore.load())
+        try? sessionStore.delete()
         if let existing {
             if let markOfflineHandler {
                 await markOfflineHandler(existing.userId, existing.accessToken)
@@ -901,11 +1096,15 @@ public final class SeeLumiAuthClient: Sendable {
         let response: URLResponse
         do {
             (data, response) = try await transport.data(for: request)
-        } catch let urlError as URLError {
-            throw SocialError.offline(
-                "Unable to reach SeeLumi server (\(urlError.localizedDescription)). Local Study Tracking remains active."
-            )
         } catch {
+            if SocialError.isCancellation(error) {
+                throw CancellationError()
+            }
+            if let urlError = error as? URLError {
+                throw SocialError.offline(
+                    "Unable to reach SeeLumi server (\(urlError.localizedDescription)). Local Study Tracking remains active."
+                )
+            }
             throw SocialError.offline(
                 "Network unavailable. Switched to Local Study Tracking Only mode."
             )

@@ -56,6 +56,11 @@ public struct NotchEdgeSnapResult: Equatable, Sendable {
     }
 }
 
+public enum NotchDragDestination: Equatable, Sendable {
+    case edge(NotchEdgeSnapResult)
+    case floating(posX: Double, posY: Double)
+}
+
 // MARK: - Deterministic Click vs Drag Pointer Tracker
 
 public enum NotchPointerInteractionAction: Equatable, Sendable {
@@ -117,7 +122,8 @@ public struct NotchPointerInteractionTracker: Equatable, Sendable {
 // MARK: - NotchGeometryEngine 4-Edge & Inclusive Hitbox Extensions
 
 extension NotchGeometryEngine {
-    public static let topEdgeMagneticPullThreshold: CGFloat = 32
+    public static let topEdgeMagneticPullThreshold: CGFloat = notchSnapThreshold
+    public static let edgeSnapZoneThreshold: CGFloat = notchSnapThreshold
 
     public static func expandDirection(for dockMode: NotchDockMode) -> NotchExpandDirection {
         switch dockMode {
@@ -156,7 +162,8 @@ extension NotchGeometryEngine {
         capsuleSize: CGSize,
         screenFrame: CGRect,
         visibleFrame: CGRect,
-        notchSnapThreshold: CGFloat = topEdgeMagneticPullThreshold
+        notchSnapThreshold: CGFloat = topEdgeMagneticPullThreshold,
+        canvasSize: CGSize? = nil
     ) -> NotchEdgeSnapResult {
         let clampedX = min(max(capsuleCenter.x, screenFrame.minX), screenFrame.maxX)
         let clampedY = min(max(capsuleCenter.y, screenFrame.minY), screenFrame.maxY)
@@ -193,7 +200,8 @@ extension NotchGeometryEngine {
             offset: rawOffset,
             capsuleSize: capsuleSize,
             screenFrame: screenFrame,
-            visibleFrame: visibleFrame
+            visibleFrame: visibleFrame,
+            canvasSize: canvasSize
         )
 
         var snappedToNotch = false
@@ -250,16 +258,69 @@ extension NotchGeometryEngine {
         )
     }
 
+    /// Resolves a free drag drop into either an edge dock (when within `snapThreshold` of any screen edge)
+    /// or a clamped floating position inside `visibleFrame`.
+    public static func resolveDragDestination(
+        capsuleCenter: CGPoint,
+        capsuleSize: CGSize,
+        screenFrame: CGRect,
+        visibleFrame: CGRect,
+        snapThreshold: CGFloat = edgeSnapZoneThreshold,
+        canvasSize: CGSize? = nil
+    ) -> NotchDragDestination {
+        let halfW = capsuleSize.width / 2.0
+        let halfH = capsuleSize.height / 2.0
+
+        let distTop = max(0, screenFrame.maxY - (capsuleCenter.y + halfH))
+        let distBottom = min(
+            max(0, (capsuleCenter.y - halfH) - screenFrame.minY),
+            max(0, (capsuleCenter.y - halfH) - visibleFrame.minY)
+        )
+        let distLeft = max(0, (capsuleCenter.x - halfW) - visibleFrame.minX)
+        let distRight = max(0, visibleFrame.maxX - (capsuleCenter.x + halfW))
+
+        let nearestEdgeDist = min(distTop, distBottom, distLeft, distRight)
+        if nearestEdgeDist <= snapThreshold {
+            let snap = snapToNearestEdge(
+                capsuleCenter: capsuleCenter,
+                capsuleSize: capsuleSize,
+                screenFrame: screenFrame,
+                visibleFrame: visibleFrame,
+                notchSnapThreshold: snapThreshold,
+                canvasSize: canvasSize
+            )
+            return .edge(snap)
+        }
+
+        let rawPosX = capsuleCenter.x - screenFrame.midX
+        let rawPosY = max(3, screenFrame.maxY - (capsuleCenter.y + halfH))
+        let effectiveSize = CGSize(
+            width: max(capsuleSize.width, canvasSize?.width ?? capsuleSize.width),
+            height: max(capsuleSize.height, canvasSize?.height ?? capsuleSize.height)
+        )
+        let clamped = clampStoredPosition(
+            posX: Double(rawPosX),
+            posY: Double(rawPosY),
+            capsuleSize: effectiveSize,
+            screenFrame: screenFrame,
+            visibleFrame: visibleFrame
+        )
+        return .floating(posX: clamped.posX, posY: max(3, clamped.posY))
+    }
+
     public static func clampStoredEdgePosition(
         edge: NotchDockEdge,
         offset: Double,
         capsuleSize: CGSize,
         screenFrame: CGRect,
-        visibleFrame: CGRect
+        visibleFrame: CGRect,
+        canvasSize: CGSize? = nil
     ) -> Double {
         switch edge {
         case .top, .bottom:
-            let halfW = capsuleSize.width / 2.0 + 12.0
+            let capsuleHalfW = capsuleSize.width / 2.0 + 12.0
+            let expandedHalfW = (canvasSize?.width ?? 518.0) / 2.0
+            let halfW = min(max(capsuleHalfW, expandedHalfW), visibleFrame.width / 2.0)
             let minCX = visibleFrame.minX + halfW
             let maxCX = visibleFrame.maxX - halfW
             let rawCX = screenFrame.midX + CGFloat(offset)
@@ -267,7 +328,9 @@ extension NotchGeometryEngine {
             return Double((clampedCX - screenFrame.midX).rounded())
 
         case .left, .right:
-            let halfH = min(max(capsuleSize.height / 2.0, 48.0), max(48.0, visibleFrame.height * 0.35))
+            let baseHalfH = min(max(capsuleSize.height / 2.0, 48.0), max(48.0, visibleFrame.height * 0.35))
+            let expandedHalfH = (canvasSize?.height ?? 450.0) / 2.0
+            let halfH = min(max(baseHalfH, expandedHalfH), visibleFrame.height / 2.0)
             let minCY = visibleFrame.minY + halfH
             let maxCY = visibleFrame.maxY - halfH
             let rawCY = screenFrame.midY + CGFloat(offset)

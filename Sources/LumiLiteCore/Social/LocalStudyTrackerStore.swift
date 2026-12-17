@@ -201,7 +201,7 @@ public final class LocalStudyTrackerStore {
         let totalMinutes = Int(current.accumulatedSeconds / 60.0)
         let deltaMinutes = max(0, totalMinutes - current.flushedMinutesToDay)
         if deltaMinutes > 0 {
-            addMinutesInternal(deltaMinutes, subject: current.subject, on: now, userId: userId)
+            addMinutesAcrossMidnight(deltaMinutes, subject: current.subject, from: segmentStart, to: now, userId: userId)
             current.flushedMinutesToDay += deltaMinutes
         }
 
@@ -235,7 +235,8 @@ public final class LocalStudyTrackerStore {
         now: Date = Date()
     ) -> StudySessionRecord? {
         guard var current = activeSession else { return nil }
-        if let segmentStart = current.activeSegmentStartedAt {
+        let activeSegmentStart = current.activeSegmentStartedAt
+        if let segmentStart = activeSegmentStart {
             current.accumulatedSeconds += max(0, now.timeIntervalSince(segmentStart))
             current.activeSegmentStartedAt = nil
         }
@@ -243,7 +244,13 @@ public final class LocalStudyTrackerStore {
         let totalMinutes = Int(((current.accumulatedSeconds + 1.0) / 60.0).rounded(.down))
         let remainingDelta = max(0, totalMinutes - current.flushedMinutesToDay)
         if remainingDelta > 0 {
-            addMinutesInternal(remainingDelta, subject: current.subject, on: now, userId: userId)
+            addMinutesAcrossMidnight(
+                remainingDelta,
+                subject: current.subject,
+                from: activeSegmentStart ?? current.startedAt,
+                to: now,
+                userId: userId
+            )
             current.flushedMinutesToDay += remainingDelta
         }
 
@@ -375,7 +382,91 @@ public final class LocalStudyTrackerStore {
         }.sorted { $0.day < $1.day }
     }
 
+    /// Reconciles an orphaned `activeSession` loaded from disk when no timer is running (e.g. after crash/quit).
+    /// Flushes only previously accumulated time without fabricating elapsed time across the offline gap.
+    public func reconcileStaleActiveSession(userId: String = "local") {
+        guard var stale = activeSession else { return }
+        stale.activeSegmentStartedAt = nil
+        let endedAt = stale.startedAt.addingTimeInterval(stale.accumulatedSeconds)
+        let totalMinutes = Int(stale.accumulatedSeconds / 60.0)
+        let remainingDelta = max(0, totalMinutes - stale.flushedMinutesToDay)
+        if remainingDelta > 0 {
+            addMinutesAcrossMidnight(remainingDelta, subject: stale.subject, from: stale.startedAt, to: endedAt, userId: userId)
+            stale.flushedMinutesToDay += remainingDelta
+        }
+        if totalMinutes >= 1 {
+            let record = StudySessionRecord(
+                id: stale.id,
+                userId: userId,
+                mode: stale.mode,
+                label: stale.label,
+                startedAt: stale.startedAt,
+                endedAt: endedAt,
+                minutes: totalMinutes,
+                together: stale.together,
+                groupId: stale.groupId,
+                note: nil
+            )
+            sessions.insert(record, at: 0)
+            if sessions.count > Self.historyLimit {
+                sessions = Array(sessions.prefix(Self.historyLimit))
+            }
+        }
+        activeSession = nil
+        persistToDisk()
+    }
+
     // MARK: - Private Helpers
+
+    private func addMinutesAcrossMidnight(
+        _ deltaMinutes: Int,
+        subject: String?,
+        from segmentStart: Date,
+        to end: Date,
+        userId: String
+    ) {
+        guard deltaMinutes > 0 else { return }
+        guard end > segmentStart, !calendar.isDate(segmentStart, inSameDayAs: end) else {
+            addMinutesInternal(deltaMinutes, subject: subject, on: end, userId: userId)
+            return
+        }
+
+        var slices: [(dayStart: Date, seconds: TimeInterval)] = []
+        var cursor = segmentStart
+        while cursor < end {
+            let dayStart = calendar.startOfDay(for: cursor)
+            guard let nextMidnight = calendar.date(byAdding: .day, value: 1, to: dayStart) else {
+                slices.append((dayStart, end.timeIntervalSince(cursor)))
+                break
+            }
+            let sliceEnd = min(end, nextMidnight)
+            let sec = max(0, sliceEnd.timeIntervalSince(cursor))
+            if sec > 0 {
+                slices.append((dayStart, sec))
+            }
+            cursor = sliceEnd
+        }
+
+        let totalSeconds = slices.reduce(0.0) { $0 + $1.seconds }
+        guard totalSeconds > 0, !slices.isEmpty else {
+            addMinutesInternal(deltaMinutes, subject: subject, on: end, userId: userId)
+            return
+        }
+
+        var allocated = 0
+        for (index, slice) in slices.enumerated() {
+            let mins: Int
+            if index == slices.count - 1 {
+                mins = max(0, deltaMinutes - allocated)
+            } else {
+                mins = max(0, min(deltaMinutes - allocated, Int((Double(deltaMinutes) * (slice.seconds / totalSeconds)).rounded())))
+            }
+            if mins > 0 {
+                addMinutesInternal(mins, subject: subject, on: slice.dayStart, userId: userId)
+                allocated += mins
+            }
+        }
+    }
 
     private func addMinutesInternal(_ minutes: Int, subject: String?, on date: Date, userId: String) {
         let key = SocialDateCodec.dayKey(for: date, calendar: calendar)
@@ -424,6 +515,9 @@ public final class LocalStudyTrackerStore {
         self.daysByKey = snapshot.daysByKey
         self.sessions = snapshot.sessions
         self.activeSession = snapshot.activeSession
+        if self.activeSession != nil {
+            reconcileStaleActiveSession()
+        }
     }
 
     private func persistToDisk() {

@@ -28,13 +28,14 @@ public final class ClipboardHistoryStore {
         NSPasteboard.PasteboardType("com.typeit4me.clipping")
     ]
 
-    private static let secretPrefixes: [String] = [
+    private nonisolated static let secretPrefixes: [String] = [
         "sk-", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxa-", "xoxp-", "AKIA", "eyJ", "AIza", "sb_secret_", "sbp_"
     ]
 
     public private(set) var entries: [ClipboardEntry] = []
     public private(set) var isEnabled: Bool = true
     public private(set) var isPaused: Bool = false
+    public private(set) var isSuspended: Bool = false
     public private(set) var skipSecrets: Bool = true
     public private(set) var autoClearMinutes: Int = 5
 
@@ -57,17 +58,60 @@ public final class ClipboardHistoryStore {
         reconcileTimers()
     }
 
+    /// Temporarily suspends clipboard polling and auto-clear timers (e.g. display sleep or screen lock)
+    /// without altering the user's `isPaused` preference.
+    public func pause() {
+        guard !isSuspended else { return }
+        isSuspended = true
+        stopPollTimer()
+        stopAutoClearTimer()
+    }
+
+    /// Resumes clipboard monitoring after system wake/unlock and purges any entries that expired while suspended.
+    public func resume(now: Date = Date()) {
+        guard isSuspended else { return }
+        isSuspended = false
+        purgeExpired(now: now)
+        reconcileTimers(now: now)
+    }
+
     public func stop() {
         stopPollTimer()
         stopAutoClearTimer()
     }
 
-    public static func shouldSkipSecret(_ text: String) -> Bool {
+    nonisolated public static func shouldSkipSecret(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return true }
 
+        // Block PEM private keys regardless of length or newlines.
+        if trimmed.contains("-----BEGIN ") && trimmed.contains("PRIVATE KEY-----") {
+            return true
+        }
+
+        // Block Bearer authorization tokens even though they contain whitespace.
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("bearer ") || lower.hasPrefix("authorization: bearer ") {
+            let token = trimmed.components(separatedBy: .whitespaces).last ?? ""
+            if token.count >= 8 {
+                return true
+            }
+        }
+
         for prefix in secretPrefixes where trimmed.hasPrefix(prefix) {
             return true
+        }
+
+        // Allow ordinary URLs (without embedded credentials) and file paths.
+        if let url = URL(string: trimmed),
+           let scheme = url.scheme?.lowercased(),
+           ["http", "https", "ftp", "file", "mailto"].contains(scheme),
+           url.user == nil,
+           url.password == nil {
+            return false
+        }
+        if trimmed.hasPrefix("/") || trimmed.hasPrefix("~/") || trimmed.hasPrefix("./") || trimmed.hasPrefix("../") {
+            return false
         }
 
         // Password heuristic: 8..200 chars, no whitespace, >= 3 of 4 character classes
@@ -102,7 +146,7 @@ public final class ClipboardHistoryStore {
         if entries.count > Self.maxItems {
             entries = Array(entries.prefix(Self.maxItems))
         }
-        reconcileAutoClearTimer()
+        reconcileAutoClearTimer(now: now)
         return true
     }
 
@@ -127,17 +171,17 @@ public final class ClipboardHistoryStore {
         guard autoClearMinutes > 0 else { return }
         let cutoff = TimeInterval(autoClearMinutes * 60)
         entries.removeAll { now.timeIntervalSince($0.createdAt) >= cutoff }
-        reconcileAutoClearTimer()
+        reconcileAutoClearTimer(now: now)
     }
 
-    private func reconcileTimers() {
-        if isEnabled && !isPaused {
+    private func reconcileTimers(now: Date = Date()) {
+        if isEnabled && !isPaused && !isSuspended {
             lastChangeCount = NSPasteboard.general.changeCount
             startPollTimerIfNeeded()
         } else {
             stopPollTimer()
         }
-        reconcileAutoClearTimer()
+        reconcileAutoClearTimer(now: now)
     }
 
     private func startPollTimerIfNeeded() {
@@ -157,18 +201,24 @@ public final class ClipboardHistoryStore {
         pollTimer = nil
     }
 
-    private func reconcileAutoClearTimer() {
-        guard !entries.isEmpty && autoClearMinutes > 0 else {
-            stopAutoClearTimer()
+    /// One-shot auto-clear timer: scheduled only when entries exist, firing at the earliest entry's expiry.
+    private func reconcileAutoClearTimer(now: Date = Date()) {
+        stopAutoClearTimer()
+        guard !isSuspended, !entries.isEmpty, autoClearMinutes > 0 else {
             return
         }
-        guard autoClearTimer == nil else { return }
-        let timer = Timer(timeInterval: 10.0, repeats: true) { [weak self] _ in
+        let cutoff = TimeInterval(autoClearMinutes * 60)
+        let earliest = entries.map(\.createdAt).min() ?? now
+        let remaining = cutoff - now.timeIntervalSince(earliest)
+        let delay = max(0.5, remaining)
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.purgeExpired()
+                guard let self else { return }
+                self.autoClearTimer = nil
+                self.purgeExpired()
             }
         }
-        timer.tolerance = 2.0
+        timer.tolerance = min(5.0, max(0.5, delay * 0.1))
         RunLoop.main.add(timer, forMode: .common)
         autoClearTimer = timer
     }
@@ -179,7 +229,7 @@ public final class ClipboardHistoryStore {
     }
 
     private func checkPasteboard() {
-        guard isEnabled && !isPaused else {
+        guard isEnabled && !isPaused && !isSuspended else {
             stopPollTimer()
             return
         }

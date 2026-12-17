@@ -61,7 +61,9 @@ public final class KeychainE2EEKeyStore: E2EEKeyStore, @unchecked Sendable {
     }
 
     public func deleteAll() throws {
-        let status = SecItemDelete(baseQuery(nil) as CFDictionary)
+        var q = baseQuery(nil)
+        q[kSecMatchLimit as String] = kSecMatchLimitAll
+        let status = SecItemDelete(q as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw SocialError.keychainError(status) }
     }
 }

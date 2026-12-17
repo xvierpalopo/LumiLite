@@ -519,7 +519,11 @@ public enum CampusExtrasParser {
         for (key, value) in bundle["roles"] as? [String: Any] ?? [:] {
             guard let cid = Int(key), let course = byID[cid], let d = sub(value),
                   let roles = try? parseRoleShortNames(d) else { continue }
-            snapshot.teachingByCourseKey[course.identityKey] = TARoleDetector.isTeaching(roleShortNames: roles)
+            let isTeaching = TARoleDetector.isTeaching(roleShortNames: roles)
+            snapshot.teachingByCourseKey[course.identityKey] = isTeaching
+            if !CourseIdentity.normalizedName(CourseIdentity.baseName(course.fullName)).isEmpty {
+                snapshot.teachingByCourseKey[CourseIdentity.nameKey(course.fullName)] = isTeaching
+            }
         }
 
         snapshot.forumPosts.sort { $0.postedAt > $1.postedAt }
@@ -580,7 +584,11 @@ public extension MoodleRESTClient {
                 function: "core_user_get_course_user_profiles",
                 params: [("userlist[0][userid]", String(userID)), ("userlist[0][courseid]", String(course.id))]
             ), let roles = try? CampusExtrasParser.parseRoleShortNames(data) {
-                snapshot.teachingByCourseKey[course.identityKey] = TARoleDetector.isTeaching(roleShortNames: roles)
+                let isTeaching = TARoleDetector.isTeaching(roleShortNames: roles)
+                snapshot.teachingByCourseKey[course.identityKey] = isTeaching
+                if !CourseIdentity.normalizedName(CourseIdentity.baseName(course.fullName)).isEmpty {
+                    snapshot.teachingByCourseKey[CourseIdentity.nameKey(course.fullName)] = isTeaching
+                }
             }
         }
         if !gradesOK && !courses.isEmpty { unavailable.append("grades") }

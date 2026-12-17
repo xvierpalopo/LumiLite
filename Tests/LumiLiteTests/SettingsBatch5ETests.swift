@@ -90,7 +90,7 @@ private final class StubServer: @unchecked Sendable {
     private let lock = NSLock()
 
     func fetch(_ request: URLRequest) async throws -> (Data, URLResponse) {
-        lock.lock(); requests.append(request); lock.unlock()
+        lock.withLock { requests.append(request) }
         if let error { throw error }
         let key = request.url!.path + (request.url!.query.map { "?" + $0 } ?? "")
         let (code, body) = routes[key] ?? (404, "{}")

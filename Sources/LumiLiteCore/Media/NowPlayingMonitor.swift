@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ImageIO
 import Observation
 
 @MainActor
@@ -66,22 +67,28 @@ public final class NowPlayingMonitor {
 
     private let lyricsClient: LRCLIBClient
     private let appleScriptQueue = DispatchQueue(label: "com.lumilite.applescript", qos: .userInitiated)
-    private var observers: [NSObjectProtocol] = []
-    private var syncTimer: Timer?
-    private var lyricsDebounceTask: Task<Void, Never>?
-    private var artworkTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
+    @ObservationIgnored private nonisolated(unsafe) var syncTimer: Timer?
+    @ObservationIgnored private nonisolated(unsafe) var lyricsDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var artworkTask: Task<Void, Never>?
     private var artworkCache: [URL: (NSImage, Double?)] = [:]
+    private var artworkCacheOrder: [URL] = []
+    private let maxArtworkCacheEntries = 24
     private var lastFetchedTrackKey: String?
     private var lastControlDate: Date = .distantPast
+    private var controlEpoch: UInt64 = 0
     private var isStarted = false
     private var lyricCursor = LyricLineCursor()
     private var lyricsGate = LyricsRequestGate()
 
+    /// ASCII Unit Separator (0x1F): avoids splitting track metadata that legitimately contains "||".
+    private static let fieldSeparator = "\u{1F}"
+
     /// In-process AppleEvent resync state (no subprocesses). Polling piggybacks on `syncTimer`,
     /// so it only exists while playing with lyrics visible, and stops with it.
     private var resyncInFlight = false
-    private var resyncWorkItems: [DispatchWorkItem] = []
-    private var automationDenied = false
+    @ObservationIgnored private nonisolated(unsafe) var resyncWorkItems: [DispatchWorkItem] = []
+    private var deniedSources: Set<MediaSource> = []
     private var ticksSinceResync = 0
     /// `syncTimer` ticks every 0.25 s; 16 ticks ≈ one lightweight drift check every 4 s.
     private let driftCheckEveryTicks = 16
@@ -90,8 +97,25 @@ public final class NowPlayingMonitor {
 
     private let controlGracePeriod: TimeInterval = 1.5
 
+    public var currentControlEpoch: UInt64 { controlEpoch }
+
+    public func isAutomationDenied(for source: MediaSource) -> Bool {
+        deniedSources.contains(source)
+    }
+
     public init(lyricsClient: LRCLIBClient = LRCLIBClient()) {
         self.lyricsClient = lyricsClient
+    }
+
+    deinit {
+        let center = DistributedNotificationCenter.default()
+        for observer in observers {
+            center.removeObserver(observer)
+        }
+        syncTimer?.invalidate()
+        resyncWorkItems.forEach { $0.cancel() }
+        lyricsDebounceTask?.cancel()
+        artworkTask?.cancel()
     }
 
     public func start() {
@@ -146,11 +170,12 @@ public final class NowPlayingMonitor {
         guard let track = state.track, track.source != .none else { return }
         let clamped = min(max(0, seconds), max(track.duration, 0))
         lastControlDate = Date()
+        controlEpoch &+= 1
         let formatted = String(format: "%.2f", clamped)
         let command = track.source == .spotify
             ? "tell application \"Spotify\" to set player position to \(formatted)"
             : "tell application \"Music\" to set player position to \(formatted)"
-        runAppleScript(command, bundleID: bundleID(for: track.source))
+        runAppleScript(command, source: track.source)
 
         state = state.reanchored(to: clamped)
         currentPosition = clamped
@@ -191,10 +216,11 @@ public final class NowPlayingMonitor {
     public func togglePlayPause() {
         guard let source = state.track?.source, source != .none else { return }
         lastControlDate = Date()
+        controlEpoch &+= 1
         let command = source == .spotify
             ? "tell application \"Spotify\" to playpause"
             : "tell application \"Music\" to playpause"
-        runAppleScript(command, bundleID: bundleID(for: source))
+        runAppleScript(command, source: source)
 
         // Optimistic toggle: freeze on pause, resume from the frozen point (pause gap never counted).
         if state.playbackState == .playing {
@@ -211,22 +237,57 @@ public final class NowPlayingMonitor {
     public func nextTrack() {
         guard let source = state.track?.source, source != .none else { return }
         lastControlDate = Date()
+        controlEpoch &+= 1
         let command = source == .spotify
             ? "tell application \"Spotify\" to next track"
             : "tell application \"Music\" to next track"
-        runAppleScript(command, bundleID: bundleID(for: source))
+        runAppleScript(command, source: source)
         scheduleResync(after: [0.3, 1.0])
     }
 
     public func previousTrack() {
         guard let source = state.track?.source, source != .none else { return }
         lastControlDate = Date()
+        controlEpoch &+= 1
         let command = source == .spotify
             ? "tell application \"Spotify\" to previous track"
             : "tell application \"Music\" to previous track"
-        runAppleScript(command, bundleID: bundleID(for: source))
+        runAppleScript(command, source: source)
         // Back at >3 s restarts the same track; Spotify often sends no notification for that.
         scheduleResync(after: [0.25, 1.0])
+    }
+
+    /// Test helpers for per-player Automation denial, delimiter parsing, and drift-check race protection.
+    public func recordAutomationErrorForTesting(_ errorNumber: Int?, source: MediaSource) {
+        if errorNumber == -1743 {
+            deniedSources.insert(source)
+        }
+    }
+
+    public func shouldAcceptResyncResult(capturedEpoch: UInt64, isDriftCheck: Bool) -> Bool {
+        !isDriftCheck || capturedEpoch == controlEpoch
+    }
+
+    public static func parseDelimitedFields(_ output: String) -> [String] {
+        output.components(separatedBy: fieldSeparator)
+    }
+
+    /// Downsamples artwork image data off the main thread to keep memory usage bounded.
+    public nonisolated static func downsampleArtwork(data: Data, maxPixelSize: Int = 160) -> NSImage? {
+        let cfData = data as CFData
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let imageSource = CGImageSourceCreateWithData(cfData, sourceOptions as CFDictionary) {
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(32, maxPixelSize)
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(imageSource, 0, thumbOptions as CFDictionary) {
+                return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+            }
+        }
+        return NSImage(data: data)
     }
 
     private func handleNotification(source: MediaSource, userInfo: [AnyHashable: Any]?, now: Date = Date()) {
@@ -366,7 +427,7 @@ public final class NowPlayingMonitor {
             guard !Task.isCancelled else { return }
 
             await MainActor.run { [weak self] in
-                self?.applyLyricsResponse(token: token, trackKey: key, result: result, now: Date())
+                _ = self?.applyLyricsResponse(token: token, trackKey: key, result: result, now: Date())
             }
         }
     }
@@ -433,13 +494,14 @@ public final class NowPlayingMonitor {
         updateActiveLyric(at: pos)
 
         // Lightweight drift check: only while playing, lyrics visible, synced lyrics loaded.
-        // Catches Back / seek / restart done in Spotify itself or via media keys, which Spotify
-        // frequently does not announce with a fresh PlaybackStateChanged.
+        // Skip during control grace so a scheduled drift check cannot race with Back/Seek.
         ticksSinceResync += 1
         if ticksSinceResync >= driftCheckEveryTicks {
             ticksSinceResync = 0
-            if case .loaded(let result) = lyricsState, result.hasSyncedLyrics {
-                resyncFromPlayer()
+            if Date().timeIntervalSince(lastControlDate) >= controlGracePeriod,
+               case .loaded(let result) = lyricsState,
+               result.hasSyncedLyrics {
+                resyncFromPlayer(isDriftCheck: true)
             }
         }
     }
@@ -484,19 +546,22 @@ public final class NowPlayingMonitor {
     }
 
     /// Reads the real player state/position off the main thread and feeds it through the same
-    /// reconciliation path as a notification. Coalesced; disabled for good if Automation is denied.
-    private func resyncFromPlayer() {
-        guard sideEffectsEnabled, !automationDenied, !resyncInFlight,
+    /// reconciliation path as a notification. Coalesced; per-player Automation denial prevents repeat prompts.
+    private func resyncFromPlayer(isDriftCheck: Bool = false) {
+        guard sideEffectsEnabled, !resyncInFlight,
               let source = state.track?.source, source != .none,
+              !deniedSources.contains(source),
               isAppRunning(bundleID: bundleID(for: source)) else { return }
 
         let appName = source == .spotify ? "Spotify" : "Music"
+        let capturedEpoch = controlEpoch
         let script = """
         tell application "\(appName)"
             with timeout of 2 seconds
                 if player state is stopped then return "STOPPED"
+                set sep to character id 31
                 set t to current track
-                return (player state as string) & "||" & (name of t) & "||" & (artist of t) & "||" & (album of t) & "||" & ((duration of t) as string) & "||" & ((player position) as string)
+                return (player state as string) & sep & (name of t) & sep & (artist of t) & sep & (album of t) & sep & ((duration of t) as string) & sep & ((player position) as string)
             end timeout
         end tell
         """
@@ -510,8 +575,11 @@ public final class NowPlayingMonitor {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.resyncInFlight = false
-                if errorNumber == -1743 { // errAEEventNotPermitted: stop asking.
-                    self.automationDenied = true
+                if errorNumber == -1743 { // errAEEventNotPermitted: stop asking this player.
+                    self.deniedSources.insert(source)
+                    return
+                }
+                guard self.shouldAcceptResyncResult(capturedEpoch: capturedEpoch, isDriftCheck: isDriftCheck) else {
                     return
                 }
                 guard let output else { return }
@@ -519,12 +587,14 @@ public final class NowPlayingMonitor {
                     self.handleNotification(source: source, userInfo: ["Player State": "Stopped"])
                     return
                 }
-                let parts = output.components(separatedBy: "||")
+                let parts = Self.parseDelimitedFields(output)
                 guard parts.count >= 6 else { return }
                 let rawDur = Double(parts[4].replacingOccurrences(of: ",", with: ".")) ?? 0
                 guard let pos = Double(parts[5].replacingOccurrences(of: ",", with: ".")) else { return }
-                // Bypass the control-grace filter: this read is authoritative.
-                self.lastControlDate = .distantPast
+                // Bypass the control-grace filter only when no newer user control superseded this read.
+                if capturedEpoch == self.controlEpoch {
+                    self.lastControlDate = .distantPast
+                }
                 self.handleNotification(source: source, userInfo: [
                     "Player State": parts[0].lowercased().contains("play") ? "Playing" : "Paused",
                     "Name": parts[1],
@@ -539,6 +609,10 @@ public final class NowPlayingMonitor {
 
     private func loadArtworkIfNeeded(from url: URL, expectedKey: String) {
         if let cached = artworkCache[url] {
+            if let idx = artworkCacheOrder.firstIndex(of: url) {
+                artworkCacheOrder.remove(at: idx)
+            }
+            artworkCacheOrder.append(url)
             artworkImage = cached.0
             dominantHue = cached.1
             return
@@ -548,14 +622,16 @@ public final class NowPlayingMonitor {
         artworkTask = Task { [weak self] in
             do {
                 let (data, _) = try await URLSession.shared.data(from: url)
-                guard !Task.isCancelled, let image = NSImage(data: data) else { return }
+                guard !Task.isCancelled, let image = Self.downsampleArtwork(data: data, maxPixelSize: 160) else { return }
                 let hue = ArtworkColorExtractor.dominantHue(from: image)
                 await MainActor.run { [weak self] in
                     guard let self, self.state.track?.identityKey == expectedKey else { return }
-                    if self.artworkCache.count > 24 {
-                        self.artworkCache.removeAll()
+                    while self.artworkCache.count >= self.maxArtworkCacheEntries, let oldest = self.artworkCacheOrder.first {
+                        self.artworkCacheOrder.removeFirst()
+                        self.artworkCache.removeValue(forKey: oldest)
                     }
                     self.artworkCache[url] = (image, hue)
+                    self.artworkCacheOrder.append(url)
                     self.artworkImage = image
                     self.dominantHue = hue
                 }
@@ -574,22 +650,28 @@ public final class NowPlayingMonitor {
     }
 
     private func enrichMetadataIfRunning(source: MediaSource, expectedKey: String) {
-        guard isAppRunning(bundleID: bundleID(for: source)) else { return }
+        guard sideEffectsEnabled, !deniedSources.contains(source), isAppRunning(bundleID: bundleID(for: source)) else { return }
         let script: String
         switch source {
         case .spotify:
             script = """
             tell application "Spotify"
-                set p to player position
-                set u to artwork url of current track
-                return (p as string) & "||" & u
+                with timeout of 2 seconds
+                    set sep to character id 31
+                    set p to player position
+                    set u to artwork url of current track
+                    return (p as string) & sep & u
+                end timeout
             end tell
             """
         case .appleMusic:
             script = """
             tell application "Music"
-                set p to player position
-                return (p as string) & "||"
+                with timeout of 2 seconds
+                    set sep to character id 31
+                    set p to player position
+                    return (p as string) & sep
+                end timeout
             end tell
             """
         case .none:
@@ -598,17 +680,21 @@ public final class NowPlayingMonitor {
 
         appleScriptQueue.async { [weak self] in
             var errorDict: NSDictionary?
-            guard let appleScript = NSAppleScript(source: script),
-                  let output = appleScript.executeAndReturnError(&errorDict).stringValue else {
-                return
-            }
-            let parts = output.components(separatedBy: "||")
-            let pos = Double(parts.first?.replacingOccurrences(of: ",", with: ".") ?? "")
-            let urlString = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
-            let artworkURL = urlString.isEmpty ? nil : URL(string: urlString)
+            let output = NSAppleScript(source: script)?.executeAndReturnError(&errorDict).stringValue
+            let errorNumber = errorDict?[NSAppleScript.errorNumber] as? Int
 
             Task { @MainActor [weak self] in
-                guard let self, self.state.track?.identityKey == expectedKey else { return }
+                guard let self else { return }
+                if errorNumber == -1743 {
+                    self.deniedSources.insert(source)
+                    return
+                }
+                guard let output, self.state.track?.identityKey == expectedKey else { return }
+                let parts = Self.parseDelimitedFields(output)
+                let pos = Double(parts.first?.replacingOccurrences(of: ",", with: ".") ?? "")
+                let urlString = parts.count > 1 ? parts[1].trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                let artworkURL = urlString.isEmpty ? nil : URL(string: urlString)
+
                 if let pos {
                     self.state.anchorPosition = pos
                     self.state.anchorDate = Date()
@@ -624,35 +710,42 @@ public final class NowPlayingMonitor {
     }
 
     private func fetchSnapshotFromRunningApp(source: MediaSource) {
+        guard sideEffectsEnabled, !deniedSources.contains(source) else { return }
         let script: String
         switch source {
         case .spotify:
             script = """
             tell application "Spotify"
-                if player state is stopped then return "STOPPED"
-                set st to (player state as string)
-                set t to current track
-                set nm to name of t
-                set ar to artist of t
-                set al to album of t
-                set du to duration of t
-                set ps to player position
-                set aw to artwork url of t
-                return st & "||" & nm & "||" & ar & "||" & al & "||" & (du as string) & "||" & (ps as string) & "||" & aw
+                with timeout of 2 seconds
+                    if player state is stopped then return "STOPPED"
+                    set sep to character id 31
+                    set st to (player state as string)
+                    set t to current track
+                    set nm to name of t
+                    set ar to artist of t
+                    set al to album of t
+                    set du to duration of t
+                    set ps to player position
+                    set aw to artwork url of t
+                    return st & sep & nm & sep & ar & sep & al & sep & (du as string) & sep & (ps as string) & sep & aw
+                end timeout
             end tell
             """
         case .appleMusic:
             script = """
             tell application "Music"
-                if player state is stopped then return "STOPPED"
-                set st to (player state as string)
-                set t to current track
-                set nm to name of t
-                set ar to artist of t
-                set al to album of t
-                set du to duration of t
-                set ps to player position
-                return st & "||" & nm & "||" & ar & "||" & al & "||" & (du as string) & "||" & (ps as string) & "||"
+                with timeout of 2 seconds
+                    if player state is stopped then return "STOPPED"
+                    set sep to character id 31
+                    set st to (player state as string)
+                    set t to current track
+                    set nm to name of t
+                    set ar to artist of t
+                    set al to album of t
+                    set du to duration of t
+                    set ps to player position
+                    return st & sep & nm & sep & ar & sep & al & sep & (du as string) & sep & (ps as string) & sep
+                end timeout
             end tell
             """
         case .none:
@@ -661,35 +754,38 @@ public final class NowPlayingMonitor {
 
         appleScriptQueue.async { [weak self] in
             var errorDict: NSDictionary?
-            guard let appleScript = NSAppleScript(source: script),
-                  let output = appleScript.executeAndReturnError(&errorDict).stringValue,
-                  output != "STOPPED" else {
-                return
-            }
-            let parts = output.components(separatedBy: "||")
-            guard parts.count >= 6 else { return }
-
-            let rawState = parts[0].lowercased()
-            let playbackState: PlaybackState = rawState.contains("play") ? .playing : .paused
-            let title = parts[1]
-            let artist = parts[2]
-            let album = parts[3]
-            let rawDur = Double(parts[4].replacingOccurrences(of: ",", with: ".")) ?? 0
-            let duration = rawDur > 10_000 ? rawDur / 1000.0 : rawDur
-            let pos = Double(parts[5].replacingOccurrences(of: ",", with: ".")) ?? 0
-            let artURL = parts.count > 6 && !parts[6].isEmpty ? URL(string: parts[6]) : nil
-
-            let track = NowPlayingTrack(
-                title: title,
-                artist: artist,
-                album: album,
-                duration: duration,
-                artworkURL: artURL,
-                source: source
-            )
+            let output = NSAppleScript(source: script)?.executeAndReturnError(&errorDict).stringValue
+            let errorNumber = errorDict?[NSAppleScript.errorNumber] as? Int
 
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                if errorNumber == -1743 {
+                    self.deniedSources.insert(source)
+                    return
+                }
+                guard let output, output != "STOPPED" else { return }
+                let parts = Self.parseDelimitedFields(output)
+                guard parts.count >= 6 else { return }
+
+                let rawState = parts[0].lowercased()
+                let playbackState: PlaybackState = rawState.contains("play") ? .playing : .paused
+                let title = parts[1]
+                let artist = parts[2]
+                let album = parts[3]
+                let rawDur = Double(parts[4].replacingOccurrences(of: ",", with: ".")) ?? 0
+                let duration = rawDur > 10_000 ? rawDur / 1000.0 : rawDur
+                let pos = Double(parts[5].replacingOccurrences(of: ",", with: ".")) ?? 0
+                let artURL = parts.count > 6 && !parts[6].isEmpty ? URL(string: parts[6]) : nil
+
+                let track = NowPlayingTrack(
+                    title: title,
+                    artist: artist,
+                    album: album,
+                    duration: duration,
+                    artworkURL: artURL,
+                    source: source
+                )
+
                 self.state = NowPlayingState(
                     track: track,
                     playbackState: playbackState,
@@ -706,11 +802,22 @@ public final class NowPlayingMonitor {
         }
     }
 
-    private func runAppleScript(_ source: String, bundleID: String) {
-        guard isAppRunning(bundleID: bundleID) else { return }
-        appleScriptQueue.async {
+    private func runAppleScript(_ command: String, source: MediaSource) {
+        guard sideEffectsEnabled, !deniedSources.contains(source), isAppRunning(bundleID: bundleID(for: source)) else { return }
+        let wrapped = """
+        with timeout of 2 seconds
+            \(command)
+        end timeout
+        """
+        appleScriptQueue.async { [weak self] in
             var errorDict: NSDictionary?
-            NSAppleScript(source: source)?.executeAndReturnError(&errorDict)
+            NSAppleScript(source: wrapped)?.executeAndReturnError(&errorDict)
+            let errorNumber = errorDict?[NSAppleScript.errorNumber] as? Int
+            if errorNumber == -1743 {
+                Task { @MainActor [weak self] in
+                    self?.deniedSources.insert(source)
+                }
+            }
         }
     }
 

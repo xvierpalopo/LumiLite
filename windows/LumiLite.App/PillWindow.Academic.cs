@@ -20,6 +20,8 @@ public sealed partial class PillWindow
     private ScheduleScope _scope = ScheduleScope.Today;
     private DayOfWeek _selectedDay = DateTime.Now.DayOfWeek == DayOfWeek.Sunday ? DayOfWeek.Monday : DateTime.Now.DayOfWeek;
     private bool _syncRunning;
+    private CancellationTokenSource? _syncCts;
+    private int _campusGeneration;
 
     private CampusSyncOptions SyncOptions => new(_settings.Campus, _settings.Faculty, _settings.IncludeUIEmas3, _settings.IncludeItbTeams);
 
@@ -164,7 +166,7 @@ public sealed partial class PillWindow
     private void UpdateDeadlineUi()
     {
         var state = CurrentDeadline;
-        var lang = AppLanguage.En;
+        var lang = _settings.Language;
         DeadlineHeadline.Text = state.Deadline is { } d
             ? $"{d.Title} · {FormatRemaining(state.Remaining)} — {state.Tier.EffectiveMood(_settings.LumiCalm).Tagline(lang)}"
             : AllDeadlines.Count == 0 ? "No assignments yet. Open Academic → Sync Now." : DeadlineUrgencyTier.AllClear.Tagline(lang);
@@ -203,21 +205,27 @@ public sealed partial class PillWindow
     {
         if (_syncRunning) return;
         _syncRunning = true;
+        var syncCampus = _settings.Campus;
+        var generation = _campusGeneration;
+        var syncCts = new CancellationTokenSource();
+        _syncCts = syncCts;
         UpdateAcademicUi();
         var plan = CampusSyncPlanner.Build(SyncOptions);
         try
         {
-            var capture = await EphemeralWebSyncWindow.RunAsync(plan, text => DispatcherQueue.TryEnqueue(() => SyncStatusText.Text = text));
+            var capture = await EphemeralWebSyncWindow.RunAsync(plan, text => DispatcherQueue.TryEnqueue(() => SyncStatusText.Text = text), syncCts.Token);
+            if (generation != _campusGeneration || _settings.Campus != syncCampus) return;
+
             if (capture.EdunexToken is { Length: > 0 } token)
             {
                 SecretStore.Save(CampusCredentials.EdunexToken, token); // DPAPI CurrentUser; never written to JSON or logs.
             }
 
-            var previous = _campusCache;
+            var previous = _campusCache?.Campus == syncCampus ? _campusCache : null;
             var deadlines = capture.Deadlines.ToList();
             _campusCache = new CampusCache
             {
-                Campus = _settings.Campus,
+                Campus = syncCampus,
                 Sessions = capture.ScheduleSynced ? capture.Sessions : previous?.Sessions ?? [],
                 Deadlines = deadlines.Count > 0 || capture.CompletedSteps.Count > 0 ? deadlines : previous?.Deadlines ?? [],
                 SyncedAt = capture.ScheduleSynced ? DateTimeOffset.Now : previous?.SyncedAt,
@@ -228,12 +236,20 @@ public sealed partial class PillWindow
         }
         catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException or System.Runtime.InteropServices.COMException or IOException)
         {
-            SettingsStatus.Text = ex is OperationCanceledException ? "Sync cancelled. The sign-in window's data was erased." : "Sync failed. The sign-in window's data was erased; try again.";
+            SettingsStatus.Text = ex is OperationCanceledException
+                ? "Sync cancelled. The sign-in window's data was erased."
+                : ex is InvalidOperationException && !string.IsNullOrWhiteSpace(ex.Message)
+                    ? ex.Message
+                    : "Sync failed. The sign-in window's data was erased; try again.";
         }
         finally
         {
+            if (ReferenceEquals(_syncCts, syncCts)) _syncCts = null;
+            syncCts.Dispose();
             _syncRunning = false;
         }
+
+        if (generation != _campusGeneration || _settings.Campus != syncCampus) return;
 
         await RefreshDeadlinesWithoutWindowAsync();
         UpdateAcademicUi();
@@ -243,16 +259,20 @@ public sealed partial class PillWindow
     /// <summary>Token-based refreshes that need no browser window: Edunex API (ITB) and the optional Moodle key.</summary>
     private async Task RefreshDeadlinesWithoutWindowAsync()
     {
+        var generation = _campusGeneration;
+        var campus = _settings.Campus;
         _edunexDeadlines = [];
-        if (_settings.Campus == CampusKind.ITB && SecretStore.Load(CampusCredentials.EdunexToken) is { } token)
+        if (campus == CampusKind.ITB && SecretStore.Load(CampusCredentials.EdunexToken) is { } token)
         {
             try
             {
-                _edunexDeadlines = await new EdunexClient(Http).FetchAllDeadlinesAsync(token);
+                var fetched = await new EdunexClient(Http).FetchAllDeadlinesAsync(token);
+                if (generation != _campusGeneration || _settings.Campus != campus) return;
+                _edunexDeadlines = fetched;
             }
             catch (EdunexException ex)
             {
-                if (ex.IsUnauthorized) SecretStore.Delete(CampusCredentials.EdunexToken);
+                if (ex.IsUnauthorized && generation == _campusGeneration) SecretStore.Delete(CampusCredentials.EdunexToken);
             }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException)
             {
@@ -261,6 +281,7 @@ public sealed partial class PillWindow
         }
 
         await SyncMoodleKeyAsync();
+        if (generation != _campusGeneration || _settings.Campus != campus) return;
         UpdateAcademicUi();
         UpdateDeadlineUi();
     }
@@ -366,6 +387,8 @@ public sealed partial class PillWindow
             }
 
             var result = _campusSwitch.Finish(deleteBox.IsChecked == true);
+            _campusGeneration++;
+            _syncCts?.Cancel();
             foreach (var name in result.SecretsToDelete) SecretStore.Delete(name);
             if (result.ClearCachedSchedule) LocalStorage.DeleteCampusCache(current.Campus);
             _settings = _settings with { Campus = result.Target.Campus, Faculty = result.Target.Faculty };

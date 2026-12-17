@@ -44,6 +44,10 @@ internal static class NativeMethods
     [DllImport("gdi32.dll")]
     public static extern IntPtr CreateRoundRectRgn(int x1, int y1, int x2, int y2, int cx, int cy);
 
+    [DllImport("gdi32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool DeleteObject(IntPtr hObject);
+
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static extern bool GetCursorPos(out POINT lpPoint);
@@ -85,7 +89,12 @@ internal static class NativeMethods
     public static void ApplyRoundedRegion(IntPtr hwnd, int width, int height, int radius)
     {
         var region = CreateRoundRectRgn(0, 0, width + 1, height + 1, radius * 2, radius * 2);
-        SetWindowRgn(hwnd, region, true); // The system owns the region after this call.
+        if (region == IntPtr.Zero) return;
+        if (SetWindowRgn(hwnd, region, true) == 0)
+        {
+            // The system owns the region only when SetWindowRgn succeeds; free it on failure.
+            DeleteObject(region);
+        }
     }
 
     public static (int X, int Y) CursorPosition() => GetCursorPos(out var p) ? (p.X, p.Y) : (0, 0);

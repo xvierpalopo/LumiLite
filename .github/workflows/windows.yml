@@ -52,21 +52,15 @@ jobs:
           path: windows/TestResults/*.trx
           if-no-files-found: ignore
 
-  app-build:
-    name: WinUI 3 app (${{ matrix.platform }})
+  installer:
+    # Same artifact as release.yml: framework-dependent win-x64 publish (EnableMsixTooling=true in the
+    # csproj), Windows App SDK version check across csproj/Program.cs/LumiLite.iss, then iscc.
+    name: Installer (win-x64, framework-dependent)
     runs-on: windows-latest
     needs: core-tests
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: x64
-            rid: win-x64
-          - platform: ARM64
-            rid: win-arm64
     defaults:
       run:
-        working-directory: windows
+        shell: pwsh
     steps:
       - uses: actions/checkout@v4
 
@@ -74,27 +68,34 @@ jobs:
         with:
           dotnet-version: "9.0.x"
 
-      - name: Restore
-        run: dotnet restore LumiLite.App/LumiLite.App.csproj -r ${{ matrix.rid }} -p:Platform=${{ matrix.platform }}
-
-      - name: Build
-        run: dotnet build LumiLite.App/LumiLite.App.csproj --configuration Release --no-restore -r ${{ matrix.rid }} -p:Platform=${{ matrix.platform }}
-
-      - name: Publish (unpackaged, self-contained)
-        run: dotnet publish LumiLite.App/LumiLite.App.csproj --configuration Release -r ${{ matrix.rid }} -p:Platform=${{ matrix.platform }} --self-contained true -o publish/${{ matrix.rid }}
-
       - name: Static guardrails
-        shell: pwsh
+        working-directory: windows
         run: |
           $src = Get-ChildItem -Recurse -Include *.cs -Path LumiLite.Core, LumiLite.App
           $hits = $src | Select-String -Pattern 'Process\.Start', 'ProcessStartInfo', 'osascript', 'pmset', 'Thread\.Sleep\(', '0\.0\.0\.0', 'IPAddress\.Any', '/Users/[A-Za-z]', '[A-Za-z]:\\Users\\'
           if ($hits) { $hits | ForEach-Object { Write-Host $_ }; throw "Guardrail violation: subprocess, sleep-polling, wildcard bind or local path found." }
           Write-Host "Guardrails OK"
 
-      - name: Upload app
+      - name: Build LumiLite-Setup.exe
+        run: |
+          # Tests already ran in core-tests; the script still checks the Windows App SDK version match.
+          ./windows/scripts/build-installer.ps1 -Version 0.0.0 -InformationalVersion "0.0.0-ci.${{ github.run_number }}" -SkipTests
+
+      - name: Verify installer
+        run: |
+          $setup = 'windows/dist/LumiLite-Setup.exe'
+          if (-not (Test-Path $setup)) { throw "Missing $setup" }
+          if (-not (Test-Path "$setup.sha256")) { throw "Missing $setup.sha256" }
+          $mb = (Get-Item $setup).Length / 1MB
+          Write-Host ("LumiLite-Setup.exe size: {0:N2} MB" -f $mb)
+          if ($mb -gt 40) { Write-Host "::warning::LumiLite-Setup.exe is $([math]::Round($mb,1)) MB; expected well under 40 MB for a framework-dependent build." }
+
+      - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
-          name: LumiLite-${{ matrix.rid }}
-          path: windows/publish/${{ matrix.rid }}
+          name: LumiLite-Setup-ci
+          path: |
+            windows/dist/LumiLite-Setup.exe
+            windows/dist/LumiLite-Setup.exe.sha256
           if-no-files-found: error
           retention-days: 14

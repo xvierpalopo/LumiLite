@@ -49,7 +49,8 @@ public final class PrompterController {
     public private(set) var offset: Double = 0
     public private(set) var contentHeight: Double = 0
     public private(set) var viewportHeight: Double = 0
-    public private(set) var isVisible: Bool = false
+    public private(set) var visibleCount: Int = 0
+    public var isVisible: Bool { visibleCount > 0 }
 
     public var frameDriver: (any PrompterFrameDriver)? {
         didSet {
@@ -161,12 +162,32 @@ public final class PrompterController {
 
     // MARK: Visibility & geometry
 
+    /// Reference-counted visibility for overlapping surfaces (e.g. inline ↔ fullscreen).
+    public func beginVisible() {
+        let wasVisible = isVisible
+        visibleCount += 1
+        if !wasVisible {
+            reconcileDriver()
+        }
+    }
+
+    /// Releases one visibility reference; pauses playback and stops the driver only when count reaches 0.
+    public func endVisible() {
+        guard visibleCount > 0 else { return }
+        visibleCount -= 1
+        if !isVisible {
+            if state == .playing { state = .paused }
+            reconcileDriver()
+        }
+    }
+
     /// Called on appear/disappear of the prompter page or its window. Hiding pauses playback.
     public func setVisible(_ visible: Bool) {
-        guard visible != isVisible else { return }
-        isVisible = visible
-        if !visible && state == .playing { state = .paused }
-        reconcileDriver()
+        if visible {
+            beginVisible()
+        } else {
+            endVisible()
+        }
     }
 
     public func updateGeometry(contentHeight: Double, viewportHeight: Double) {

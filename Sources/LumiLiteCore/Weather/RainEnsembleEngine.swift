@@ -93,8 +93,11 @@ public enum RainEnsembleEngine {
         windows: [RainWindow],
         now: Date = Date(),
         upcomingClassName: String? = nil,
-        upcomingClassStart: Date? = nil
+        upcomingClassStart: Date? = nil,
+        language: AppLanguage = .en,
+        utcOffsetSeconds: Int? = nil
     ) -> RainAlertSummary {
+        let isID = language == .id
         let relevant = windows.filter { $0.end > now && $0.start <= now.addingTimeInterval(8 * 3600) }
         let primaryWindow = relevant.first(where: { $0.isConfident }) ?? relevant.first
 
@@ -107,37 +110,63 @@ public enum RainEnsembleEngine {
                 window.start <= classStart.addingTimeInterval(3600) && window.end >= classStart.addingTimeInterval(-1800)
             }
             if classOverlap != nil {
-                umbrellaPrompt = "Bring an umbrella to \(className)"
+                umbrellaPrompt = isID ? "Bawa payung untuk \(className)" : "Bring an umbrella to \(className)"
             }
         }
 
         guard let window = primaryWindow else {
             return RainAlertSummary(
-                headline: "No rain expected for the next 8 hours",
-                detail: "Clear conditions across ensemble forecasts.",
+                headline: isID ? "Tidak ada hujan diperkirakan dalam 8 jam ke depan" : "No rain expected for the next 8 hours",
+                detail: isID ? "Kondisi cerah menurut prakiraan ansambel." : "Clear conditions across ensemble forecasts.",
                 window: nil,
                 umbrellaClassPrompt: umbrellaPrompt
             )
         }
 
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = utcOffsetSeconds.flatMap { TimeZone(secondsFromGMT: $0) } ?? .current
         formatter.dateFormat = "HH:mm"
         let endStr = formatter.string(from: window.end)
         let agreementLabel: String = {
             if window.totalSources > 1 {
-                return "\(window.agreeingSources) of \(window.totalSources) forecasts"
+                return isID
+                    ? "\(window.agreeingSources) dari \(window.totalSources) prakiraan"
+                    : "\(window.agreeingSources) of \(window.totalSources) forecasts"
             }
             let pct = Int((window.maxChance * 100).rounded())
-            return "\(pct)% model agreement"
+            return isID ? "kesepakatan model \(pct)%" : "\(pct)% model agreement"
+        }()
+
+        let intensityWord: String = {
+            if !isID { return window.intensity.shortWord }
+            switch window.intensity {
+            case .light: return "ringan"
+            case .moderate: return "sedang"
+            case .heavy: return "lebat"
+            }
+        }()
+        let intensityTitle: String = {
+            if !isID { return window.intensity.rawValue }
+            switch window.intensity {
+            case .light: return "Hujan ringan"
+            case .moderate: return "Hujan sedang"
+            case .heavy: return "Hujan lebat"
+            }
         }()
 
         if window.start <= now {
             let minutesLeft = max(1, (window.end.timeIntervalSince(now)) / 60.0)
+            let whenLeft = relativeMinutesText(minutesLeft, isID: isID)
             let headline: String
             if window.isConfident {
-                headline = "Raining now (\(window.intensity.shortWord)). It should stop \(relativeMinutesText(minutesLeft)), around \(endStr)."
+                headline = isID
+                    ? "Sedang hujan (\(intensityWord)). Diperkirakan reda \(whenLeft), sekitar \(endStr)."
+                    : "Raining now (\(intensityWord)). It should stop \(whenLeft), around \(endStr)."
             } else {
-                headline = "\(window.intensity.rawValue) possible now (\(agreementLabel)), until about \(endStr)."
+                headline = isID
+                    ? "\(intensityTitle) berpotensi sekarang (\(agreementLabel)), hingga sekitar \(endStr)."
+                    : "\(intensityTitle) possible now (\(agreementLabel)), until about \(endStr)."
             }
             return RainAlertSummary(
                 headline: headline,
@@ -148,12 +177,16 @@ public enum RainEnsembleEngine {
         }
 
         let minutesUntil = max(1, (window.start.timeIntervalSince(now)) / 60.0)
-        let whenText = relativeMinutesText(minutesUntil)
+        let whenText = relativeMinutesText(minutesUntil, isID: isID)
         let headline: String
         if window.isConfident {
-            headline = "Rain \(whenText) (\(window.intensity.shortWord)), easing around \(endStr)."
+            headline = isID
+                ? "Hujan \(whenText) (\(intensityWord)), mereda sekitar \(endStr)."
+                : "Rain \(whenText) (\(intensityWord)), easing around \(endStr)."
         } else {
-            headline = "\(window.intensity.rawValue) possible \(whenText) (\(agreementLabel)), until about \(endStr)."
+            headline = isID
+                ? "\(intensityTitle) berpotensi \(whenText) (\(agreementLabel)), hingga sekitar \(endStr)."
+                : "\(intensityTitle) possible \(whenText) (\(agreementLabel)), until about \(endStr)."
         }
 
         return RainAlertSummary(
@@ -164,18 +197,18 @@ public enum RainEnsembleEngine {
         )
     }
 
-    private static func relativeMinutesText(_ minutes: Double) -> String {
-        if minutes <= 3 { return "in a few minutes" }
+    private static func relativeMinutesText(_ minutes: Double, isID: Bool) -> String {
+        if minutes <= 3 { return isID ? "dalam beberapa menit" : "in a few minutes" }
         if minutes < 50 {
             let rounded = max(5, Int((minutes / 5.0).rounded()) * 5)
-            return "in \(rounded) minutes"
+            return isID ? "dalam \(rounded) menit" : "in \(rounded) minutes"
         }
-        if minutes < 80 { return "in about an hour" }
+        if minutes < 80 { return isID ? "sekitar 1 jam lagi" : "in about an hour" }
         let halfHours = (minutes / 30.0).rounded() / 2.0
         if halfHours.truncatingRemainder(dividingBy: 1) == 0 {
-            return "in about \(Int(halfHours)) hours"
+            return isID ? "sekitar \(Int(halfHours)) jam lagi" : "in about \(Int(halfHours)) hours"
         }
-        return "in about \(Int(floor(halfHours)))½ hours"
+        return isID ? "sekitar \(Int(floor(halfHours)))½ jam lagi" : "in about \(Int(floor(halfHours)))½ hours"
     }
 
     private static func findNearestBMKG(for date: Date, in bmkgSlots: [BMKGForecastSlot]) -> BMKGForecastSlot? {

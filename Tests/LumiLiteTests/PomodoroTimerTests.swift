@@ -28,23 +28,26 @@ struct PomodoroTimerTests {
         #expect(!timer.hasActiveTimer)
     }
 
-    @Test("Skip advances cycles to long break after four focus sessions")
+    @Test("Completed focus cycles advance to long break after four focus sessions while skip does not inflate count")
     func skipAdvancesCyclesToLongBreakAfterFourFocusSessions() {
         let config = PomodoroConfig(focusDuration: 600, shortBreakDuration: 120, longBreakDuration: 300, cyclesBeforeLongBreak: 4, soundEnabled: false)
         let timer = PomodoroTimer(config: config)
 
         for cycle in 1...3 {
             #expect(timer.phase == .focus)
-            timer.skipPhase()
+            timer.start()
+            timer.tick(now: Date().addingTimeInterval(601))
             #expect(timer.completedFocusSessions == cycle)
             #expect(timer.phase == .shortBreak)
             timer.skipPhase()
         }
 
         #expect(timer.phase == .focus)
-        timer.skipPhase()
+        timer.start()
+        timer.tick(now: Date().addingTimeInterval(601))
         #expect(timer.completedFocusSessions == 4)
         #expect(timer.phase == .longBreak)
+        timer.stopSession()
     }
 
     @Test("PomodoroTimer emits start, pause, resume, and finish study transitions for LocalStudyTrackerStore")

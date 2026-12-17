@@ -91,6 +91,11 @@ open class MoodleLMSProvider: LMSProvider {
     private let cache: LMSOfflineCache
     private let syncEngine: (any EphemeralWebSyncRunning)?
 
+    private let credentialRestore: CampusCredentialRestore
+    /// Background Keychain read started by `init` (`.background` only); tests await it.
+    public private(set) var credentialRestoreTask: Task<Void, Never>?
+    public func waitForCredentialRestore() async { await credentialRestoreTask?.value }
+
     private var syncTimer: Timer?
     private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
@@ -106,8 +111,10 @@ open class MoodleLMSProvider: LMSProvider {
         tokenStore: any LMSTokenStore = KeychainLMSTokenStore(),
         cache: LMSOfflineCache = LMSOfflineCache(),
         transport: any URLDataTransport = URLSession.shared,
-        syncEngine: (any EphemeralWebSyncRunning)? = nil
+        syncEngine: (any EphemeralWebSyncRunning)? = nil,
+        credentialRestore: CampusCredentialRestore = .immediate
     ) {
+        self.credentialRestore = credentialRestore
         self.campus = campus
         self.baseURL = baseURL
         self.tokenStore = tokenStore
@@ -126,7 +133,9 @@ open class MoodleLMSProvider: LMSProvider {
     // MARK: - LMSProvider Protocol
 
     public func connect() async throws {
-        guard let stored = try tokenStore.load(for: campus) else {
+        let store = tokenStore
+        let campus = self.campus
+        guard let stored = try await CampusKeychainRead.offMainThrowing({ try store.load(for: campus) }) else {
             connectionState = .disconnected
             return
         }
@@ -277,7 +286,9 @@ open class MoodleLMSProvider: LMSProvider {
     }
 
     public func fetchDeadlines() async throws -> [AcademicDeadline] {
-        guard let stored = try tokenStore.load(for: campus) else {
+        let store = tokenStore
+        let campus = self.campus
+        guard let stored = try await CampusKeychainRead.offMainThrowing({ try store.load(for: campus) }) else {
             connectionState = .disconnected
             return []
         }
@@ -332,6 +343,9 @@ open class MoodleLMSProvider: LMSProvider {
             }
             throw error
         } catch {
+            if SocialError.isCancellation(error) || Task.isCancelled {
+                return deadlines
+            }
             lastError = error.localizedDescription
             throw error
         }
@@ -340,7 +354,10 @@ open class MoodleLMSProvider: LMSProvider {
     /// Inbox, grades, forum posts and TA roles via the stored Moodle token (REST mode only).
     /// Returns nil when there is no token (ephemeral SSO mode gets extras from the WebView bundle).
     public func fetchCampusExtrasWithToken(since: Date?, now: Date = Date()) async -> CampusExtrasSnapshot? {
-        guard let stored = try? tokenStore.load(for: campus), !stored.token.isEmpty else { return nil }
+        let store = tokenStore
+        let campus = self.campus
+        guard let stored = await CampusKeychainRead.offMain({ try? store.load(for: campus) }),
+              !stored.token.isEmpty else { return nil }
         let userID: Int
         if let cached = stored.userId {
             userID = cached
@@ -444,16 +461,32 @@ open class MoodleLMSProvider: LMSProvider {
             self.accountFullName = cached.fullName
         }
 
-        if let stored = try? tokenStore.load(for: campus), !stored.token.isEmpty {
-            self.accountFullName = stored.fullName ?? self.accountFullName
-            self.activeAuthMode = .restToken
-            self.connectionState = .connected(accountLabel: stored.accountLabel)
-        } else if let cached, cached.isEphemeralSSOSync {
+        if let cached, cached.isEphemeralSSOSync {
             self.activeAuthMode = .ephemeralWebView
             self.connectionState = .connected(accountLabel: cached.accountLabel)
         } else {
             self.activeAuthMode = nil
             self.connectionState = .disconnected
+        }
+
+        let store = tokenStore
+        let campus = self.campus
+        let read: @Sendable () -> LMSStoredCredentials? = { try? store.load(for: campus) }
+        let apply: (LMSStoredCredentials?) -> Void = { [weak self] stored in
+            guard let self, let stored, !stored.token.isEmpty else { return }
+            self.accountFullName = stored.fullName ?? self.accountFullName
+            self.activeAuthMode = .restToken
+            self.connectionState = .connected(accountLabel: stored.accountLabel)
+        }
+        guard credentialRestore == .background else { return apply(read()) }
+        let initial = connectionState
+        credentialRestoreTask = Task { [weak self] in
+            let stored = await CampusKeychainRead.offMain(read)
+            guard let self, self.connectionState == initial else { return }
+            apply(stored)
+            if self.isBackgroundSyncRunning, self.isConnected {
+                await self.syncIfConnected(force: false)
+            }
         }
     }
 
@@ -482,7 +515,8 @@ public final class SceleUIProvider: MoodleLMSProvider {
         tokenStore: any LMSTokenStore = KeychainLMSTokenStore(),
         cache: LMSOfflineCache = LMSOfflineCache(),
         transport: any URLDataTransport = URLSession.shared,
-        syncEngine: (any EphemeralWebSyncRunning)? = nil
+        syncEngine: (any EphemeralWebSyncRunning)? = nil,
+        credentialRestore: CampusCredentialRestore = .immediate
     ) {
         super.init(
             campus: .ui,
@@ -490,7 +524,8 @@ public final class SceleUIProvider: MoodleLMSProvider {
             tokenStore: tokenStore,
             cache: cache,
             transport: transport,
-            syncEngine: syncEngine
+            syncEngine: syncEngine,
+            credentialRestore: credentialRestore
         )
     }
 }
@@ -502,7 +537,8 @@ public final class ElokUGMProvider: MoodleLMSProvider {
         tokenStore: any LMSTokenStore = KeychainLMSTokenStore(),
         cache: LMSOfflineCache = LMSOfflineCache(),
         transport: any URLDataTransport = URLSession.shared,
-        syncEngine: (any EphemeralWebSyncRunning)? = nil
+        syncEngine: (any EphemeralWebSyncRunning)? = nil,
+        credentialRestore: CampusCredentialRestore = .immediate
     ) {
         super.init(
             campus: .ugm,
@@ -510,7 +546,8 @@ public final class ElokUGMProvider: MoodleLMSProvider {
             tokenStore: tokenStore,
             cache: cache,
             transport: transport,
-            syncEngine: syncEngine
+            syncEngine: syncEngine,
+            credentialRestore: credentialRestore
         )
     }
 }

@@ -160,7 +160,7 @@ public final class PomodoroTimer {
         if hadActiveSession {
             onStudyTransition?(.finish, currentPhase)
         }
-        advancePhase(recordCompletion: phase == .focus)
+        advancePhase(recordCompletion: false)
         if hadActiveSession && autoAdvance {
             start()
             onPhaseAdvanced?(phase, completedFocusSessions)
@@ -192,7 +192,13 @@ public final class PomodoroTimer {
     }
 
     public func stop() {
+        let hadActiveSession = isActive
+        let currentPhase = phase
         stopTimer()
+        runState = .idle
+        if hadActiveSession {
+            onStudyTransition?(.finish, currentPhase)
+        }
     }
 
     /// Advances the clock; exposed for deterministic tests.
@@ -232,7 +238,7 @@ public final class PomodoroTimer {
         if remaining <= 0.05 {
             stopTimer()
             let finishedPhase = phase
-            if config.soundEnabled {
+            if config.soundEnabled && onPhaseCompleted == nil {
                 NSSound(named: NSSound.Name("Glass"))?.play()
             }
             onStudyTransition?(.finish, finishedPhase)
@@ -252,7 +258,7 @@ public final class PomodoroTimer {
 
         switch phase {
         case .focus:
-            if completedFocusSessions > 0 && completedFocusSessions.isMultiple(of: config.cyclesBeforeLongBreak) {
+            if recordCompletion && completedFocusSessions > 0 && completedFocusSessions.isMultiple(of: config.cyclesBeforeLongBreak) {
                 phase = .longBreak
             } else {
                 phase = .shortBreak

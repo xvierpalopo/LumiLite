@@ -1,9 +1,20 @@
 import LumiLiteCore
+import Observation
 import SwiftUI
+
+/// Central power gate allowing NotchViewModel to freeze all EqualizerView timers (0 FPS)
+/// when Smart Mode hides the pill or when the display sleeps / screen locks.
+@MainActor
+@Observable
+public final class EqualizerPowerGate {
+    public static let shared = EqualizerPowerGate()
+    public var isSuppressed: Bool = false
+    private init() {}
+}
 
 /// Native 3-style equalizer (`bars`, `wave`, `pulse`) matching lumi-ui-spec.md §2.3 & §4.1.
 /// Power guardrail: strictly NO `.repeatForever` or `TimelineView`.
-/// Uses a lifecycle-scoped timer ONLY while `isAnimating == true`, dropping to 0 FPS when paused/hidden.
+/// Uses a lifecycle-scoped timer ONLY while `isAnimating == true` and not suppressed, dropping to 0 FPS when paused/hidden.
 public struct EqualizerView: View {
     public let style: EqualizerStyle
     public let color: Color
@@ -11,6 +22,10 @@ public struct EqualizerView: View {
 
     @State private var step: Int = 0
     @State private var timer: Timer?
+
+    private var effectiveAnimating: Bool {
+        isAnimating && !EqualizerPowerGate.shared.isSuppressed
+    }
 
     private static let barPatterns: [[CGFloat]] = [
         [0.35, 0.88, 0.52, 0.72],
@@ -39,12 +54,12 @@ public struct EqualizerView: View {
             }
         }
         .onAppear { reconcileTimer() }
-        .onChange(of: isAnimating) { _, _ in reconcileTimer() }
+        .onChange(of: effectiveAnimating) { _, _ in reconcileTimer() }
         .onDisappear { stopTimer() }
     }
 
     private var barsView: some View {
-        let heights = isAnimating
+        let heights = effectiveAnimating
             ? Self.barPatterns[step % Self.barPatterns.count]
             : [0.25, 0.25, 0.25, 0.25]
 
@@ -60,8 +75,9 @@ public struct EqualizerView: View {
     }
 
     private var waveView: some View {
-        let phase = isAnimating ? Double(step % 8) * (.pi / 4.0) : 0
-        return WavePath(phase: phase, amplitude: isAnimating ? 4.2 : 0.6)
+        // Monotonic phase avoids backwards jump every 8 steps when wrapping mod 8.
+        let phase = effectiveAnimating ? Double(step) * (.pi / 4.0) : 0
+        return WavePath(phase: phase, amplitude: effectiveAnimating ? 4.2 : 0.6)
             .stroke(color, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
             .frame(width: 22, height: 14)
             .animation(.easeInOut(duration: 0.16), value: step)
@@ -71,7 +87,7 @@ public struct EqualizerView: View {
         let activeIdx = step % 3
         return HStack(spacing: 3) {
             ForEach(0..<3, id: \.self) { idx in
-                let active = isAnimating && idx == activeIdx
+                let active = effectiveAnimating && idx == activeIdx
                 Circle()
                     .fill(color.opacity(active ? 1.0 : 0.45))
                     .frame(width: 4.5, height: 4.5)
@@ -83,14 +99,14 @@ public struct EqualizerView: View {
     }
 
     private func reconcileTimer() {
-        guard isAnimating else {
+        guard effectiveAnimating else {
             stopTimer()
             return
         }
         guard timer == nil else { return }
         let t = Timer(timeInterval: 0.18, repeats: true) { _ in
             Task { @MainActor in
-                step = (step + 1) % 24
+                step &+= 1
             }
         }
         t.tolerance = 0.04

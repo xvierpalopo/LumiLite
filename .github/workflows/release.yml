@@ -43,7 +43,12 @@ jobs:
         run: swift test
 
       - name: Bundle LumiLite.app
-        run: bash scripts/bundle-app.sh release
+        run: |
+          if [[ "$RELEASE_TAG" == v* ]]; then
+            LUMI_APP_VERSION="${RELEASE_TAG#v}" bash scripts/bundle-app.sh release
+          else
+            bash scripts/bundle-app.sh release
+          fi
 
       - name: Verify bundle
         run: |
@@ -52,9 +57,14 @@ jobs:
           test -f "$APP/Contents/Resources/AppIcon.icns"
           ICON="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$APP/Contents/Info.plist")"
           [ "$ICON" = "AppIcon" ] || { echo "CFBundleIconFile is '$ICON', expected AppIcon" >&2; exit 1; }
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+          if [[ "$RELEASE_TAG" == v* ]] && [ "$VERSION" != "${RELEASE_TAG#v}" ]; then
+            echo "CFBundleShortVersionString is '$VERSION', expected '${RELEASE_TAG#v}'" >&2
+            exit 1
+          fi
           lipo -archs "$APP/Contents/MacOS/LumiLite"
           codesign --verify --deep --strict "$APP"
-          echo "Bundle OK (version $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist"))"
+          echo "Bundle OK (version $VERSION)"
 
       - name: Package .zip and .dmg
         run: |
@@ -110,6 +120,14 @@ jobs:
       - name: Test
         run: dotnet test windows/LumiLite.Tests/LumiLite.Tests.csproj --configuration Release
 
+      - name: Static guardrails
+        working-directory: windows
+        run: |
+          $src = Get-ChildItem -Recurse -Include *.cs -Path LumiLite.Core, LumiLite.App
+          $hits = $src | Select-String -Pattern 'Process\.Start', 'ProcessStartInfo', 'osascript', 'pmset', 'Thread\.Sleep\(', '0\.0\.0\.0', 'IPAddress\.Any', '/Users/[A-Za-z]', '[A-Za-z]:\\Users\\'
+          if ($hits) { $hits | ForEach-Object { Write-Host $_ }; throw "Guardrail violation: subprocess, sleep-polling, wildcard bind or local path found." }
+          Write-Host "Guardrails OK"
+
       - name: Build LumiLite-Setup.exe
         run: |
           $tag = $env:RELEASE_TAG
@@ -137,7 +155,6 @@ jobs:
           name: release-windows
           path: |
             windows/dist/LumiLite-Setup.exe
-            windows/dist/LumiLite-Setup.exe.sha256
             windows/dist/SHA256SUMS-windows.txt
           if-no-files-found: error
           retention-days: 7

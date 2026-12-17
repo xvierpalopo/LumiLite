@@ -34,15 +34,51 @@ function Invoke-Checked([string]$what, [scriptblock]$cmd) {
     if ($LASTEXITCODE -ne 0) { throw "$what failed (exit code $LASTEXITCODE)." }
 }
 
-# 1. The Windows App SDK major.minor in the .csproj must match what the installer downloads and Program.cs bootstraps.
+# 1. The Windows App SDK version, runtime minimum hex, and CrashGuard must stay consistent across csproj, Program.cs, CrashGuard.cs and LumiLite.iss.
 $sdkVersion = (Select-Xml -Path $appProj -XPath "//PackageReference[@Include='Microsoft.WindowsAppSDK']").Node.Version
-$sdkMajorMinor = ($sdkVersion -split '\.')[0..1] -join '.'
-$issMajorMinor = [regex]::Match((Get-Content $issFile -Raw), '#define WinAppSdkMajorMinor "([^"]+)"').Groups[1].Value
-$programMajorMinor = [regex]::Match((Get-Content (Join-Path $windowsDir 'LumiLite.App\Program.cs') -Raw), 'WindowsAppSdkLabel = "([^"]+)"').Groups[1].Value
+$sdkParts = $sdkVersion -split '\.'
+$sdkMajorMinor = $sdkParts[0..1] -join '.'
+$issRaw = Get-Content $issFile -Raw
+$programFile = Join-Path $windowsDir 'LumiLite.App\Program.cs'
+$programRaw = Get-Content $programFile -Raw
+$crashGuardFile = Join-Path $windowsDir 'LumiLite.App\Diagnostics\CrashGuard.cs'
+
+$issMajorMinor = [regex]::Match($issRaw, '#define WinAppSdkMajorMinor "([^"]+)"').Groups[1].Value
+$programMajorMinor = [regex]::Match($programRaw, 'WindowsAppSdkLabel = "([^"]+)"').Groups[1].Value
 if ($sdkMajorMinor -ne $issMajorMinor -or $sdkMajorMinor -ne $programMajorMinor) {
     throw "Windows App SDK mismatch: csproj $sdkVersion, LumiLite.iss $issMajorMinor, Program.cs $programMajorMinor."
 }
-Write-Host "Windows App SDK $sdkVersion (runtime $sdkMajorMinor) - consistent across csproj, Program.cs and LumiLite.iss"
+
+$expectedMajorMinorHex = ('0x{0:X4}{1:X4}' -f [uint16]$sdkParts[0], [uint16]$sdkParts[1])
+$programMajorMinorHex = [regex]::Match($programRaw, 'WindowsAppSdkMajorMinor\s*=\s*(0x[0-9A-Fa-f]+)').Groups[1].Value
+if (-not $programMajorMinorHex -or ([uint32]$programMajorMinorHex -ne [uint32]$expectedMajorMinorHex)) {
+    throw "Program.cs WindowsAppSdkMajorMinor mismatch: expected $expectedMajorMinorHex for $sdkMajorMinor, got '$programMajorMinorHex'."
+}
+
+$issMinVersion = [regex]::Match($issRaw, '#define WinAppRuntimeMinVersion "([^"]+)"').Groups[1].Value
+if ($issMinVersion -notmatch '^(\d+)\.(\d+)\.(\d+)\.(\d+)$') {
+    throw "Invalid WinAppRuntimeMinVersion in LumiLite.iss: '$issMinVersion'."
+}
+$expectedMinHex = ('0x{0:X4}{1:X4}{2:X4}{3:X4}' -f [uint16]$Matches[1], [uint16]$Matches[2], [uint16]$Matches[3], [uint16]$Matches[4])
+$programMinHex = [regex]::Match($programRaw, 'MinRuntimeVersion\s*=\s*(0x[0-9A-Fa-f]+)').Groups[1].Value
+if (-not $programMinHex -or ([uint64]$programMinHex -ne [uint64]$expectedMinHex)) {
+    throw "Program.cs MinRuntimeVersion mismatch: expected $expectedMinHex (from LumiLite.iss $issMinVersion), got '$programMinHex'."
+}
+
+if (-not (Test-Path $crashGuardFile)) {
+    throw "Missing required startup crash guard: $crashGuardFile"
+}
+if ($programRaw -notmatch 'CrashGuard\.Install\(') {
+    throw "Program.cs must invoke CrashGuard.Install() before bootstrapping WinUI."
+}
+$crashGuardRaw = Get-Content $crashGuardFile -Raw
+$issRuntimeUrl = [regex]::Match($issRaw, '#define WinAppRuntimeUrl "([^"]+)"').Groups[1].Value
+$crashGuardRuntimeUrl = [regex]::Match($crashGuardRaw, 'WindowsAppRuntimeUrl\s*=\s*"([^"]+)"').Groups[1].Value
+if (-not $crashGuardRuntimeUrl -or $crashGuardRuntimeUrl -ne $issRuntimeUrl) {
+    throw "CrashGuard.cs WindowsAppRuntimeUrl mismatch: expected '$issRuntimeUrl', got '$crashGuardRuntimeUrl'."
+}
+
+Write-Host "Windows App SDK $sdkVersion (runtime $sdkMajorMinor, min $issMinVersion / $expectedMinHex, CrashGuard OK) - consistent across csproj, Program.cs, CrashGuard.cs and LumiLite.iss"
 
 # 2. Tests
 if (-not $SkipTests) {

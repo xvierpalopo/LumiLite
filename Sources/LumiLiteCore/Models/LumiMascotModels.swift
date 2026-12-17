@@ -535,6 +535,30 @@ public enum LumiPixelRenderer {
         cacheLock.unlock()
     }
 
+    public static var renderCacheCount: Int {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        return imageCache.count
+    }
+
+    /// Canonicalizes `tick` and `elapsedSeconds` to only the bits actually read during rendering,
+    /// preventing idle frames from thrashing the 128-entry cache with 0% hit rate.
+    public static func cacheKey(for state: LumiRenderInput) -> LumiRenderInput {
+        var key = state
+        if key.fxList.isEmpty {
+            key.elapsedSeconds = 0
+        }
+        if !key.body {
+            key.tick = 0
+        } else {
+            let usesAnimatedArms = ["wave", "flail", "cheer", "swing"].contains(key.arms)
+            let armBit = usesAnimatedArms ? ((key.tick >> 1) & 1) : 0
+            let shimmerBit = (key.tick >> 3) & 1
+            key.tick = (shimmerBit << 3) | (armBit << 1)
+        }
+        return key
+    }
+
     public static let lightSurfaceEyeInkHex: String = "#17171c"
     public static let darkSurfaceEyeInkHex: String = "#ffffff"
 
@@ -852,8 +876,9 @@ public enum LumiPixelRenderer {
 
     /// Renders a razor-sharp 40 x 36 RGBA `CGImage` for nearest-neighbor Retina display.
     public static func renderCGImage(state: LumiRenderInput) -> CGImage? {
+        let key = cacheKey(for: state)
         cacheLock.lock()
-        if let cached = imageCache[state] {
+        if let cached = imageCache[key] {
             cacheLock.unlock()
             return cached
         }
@@ -1324,7 +1349,7 @@ public enum LumiPixelRenderer {
         if imageCache.count >= maxCacheEntries {
             imageCache.removeAll(keepingCapacity: true)
         }
-        imageCache[state] = image
+        imageCache[key] = image
         cacheLock.unlock()
         return image
     }

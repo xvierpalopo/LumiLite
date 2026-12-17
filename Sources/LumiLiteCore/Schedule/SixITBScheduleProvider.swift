@@ -54,6 +54,41 @@ private struct SixStoredSession: Codable, Sendable {
     let savedAt: Date
 }
 
+/// Blocks 3xx redirects to private SIX paths (`datainduk`, `controlpanel`, `ktm`, `pddikti`)
+/// or login endpoints before any response body is downloaded.
+public final class SixRedirectBlockerDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    public override init() {
+        super.init()
+    }
+
+    public static func shouldBlockRedirect(to url: URL?) -> Bool {
+        guard let url else { return false }
+        let path = url.path.lowercased()
+        let abs = url.absoluteString.lowercased()
+        if SixITBScheduleProvider.isPrivateBlockedPath(path) || SixITBScheduleProvider.isPrivateBlockedPath(abs) {
+            return true
+        }
+        if path.contains("/login") || (url.host?.lowercased().contains("login.microsoftonline.com") == true) {
+            return true
+        }
+        return false
+    }
+
+    public func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        if Self.shouldBlockRedirect(to: request.url) {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+}
+
 /// Institut Teknologi Bandung SIX read-only schedule provider (Phase 2B).
 /// Strictly read-only `GET` requests: never marks attendance ("Tandai Hadir"),
 /// never touches KRS/DRS/URS, and refuses private redirects (`datainduk`, `controlpanel`, `ktm`, `pddikti`).
@@ -64,7 +99,17 @@ public final class SixITBScheduleProvider: ScheduleProvider, CampusIdentifiable 
     public static let loginMS365URL = URL(string: "https://six.itb.ac.id/login/MS365")!
     public static let keychainService = "com.lumilite.schedule.itb.six"
     public static let keychainAccount = "khongguan_session"
-    public static let privateBlockedPathTokens = ["datainduk", "controlpanel", "ktm", "pddikti"]
+    public nonisolated static let privateBlockedPathTokens = ["datainduk", "controlpanel", "ktm", "pddikti"]
+
+    /// Ephemeral `URLSession` with `SixRedirectBlockerDelegate` so 3xx redirects to private
+    /// SIX pages are halted before download and cookies are never persisted in `HTTPCookieStorage.shared`.
+    public nonisolated static let defaultTransport: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config, delegate: SixRedirectBlockerDelegate(), delegateQueue: nil)
+    }()
 
     public let campus: CampusProfile
     public let campusID: String = "itb"
@@ -81,21 +126,34 @@ public final class SixITBScheduleProvider: ScheduleProvider, CampusIdentifiable 
     private let cache: ScheduleOfflineCache
     private let transport: any URLDataTransport
     private let referenceDateProvider: @Sendable () -> Date
+    private let politeDelayNanoseconds: UInt64
+    private let rateLimitBaseBackoffNanoseconds: UInt64
+
+    private let credentialRestore: CampusCredentialRestore
+    /// Background Keychain read started by `init` (`.background` only); tests await it.
+    public private(set) var credentialRestoreTask: Task<Void, Never>?
+    public func waitForCredentialRestore() async { await credentialRestoreTask?.value }
 
     public init(
         campus: CampusProfile = CampusIDResolver.itbCampusProfileFallback,
         syncEngine: (any EphemeralWebSyncRunning)? = nil,
         credentialStore: any ScheduleCredentialStore = KeychainScheduleCredentialStore(),
         cache: ScheduleOfflineCache = ScheduleOfflineCache(),
-        transport: any URLDataTransport = URLSession.shared,
-        referenceDateProvider: @escaping @Sendable () -> Date = { Date() }
+        transport: any URLDataTransport = SixITBScheduleProvider.defaultTransport,
+        referenceDateProvider: @escaping @Sendable () -> Date = { Date() },
+        credentialRestore: CampusCredentialRestore = .immediate,
+        politeDelayNanoseconds: UInt64 = 350_000_000,
+        rateLimitBaseBackoffNanoseconds: UInt64 = 1_000_000_000
     ) {
+        self.credentialRestore = credentialRestore
         self.campus = campus
         self.syncEngine = syncEngine ?? EphemeralWebSyncEngine()
         self.credentialStore = credentialStore
         self.cache = cache
         self.transport = transport
         self.referenceDateProvider = referenceDateProvider
+        self.politeDelayNanoseconds = politeDelayNanoseconds
+        self.rateLimitBaseBackoffNanoseconds = rateLimitBaseBackoffNanoseconds
         restoreOfflineState()
     }
 
@@ -106,8 +164,11 @@ public final class SixITBScheduleProvider: ScheduleProvider, CampusIdentifiable 
             allowedHosts: [
                 "six.itb.ac.id",
                 "login.microsoftonline.com",
+                "login.microsoft.com",
                 "login.live.com",
-                "sso.itb.ac.id"
+                "account.live.com",
+                "sso.itb.ac.id",
+                "sts.itb.ac.id"
             ],
             cookiesTargetURL: baseURL,
             cookieNamesToCapture: ["khongguan"],
@@ -186,7 +247,10 @@ public final class SixITBScheduleProvider: ScheduleProvider, CampusIdentifiable 
     }
 
     public func fetchWeeklySchedule() async throws -> [ClassSession] {
-        guard let data = try? credentialStore.load(service: Self.keychainService, account: Self.keychainAccount),
+        let store = credentialStore
+        let service = Self.keychainService
+        let account = Self.keychainAccount
+        guard let data = await CampusKeychainRead.offMain({ try? store.load(service: service, account: account) }),
               let stored = try? JSONDecoder().decode(SixStoredSession.self, from: data),
               Self.isValidCookieValue(stored.khongguanCookie) else {
             try await connect()
@@ -215,9 +279,17 @@ public final class SixITBScheduleProvider: ScheduleProvider, CampusIdentifiable 
         let homeHTML = try await performReadOnlyGET(path: "/home", cookieValue: cookieValue)
         let nim = try Self.parseNIM(from: homeHTML)
 
+        if politeDelayNanoseconds > 0 {
+            try? await Task.sleep(nanoseconds: politeDelayNanoseconds)
+        }
+
         // 2. GET /app/mahasiswa:{nim}/statusmhs -> studentId, term, name
         let statusHTML = try await performReadOnlyGET(path: "/app/mahasiswa:\(nim)/statusmhs", cookieValue: cookieValue)
         let meta = try Self.parseStatusMetadata(from: statusHTML, nim: nim)
+
+        if politeDelayNanoseconds > 0 {
+            try? await Task.sleep(nanoseconds: politeDelayNanoseconds)
+        }
 
         // 3. GET /app/mahasiswa:{nim}+{term}/kelas/jadwal/mahasiswa/{sid}?bulan={YYYYMM}
         let monthParam = Self.wibMonthString(from: referenceDateProvider())
@@ -263,43 +335,63 @@ public final class SixITBScheduleProvider: ScheduleProvider, CampusIdentifiable 
         request.setValue("id-ID,id;q=0.9", forHTTPHeaderField: "Accept-Language")
         request.setValue("LumiLite/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
 
-        let (data, response): (Data, URLResponse)
-        do {
-            (data, response) = try await transport.data(for: request)
-        } catch {
-            throw SixScheduleError.networkError(error.localizedDescription)
-        }
-
-        if let http = response as? HTTPURLResponse {
-            if let finalPath = http.url?.path.lowercased(),
-               Self.isPrivateBlockedPath(finalPath) {
-                throw SixScheduleError.actionNeededPengkinianDataInduk
+        let maxAttempts = 3
+        for attempt in 0..<maxAttempts {
+            let (data, response): (Data, URLResponse)
+            do {
+                (data, response) = try await transport.data(for: request)
+            } catch {
+                throw SixScheduleError.networkError(error.localizedDescription)
             }
-            if let location = http.value(forHTTPHeaderField: "Location")?.lowercased() {
-                if Self.isPrivateBlockedPath(location) {
+
+            if let http = response as? HTTPURLResponse {
+                if let finalPath = http.url?.path.lowercased(),
+                   Self.isPrivateBlockedPath(finalPath) {
                     throw SixScheduleError.actionNeededPengkinianDataInduk
                 }
-                if location.contains("/login") || location.contains("login.microsoftonline.com") {
+                if let location = http.value(forHTTPHeaderField: "Location")?.lowercased() {
+                    if Self.isPrivateBlockedPath(location) {
+                        throw SixScheduleError.actionNeededPengkinianDataInduk
+                    }
+                    if location.contains("/login") || location.contains("login.microsoftonline.com") {
+                        throw SixScheduleError.unauthorized
+                    }
+                }
+                if http.statusCode == 401 {
                     throw SixScheduleError.unauthorized
                 }
+                if http.statusCode == 429 {
+                    let retry = http.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0) }
+                    if attempt + 1 < maxAttempts {
+                        let multiplier = UInt64(1 << attempt)
+                        let delayNs: UInt64
+                        if rateLimitBaseBackoffNanoseconds == 0 {
+                            delayNs = 0
+                        } else if let retry, retry > 0 {
+                            delayNs = UInt64(min(retry, 15)) * rateLimitBaseBackoffNanoseconds
+                        } else {
+                            delayNs = multiplier * rateLimitBaseBackoffNanoseconds
+                        }
+                        if delayNs > 0 {
+                            try? await Task.sleep(nanoseconds: delayNs)
+                        }
+                        continue
+                    }
+                    throw SixScheduleError.rateLimited(retryAfterSeconds: retry)
+                }
+                if !(200...299).contains(http.statusCode) {
+                    throw SixScheduleError.networkError("SIX returned HTTP \(http.statusCode).")
+                }
             }
-            if http.statusCode == 401 {
+
+            let html = String(data: data, encoding: .utf8) ?? ""
+            if html.contains("/login") && !html.contains("/logout") {
                 throw SixScheduleError.unauthorized
             }
-            if http.statusCode == 429 {
-                let retry = http.value(forHTTPHeaderField: "Retry-After").flatMap { Int($0) }
-                throw SixScheduleError.rateLimited(retryAfterSeconds: retry)
-            }
-            if !(200...299).contains(http.statusCode) {
-                throw SixScheduleError.networkError("SIX returned HTTP \(http.statusCode).")
-            }
+            return html
         }
 
-        let html = String(data: data, encoding: .utf8) ?? ""
-        if html.contains("/login") && !html.contains("/logout") {
-            throw SixScheduleError.unauthorized
-        }
-        return html
+        throw SixScheduleError.rateLimited(retryAfterSeconds: nil)
     }
 
     // MARK: - Pure Validation & HTML Parsers (Unit-Testable)
@@ -309,7 +401,7 @@ public final class SixITBScheduleProvider: ScheduleProvider, CampusIdentifiable 
         return value.range(of: #"^[\w%+/=.-]+$"#, options: .regularExpression) != nil
     }
 
-    public static func isPrivateBlockedPath(_ path: String) -> Bool {
+    public nonisolated static func isPrivateBlockedPath(_ path: String) -> Bool {
         let lower = path.lowercased()
         return privateBlockedPathTokens.contains { lower.contains($0) }
     }
@@ -548,9 +640,20 @@ public final class SixITBScheduleProvider: ScheduleProvider, CampusIdentifiable 
             connectionState = .connected(accountLabel: cached.accountLabel)
             return
         }
-        if let data = try? credentialStore.load(service: Self.keychainService, account: Self.keychainAccount),
-           let stored = try? JSONDecoder().decode(SixStoredSession.self, from: data) {
-            connectionState = .connected(accountLabel: stored.accountLabel)
+        let store = credentialStore
+        let service = Self.keychainService
+        let account = Self.keychainAccount
+        let read: @Sendable () -> Data? = { try? store.load(service: service, account: account) }
+        let apply: (Data?) -> Void = { [weak self] data in
+            guard let self, let data, let stored = try? JSONDecoder().decode(SixStoredSession.self, from: data) else { return }
+            self.connectionState = .connected(accountLabel: stored.accountLabel)
+        }
+        guard credentialRestore == .background else { return apply(read()) }
+        let initial = connectionState
+        credentialRestoreTask = Task { [weak self] in
+            let data = await CampusKeychainRead.offMain(read)
+            guard let self, self.connectionState == initial else { return }
+            apply(data)
         }
     }
 }

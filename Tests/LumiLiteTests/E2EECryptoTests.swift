@@ -97,10 +97,17 @@ struct E2EECryptoTests {
 
     @Test func testRestoresLumiPassphraseBackup() throws {
         let f = try fixture()
-        let restored = try E2EECrypto.restoreBackup(f.backup, passphrase: "correct horse battery")
+        // Hardened PBKDF2 floor rejects low-iteration backups (< 100k).
+        #expect(throws: E2EECrypto.CryptoError.invalidIterations) {
+            try E2EECrypto.restoreBackup(f.backup, passphrase: "correct horse battery")
+        }
+        // Round-trip at the hardened minimum iteration count succeeds and rejects wrong passphrases.
+        let b = try identity(f.bPriv)
+        let backup = try E2EECrypto.makeBackup(identity: b, passphrase: "correct horse battery", iterations: E2EECrypto.minBackupIterations)
+        let restored = try E2EECrypto.restoreBackup(backup, passphrase: "correct horse battery")
         expectEqual(restored.kid, f.bKid)
         #expect(throws: E2EECrypto.CryptoError.wrongPassphrase) {
-            try E2EECrypto.restoreBackup(f.backup, passphrase: "wrong")
+            try E2EECrypto.restoreBackup(backup, passphrase: "wrong")
         }
     }
 

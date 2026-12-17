@@ -57,44 +57,123 @@ public enum MicrophoneAccess: Equatable, Sendable {
     }
 }
 
-/// CoreAudio device list. No polling: callers read it on demand and may observe changes with
-/// `startObserving`, which registers one HAL listener until `stopObserving`.
+/// CoreAudio device list. Queries run off the main actor on a dedicated serial queue;
+/// `startObserving` registers one HAL listener, deduplicates bursts, and cleans up in `deinit`.
 @MainActor
 public final class AudioDeviceCatalog {
     public private(set) var inputs: [AudioDevice] = []
     public private(set) var outputs: [AudioDevice] = []
     public var onChange: (() -> Void)?
 
-    private var listener: AudioObjectPropertyListenerBlock?
-    private static var devicesAddress = AudioObjectPropertyAddress(
-        mSelector: kAudioHardwarePropertyDevices,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain
-    )
+    private final class ListenerBox: @unchecked Sendable {
+        let queue = DispatchQueue(label: "com.lumilite.audio.devicecatalog", qos: .userInitiated)
+        private let lock = NSLock()
+        private var block: AudioObjectPropertyListenerBlock?
+        private var pendingWork: DispatchWorkItem?
+        private var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        func start(onBurst: @escaping @Sendable () -> Void) {
+            lock.lock()
+            guard block == nil else {
+                lock.unlock()
+                return
+            }
+            let listenerBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.scheduleCoalesced(onBurst)
+            }
+            block = listenerBlock
+            var addr = address
+            lock.unlock()
+            AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue, listenerBlock)
+        }
+
+        private func scheduleCoalesced(_ onBurst: @escaping @Sendable () -> Void) {
+            lock.lock()
+            pendingWork?.cancel()
+            let item = DispatchWorkItem { onBurst() }
+            pendingWork = item
+            lock.unlock()
+            queue.asyncAfter(deadline: .now() + 0.15, execute: item)
+        }
+
+        func stop() {
+            lock.lock()
+            pendingWork?.cancel()
+            pendingWork = nil
+            let existing = block
+            block = nil
+            var addr = address
+            lock.unlock()
+            if let existing {
+                AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, queue, existing)
+            }
+        }
+
+        deinit {
+            stop()
+        }
+    }
+
+    private let listenerBox = ListenerBox()
+    private var refreshGeneration: UInt64 = 0
 
     public init() {}
 
+    deinit {
+        listenerBox.stop()
+    }
+
+    /// Queries CoreAudio off `MainActor` and publishes changes back on `MainActor`.
     public func refresh() {
-        inputs = Self.devices(.input)
-        outputs = Self.devices(.output)
+        refreshGeneration &+= 1
+        let gen = refreshGeneration
+        listenerBox.queue.async { [weak self] in
+            let newInputs = Self.devices(.input)
+            let newOutputs = Self.devices(.output)
+            Task { @MainActor [weak self] in
+                guard let self, gen == self.refreshGeneration else { return }
+                let changed = self.inputs != newInputs || self.outputs != newOutputs
+                self.inputs = newInputs
+                self.outputs = newOutputs
+                if changed {
+                    self.onChange?()
+                }
+            }
+        }
+    }
+
+    /// Async variant for callers that want to await completion of the off-main-actor HAL query.
+    public func refreshAsync() async {
+        refreshGeneration &+= 1
+        let gen = refreshGeneration
+        let (newInputs, newOutputs) = await withCheckedContinuation { cont in
+            listenerBox.queue.async {
+                cont.resume(returning: (Self.devices(.input), Self.devices(.output)))
+            }
+        }
+        guard gen == refreshGeneration else { return }
+        let changed = inputs != newInputs || outputs != newOutputs
+        inputs = newInputs
+        outputs = newOutputs
+        if changed {
+            onChange?()
+        }
     }
 
     public func startObserving() {
-        guard listener == nil else { return }
-        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            Task { @MainActor in
+        listenerBox.start { [weak self] in
+            Task { @MainActor [weak self] in
                 self?.refresh()
-                self?.onChange?()
             }
         }
-        listener = block
-        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &Self.devicesAddress, DispatchQueue.main, block)
     }
 
     public func stopObserving() {
-        guard let listener else { return }
-        AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &Self.devicesAddress, DispatchQueue.main, listener)
-        self.listener = nil
+        listenerBox.stop()
     }
 
     /// UID → device name, read straight from the HAL (used when a call starts).
