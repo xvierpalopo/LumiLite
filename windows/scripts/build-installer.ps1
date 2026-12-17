@@ -68,7 +68,7 @@ if (-not $SkipTests) {
     Invoke-Checked 'dotnet test' { dotnet test $testProj --configuration Release }
 }
 
-# 3. Self-contained win-x64 publish (no single-file: WinUI needs resources.pri, .xbf and native DLLs as loose files).
+# 3. Self-contained win-x64 publish (no single-file: WinUI needs PRI files, .xbf and native DLLs as loose files).
 if (Test-Path $publishDir) { Remove-Item $publishDir -Recurse -Force }
 Invoke-Checked 'dotnet publish' {
     dotnet publish $appProj --configuration Release -r win-x64 -p:Platform=x64 `
@@ -76,7 +76,27 @@ Invoke-Checked 'dotnet publish' {
         -p:PublishSingleFile=false -p:PublishTrimmed=false `
         -p:Version=$Version -p:InformationalVersion=$InformationalVersion -o $publishDir
 }
-foreach ($required in 'LumiLite.exe', 'LumiLite.dll', 'resources.pri', 'Microsoft.WindowsAppRuntime.dll', 'Assets\AppIcon.ico') {
+$appPriDest = Join-Path $publishDir 'LumiLite.pri'
+if (-not (Test-Path $appPriDest)) {
+    $appPriCandidate = Join-Path $windowsDir 'LumiLite.App\bin\x64\Release\net9.0-windows10.0.19041.0\win-x64\LumiLite.pri'
+    $appPriSource = $null
+    if (Test-Path $appPriCandidate) {
+        $appPriSource = $appPriCandidate
+    } else {
+        $binDir = Join-Path $windowsDir 'LumiLite.App\bin'
+        if (Test-Path $binDir) {
+            $foundPri = Get-ChildItem -Path $binDir -Recurse -Filter 'LumiLite.pri' -ErrorAction SilentlyContinue |
+                Sort-Object LastWriteTimeUtc -Descending |
+                Select-Object -First 1
+            if ($foundPri) { $appPriSource = $foundPri.FullName }
+        }
+    }
+    if ($appPriSource) {
+        Copy-Item -Path $appPriSource -Destination $appPriDest -Force
+        Write-Host "Copied LumiLite.pri from $appPriSource to $appPriDest"
+    }
+}
+foreach ($required in 'LumiLite.exe', 'LumiLite.dll', 'LumiLite.pri', 'Microsoft.UI.pri', 'Microsoft.UI.Xaml.Controls.pri', 'Microsoft.WindowsAppRuntime.pri', 'Microsoft.WindowsAppRuntime.dll', 'Assets\AppIcon.ico') {
     if (-not (Test-Path (Join-Path $publishDir $required))) {
         if ($required -like '*.pri') {
             $pubPri = @(Get-ChildItem -Path $publishDir -Recurse -Filter '*.pri' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
