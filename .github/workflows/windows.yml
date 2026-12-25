@@ -99,3 +99,34 @@ jobs:
             windows/dist/LumiLite-Setup.exe.sha256
           if-no-files-found: error
           retention-days: 14
+
+  smoke:
+    # Installs the setup on a real Windows desktop and clicks through the app, once per campus.
+    name: Live app (${{ matrix.campus }})
+    runs-on: windows-latest
+    needs: installer
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        campus: [UI, UGM, ITB]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: LumiLite-Setup-ci
+          path: setup
+
+      - name: Install, drive and uninstall Lumi Lite
+        shell: pwsh
+        run: ./windows/scripts/smoke-test.ps1 -Setup setup/LumiLite-Setup.exe -Campus ${{ matrix.campus }} -OutDir smoke-output
+
+      - name: Upload screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-${{ matrix.campus }}
+          path: smoke-output
+          if-no-files-found: warn
+          retention-days: 14

@@ -288,7 +288,7 @@ public sealed partial class PillWindow : Window
 
     private void Root_PointerExited(object sender, PointerRoutedEventArgs e)
     {
-        if (_pointer.IsDragging || IsEditingText() || _modalOpen) return;
+        if (_pointer.IsDragging || IsEditingText() || _modalOpen || IsPointerOnPopup()) return;
         _hover.PointerExited(DateTimeOffset.Now);
         ScheduleHoverTimer();
         UpdateEyeAnimatorState();
@@ -309,6 +309,9 @@ public sealed partial class PillWindow : Window
         ApplyLayout();
         if (intent == HoverIntent.Expand)
         {
+            // "Today", "now" and "2h left" go stale while the pill is collapsed (e.g. overnight).
+            UpdateAcademicUi();
+            UpdateDeadlineUi();
             _ = RefreshWeatherIfStaleAsync();
         }
     }
@@ -323,6 +326,16 @@ public sealed partial class PillWindow : Window
 
     private bool IsEditingText() =>
         Root.XamlRoot is { } root && FocusManager.GetFocusedElement(root) is TextBox or PasswordBox;
+
+    /// <summary>An open dropdown is its own XAML root: moving onto it raises PointerExited here although the cursor never left the card.</summary>
+    private bool IsPointerOnPopup()
+    {
+        if (Root.XamlRoot is not { } root || VisualTreeHelper.GetOpenPopupsForXamlRoot(root).Count == 0) return false;
+        var (x, y) = NativeMethods.CursorPosition();
+        var pos = AppWindow.Position;
+        var size = AppWindow.Size;
+        return x >= pos.X && x < pos.X + size.Width && y >= pos.Y && y < pos.Y + size.Height;
+    }
 
     private void Collapse_Click(object sender, RoutedEventArgs e) => ApplyHoverIntent(_hover.ForceCollapse());
 
@@ -416,27 +429,52 @@ public sealed partial class PillWindow : Window
         _ = _realtime.HandleUnlockOrWakeAsync();
         UpdateLyricsTimer();
         UpdateClock();
+        _ = RefreshWeatherIfStaleAsync(); // So today's weather alert can still open the card after a night asleep.
     }
 
     // MARK: - Services
 
     private async Task StartServicesAsync()
     {
-        _power.Changed += snapshot => DispatcherQueue.TryEnqueue(() => UpdateBattery(snapshot));
-        _power.Start();
-        UpdateBattery(_power.Current);
+        // Each service starts on its own: one that is missing on this PC must not stop the ones after it.
+        await StartServiceAsync("Battery", () =>
+        {
+            _power.Changed += snapshot => DispatcherQueue.TryEnqueue(() => UpdateBattery(snapshot));
+            _power.Start();
+            UpdateBattery(_power.Current);
+            return Task.CompletedTask;
+        });
+        await StartServiceAsync("Volume", () =>
+        {
+            _audio.Changed += v => DispatcherQueue.TryEnqueue(() => UpdateVolume(v));
+            _audio.Start();
+            return Task.CompletedTask;
+        });
+        await StartServiceAsync("Clipboard", () =>
+        {
+            _messages.SetClipboardListening(_settings.ClipboardHistory);
+            return Task.CompletedTask;
+        });
+        await StartServiceAsync("Media", () =>
+        {
+            _media.Changed += np => DispatcherQueue.TryEnqueue(() => OnNowPlaying(np));
+            return _media.StartAsync();
+        });
+        await StartServiceAsync("Weather", () => RefreshWeatherIfStaleAsync(force: true));
+        await StartServiceAsync("Campus", RefreshDeadlinesWithoutWindowAsync);
+        await StartServiceAsync("Social", LoadSocialAsync);
+    }
 
-        _audio.Changed += v => DispatcherQueue.TryEnqueue(() => UpdateVolume(v));
-        _audio.Start();
-
-        _messages.SetClipboardListening(_settings.ClipboardHistory);
-
-        _media.Changed += np => DispatcherQueue.TryEnqueue(() => OnNowPlaying(np));
-        await _media.StartAsync();
-
-        await RefreshWeatherIfStaleAsync(force: true);
-        await RefreshDeadlinesWithoutWindowAsync();
-        await LoadSocialAsync();
+    private static async Task StartServiceAsync(string name, Func<Task> start)
+    {
+        try
+        {
+            await start();
+        }
+        catch (Exception ex)
+        {
+            Diagnostics.CrashGuard.Log($"Starting {name}", ex);
+        }
     }
 
     private void UpdateClock()

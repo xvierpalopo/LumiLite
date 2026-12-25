@@ -87,11 +87,9 @@ public sealed class MoodleClient
             var course = e.TryGetProperty("course", out var c) && c.ValueKind == JsonValueKind.Object && c.TryGetProperty("fullname", out var f) ? f.GetString() ?? string.Empty : string.Empty;
             var timesort = e.TryGetProperty("timesort", out var ts) ? ts.GetInt64() : 0;
 
-            // Moodle hides the action once a submission is done: "actionable": false or no action means nothing left to do.
-            var done = e.TryGetProperty("action", out var action) && action.ValueKind == JsonValueKind.Object &&
-                       action.TryGetProperty("actionable", out var actionable) && actionable.ValueKind == JsonValueKind.False;
-
-            list.Add(new AcademicDeadline($"{source}:{id}", name, course, DateTimeOffset.FromUnixTimeSeconds(timesort), done, source));
+            // Moodle drops an event from this list once the work is submitted, so every event here is still open.
+            // "actionable": false only means it cannot be opened yet (e.g. the submission window starts later).
+            list.Add(new AcademicDeadline($"{source}:{id}", name, course, DateTimeOffset.FromUnixTimeSeconds(timesort), false, source));
         }
 
         return (list, lastId);

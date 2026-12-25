@@ -66,8 +66,8 @@ RestartApplications=no
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
-english:StartupGroup=Startup:
-english:StartupTask=Launch Lumi Lite when I sign in to Windows
+english.StartupGroup=Startup:
+english.StartupTask=Launch Lumi Lite when I sign in to Windows
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked

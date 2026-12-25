@@ -96,6 +96,14 @@ public sealed class EphemeralWebSyncWindow
         {
             await sync.RunCoreAsync(progress);
         }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && sync._capture.CompletedSteps.Count > 0)
+        {
+            // Closing the window after some services finished keeps what was already read.
+            foreach (var step in plan.Steps.Where(s => !sync._capture.CompletedSteps.Contains(s.Id)))
+            {
+                sync._capture.StepErrors.TryAdd(step.Id, $"{step.DisplayName}: window closed before this finished.");
+            }
+        }
         finally
         {
             await sync.TeardownAsync();
@@ -173,7 +181,7 @@ public sealed class EphemeralWebSyncWindow
             {
                 _capture.StepErrors[step.Id] = $"{step.DisplayName} timed out. Finish sign-in faster or try Sync Now again.";
             }
-            catch (Exception ex) when (ex is JsonException or FormatException or EdunexException or InvalidOperationException)
+            catch (Exception ex) when (ex is JsonException or FormatException or EdunexException or InvalidOperationException or System.Runtime.InteropServices.COMException)
             {
                 _capture.StepErrors[step.Id] = $"{step.DisplayName}: {ex.Message}";
             }
@@ -274,7 +282,7 @@ public sealed class EphemeralWebSyncWindow
             SyncStepId.Emas3Lms => MoodleSource.Emas3,
             _ => MoodleSource.Scele,
         };
-        var (deadlines, usedDom) = MoodleDashboard.ParseCapture([message.Body], html, source.Name.Split(' ')[0], source.Site, DateTimeOffset.Now);
+        var (deadlines, usedDom) = MoodleDashboard.ParseCapture([message.Body], html, source.DeadlineSource, source.Site, DateTimeOffset.Now);
         _capture.Deadlines.AddRange(deadlines);
         _capture.UsedMoodleDomFallback |= usedDom;
     }

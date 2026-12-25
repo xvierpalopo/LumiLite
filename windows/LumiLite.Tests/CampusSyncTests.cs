@@ -1,4 +1,6 @@
+using System.Net;
 using LumiLite.Core.Campus;
+using LumiLite.Core.Mascot;
 using LumiLite.Core.Schedule;
 
 namespace LumiLite.Tests;
@@ -78,11 +80,12 @@ public class CampusSyncTests
     {
         var plan = CampusSyncPlanner.Build(new CampusSyncOptions(CampusKind.UGM));
         Assert.Equal([SyncStepId.ElokLms, SyncStepId.SimasterSchedule], plan.Steps.Select(s => s.Id));
-        Assert.Equal("https://elok.ugm.ac.id/login/index.php", plan.Steps[0].StartUri.AbsoluteUri);
+        Assert.Equal("https://elok.ugm.ac.id/login/index.php?authCAS=CAS", plan.Steps[0].StartUri.AbsoluteUri);
         Assert.Equal("https://simaster.ugm.ac.id/", plan.Steps[1].StartUri.AbsoluteUri);
         Assert.True(plan.IsNavigationAllowed(new Uri("https://sso.ugm.ac.id/cas/login")));
         Assert.False(plan.IsNavigationAllowed(new Uri("https://simaster.ugm.ac.id.attacker.net/")));
-        Assert.Equal(TimeSpan.FromSeconds(540), plan.TotalTimeout);
+        Assert.Equal(TimeSpan.FromSeconds(900), plan.TotalTimeout);
+        Assert.All(plan.Steps, s => Assert.Contains(s.DocumentScripts, js => js.Contains("lumi-sso-continue", StringComparison.Ordinal)));
     }
 
     [Fact]
@@ -94,6 +97,52 @@ public class CampusSyncTests
         var withTeams = CampusSyncPlanner.Build(new CampusSyncOptions(CampusKind.ITB, IncludeItbTeams: true));
         Assert.Equal("SIX + Edunex + MS Teams", withTeams.ServiceSummary);
         Assert.True(withTeams.IsNavigationAllowed(new Uri("https://eu.assignments.onenote.com/x")));
+    }
+
+    [Theory]
+    [InlineData(CampusKind.ITB, "login.microsoft.com")]
+    [InlineData(CampusKind.ITB, "account.live.com")]
+    [InlineData(CampusKind.ITB, "sts.itb.ac.id")]
+    [InlineData(CampusKind.UI, "cas.ui.ac.id")]
+    [InlineData(CampusKind.UI, "academic.ui.ac.id")]
+    [InlineData(CampusKind.UGM, "oauth.simaster.ugm.ac.id")]
+    public void SignInHostsMatchMacOS(CampusKind campus, string host) =>
+        Assert.True(CampusSyncPlanner.Build(new CampusSyncOptions(campus)).IsNavigationAllowed(new Uri($"https://{host}/")));
+
+    [Fact]
+    public void FailedServiceKeepsItsCachedTasks()
+    {
+        var due = new DateTimeOffset(2027, 1, 10, 23, 59, 0, TimeSpan.FromHours(7));
+        AcademicDeadline D(string id, string source) => new(id, "Tugas " + id, "PBP", due, false, source);
+        AcademicDeadline[] cached = [D("old-scele", "SCELE"), D("old-emas", "EMAS")];
+
+        // SLCM and SCELE finished, EMAS 3 timed out.
+        var merged = CampusDeadlineMerge.AfterSync(cached, [D("new-scele", "SCELE")], [SyncStepId.SlcmSchedule, SyncStepId.SceleLms]);
+        Assert.Equal(["old-emas", "new-scele"], merged.Select(d => d.Id));
+
+        // A service that finished with nothing due clears its own list only.
+        Assert.Equal(["old-emas"], CampusDeadlineMerge.AfterSync(cached, [], [SyncStepId.SceleLms]).Select(d => d.Id));
+        Assert.Equal(2, CampusDeadlineMerge.AfterSync(cached, [], [SyncStepId.SlcmSchedule]).Count);
+    }
+
+    [Fact]
+    public void SameTitleAndDueInTwoCoursesStaysTwoTasks()
+    {
+        var due = new DateTimeOffset(2027, 1, 10, 23, 59, 0, TimeSpan.FromHours(7));
+        var web = new AcademicDeadline("SCELE:1", "Tugas 1", "PBP", due, false, "SCELE");
+        var key = web with { Id = "scele.cs.ui.ac.id:1", Source = "scele.cs.ui.ac.id" };
+        var other = web with { Id = "SCELE:2", CourseName = "Basis Data" };
+        Assert.Equal(["SCELE:1", "SCELE:2"], CampusDeadlineMerge.Combine([web, other], [key]).Select(d => d.Id));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized, true)]
+    [InlineData(HttpStatusCode.Forbidden, false)]
+    public async Task EdunexOnlyDropsTheTokenOn401(HttpStatusCode status, bool expired)
+    {
+        var client = new EdunexClient(new HttpClient(new StubHandler(_ => (status, "{}"))));
+        var ex = await Assert.ThrowsAsync<EdunexException>(() => client.FetchAllDeadlinesAsync("a.b.c"));
+        Assert.Equal(expired, ex.IsUnauthorized);
     }
 
     [Fact]

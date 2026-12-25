@@ -88,6 +88,7 @@ public static partial class SsoUiCas
 public static class MoodleRest
 {
     public static readonly Uri Scele = new("https://scele.cs.ui.ac.id/");
+    public static readonly Uri Emas3 = new("https://emas3.ui.ac.id/");
     public static readonly Uri Elok = new("https://elok.ugm.ac.id/");
     public static readonly TimeSpan BackgroundRefresh = TimeSpan.FromMinutes(10);
     public static readonly TimeSpan MinActiveRefresh = TimeSpan.FromMinutes(2);

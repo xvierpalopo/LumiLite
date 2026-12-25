@@ -16,7 +16,7 @@ public sealed class AudioVolumeService : IDisposable
     private readonly DeviceCallback _deviceCallback;
     private IMMDeviceEnumerator? _enumerator;
     private IAudioEndpointVolume? _endpoint;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     public AudioVolumeService()
     {
@@ -169,14 +169,10 @@ public sealed class AudioVolumeService : IDisposable
 
     private void Publish(float level, bool muted)
     {
-        VolumeSnapshot snapshot;
-        lock (_sync)
-        {
-            if (_disposed) return;
-            snapshot = new VolumeSnapshot((int)Math.Round(level * 100), muted);
-            Current = snapshot;
-        }
-
+        // No lock here: UnregisterControlChangeNotify runs under _sync and may wait for this callback to return.
+        if (_disposed) return;
+        var snapshot = new VolumeSnapshot((int)Math.Round(level * 100), muted);
+        Current = snapshot;
         Changed?.Invoke(snapshot);
     }
 
@@ -221,7 +217,8 @@ public sealed class AudioVolumeService : IDisposable
     {
         public int OnDefaultDeviceChanged(EDataFlow flow, ERole role, [MarshalAs(UnmanagedType.LPWStr)] string? defaultDeviceId)
         {
-            if (flow == EDataFlow.Render && role == ERole.Multimedia) owner.AttachDefaultEndpoint();
+            // Core Audio forbids releasing or (un)registering endpoints inside its callback (it can deadlock when a headset is plugged in).
+            if (flow == EDataFlow.Render && role == ERole.Multimedia) _ = Task.Run(owner.AttachDefaultEndpoint);
             return 0;
         }
 

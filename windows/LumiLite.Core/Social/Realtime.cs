@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net.WebSockets;
 using System.Text;
@@ -123,7 +124,7 @@ public sealed class SeeLumiRealtimeClient : IDisposable
     private readonly SeeLumiApiConfig _config;
     private readonly Func<IRealtimeSocket> _socketFactory;
     private readonly TimeProvider _time;
-    private readonly Dictionary<string, FriendPresence> _presences = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, FriendPresence> _presences = new(StringComparer.Ordinal);
     private readonly HashSet<string> _topics = new(StringComparer.Ordinal);
     private IRealtimeSocket? _socket;
     private CancellationTokenSource? _cts;
@@ -205,7 +206,7 @@ public sealed class SeeLumiRealtimeClient : IDisposable
         {
             if (frame.Payload["leaves"] is JsonObject leaves)
             {
-                foreach (var (key, _) in leaves) _presences.Remove(key);
+                foreach (var (key, _) in leaves) _presences.TryRemove(key, out _);
             }
 
             if (frame.Payload["joins"] is JsonObject joins)

@@ -122,7 +122,8 @@ public sealed partial class EdunexClient(HttpClient http)
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         request.Headers.Accept.ParseAdd("application/json");
         using var response = await http.SendAsync(request, ct).ConfigureAwait(false);
-        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        // Only 401 means the token expired. A 403 can come from one course the student may not read.
+        if (response.StatusCode is HttpStatusCode.Unauthorized)
         {
             throw new EdunexException("Edunex session expired. Sign in again.", isUnauthorized: true);
         }

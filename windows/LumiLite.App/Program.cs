@@ -26,6 +26,10 @@ public static class Program
             return 1;
         }
 
+        // Launch at login plus a manual start must not leave two pills writing the same settings.
+        using var instance = new Mutex(initiallyOwned: true, @"Local\LumiLite.SingleInstance", out var isFirst);
+        if (!isFirst) return 0;
+
         try
         {
             StartXaml();

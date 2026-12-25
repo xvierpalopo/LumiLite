@@ -46,7 +46,7 @@ public class ClientParsingTests
 
         Assert.Equal(2, handler.Requests.Count);
         Assert.Equal(52, deadlines.Count); // ids 1..50 + 51..52 (50 duplicated)
-        Assert.True(deadlines[0].IsSubmitted);
+        Assert.All(deadlines, d => Assert.False(d.IsSubmitted)); // id 1 is "actionable": false = not open yet, still to do
         Assert.Equal("scele.cs.ui.ac.id:2", deadlines[1].Id);
         Assert.Equal("Basis Data", deadlines[1].CourseName);
     }
