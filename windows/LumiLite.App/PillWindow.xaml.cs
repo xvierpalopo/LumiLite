@@ -170,6 +170,7 @@ public sealed partial class PillWindow : Window
 
     private void ApplyLayout()
     {
+        if (_shuttingDown) return; // Closing deactivates the window one last time, after its AppWindow is gone.
         var spec = PillLayoutEngine.Layout(Mode, new PillLayoutSettings
         {
             DockEdge = _settings.DockEdge,

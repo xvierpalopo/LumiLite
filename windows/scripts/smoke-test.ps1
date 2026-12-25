@@ -176,8 +176,19 @@ try {
     $sync = Wait-Until { Get-AppWindow '^Login via' } 40 'the campus sign-in window'
     Write-Host "    window: $($sync.Current.Name)"
     [void](Wait-Until { @(Get-SyncFolders).Count -gt 0 } 20 'the temporary browser profile')
-    Start-Sleep -Seconds 12
-    Save-Screen "sync-$($Campus.ToLower())"
+    $area = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $box = $sync.Current.BoundingRectangle
+    Assert ($box.Bottom -le $area.Bottom + 8 -and $box.Right -le $area.Right + 8) 'sign-in window fits the screen'
+    try {
+        # SLCM alone loads a 7.5 MB script before it redirects to SSO UI, so give slow pages time.
+        $editable = [System.Windows.Automation.PropertyCondition]::new($UIA::ControlTypeProperty, $Type::Edit)
+        $field = Wait-Until { $sync.FindFirst($Tree::Descendants, $editable) } 100 'a login field on the campus page'
+        Write-Host "    login field: $($field.Current.Name)"
+    } finally {
+        Start-Sleep -Seconds 1
+        Save-Screen "sync-$($Campus.ToLower())"
+        Write-Host "    status: $(Find-Text $sync '(Opening|complete any|did not load|finish UGM|Blocked)')"
+    }
     $blocked = Find-Text $sync '^Blocked a page'
     Assert ($null -eq $blocked) "no sign-in page is blocked by the allowlist $blocked"
     Invoke-Button (Find-Element $sync $Type::Button 'Cancel')
