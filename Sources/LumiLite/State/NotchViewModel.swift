@@ -757,6 +757,8 @@ public final class NotchViewModel {
     public func selectPage(_ page: LumiPage, playSound: Bool = true) {
         if let subTab = page.resolvedAcademicSubTab {
             selectedAcademicSubTab = subTab
+            // The campus view only follows later changes, so a shortcut used before it was ever opened must set the page itself.
+            campusHub.selectedPage = CampusSubPage(academicSubTab: subTab)
         }
         let target = page.canonicalDockPage
         let allPages = LumiPage.allCases

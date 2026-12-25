@@ -1,100 +1,138 @@
 <div align="center">
-  <img src="assets/AppIcon-1024.png" alt="Lumi Lite icon" width="128">
+  <img src="assets/AppIcon-1024.png" alt="Lumi Lite icon" width="112">
 
   <h1>Lumi Lite</h1>
 
   <p><strong>Your class schedule, deadlines and weather, tucked into the notch.</strong></p>
 
   <p>
-    A native notch and floating-pill companion for Indonesian university students: Swift and SwiftUI on macOS, C# and WinUI 3 on Windows, no Electron.<br>
-    It syncs schedules and assignments from UI, UGM and ITB, and keeps the weather, your music and a focus timer one hover away.
+    A native companion for Indonesian university students.<br>
+    It syncs classes and assignments from UI, UGM and ITB, and keeps the weather, your music and a focus timer one hover away.
   </p>
 
   <p>
-    <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-000000?style=flat-square&logo=apple" alt="macOS 14+ Apple Silicon">
-    <img src="https://img.shields.io/badge/Windows-10%2F11%20x64%20%7C%20ARM64-0078D4?style=flat-square&logo=windows" alt="Windows 10/11 x64 and ARM64">
-    <img src="https://img.shields.io/badge/Swift%20%2F%20.NET%209-native-F05138?style=flat-square&logo=swift&logoColor=white" alt="Swift and .NET 9">
-    <img src="https://img.shields.io/badge/License-MIT-2563EB?style=flat-square" alt="MIT License">
+    <img src="https://img.shields.io/badge/version-1.1.1-2f6f5e?style=flat-square" alt="Version 1.1.1">
+    <a href="https://github.com/xvierpalopo/LumiLite/actions/workflows/windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/xvierpalopo/LumiLite/windows.yml?branch=main&style=flat-square&label=Windows%20tests&logo=windows" alt="Windows test status"></a>
+    <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-000000?style=flat-square&logo=apple" alt="macOS 14 or newer on Apple Silicon">
+    <img src="https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D4?style=flat-square&logo=windows" alt="Windows 10 and 11, x64">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563EB?style=flat-square" alt="MIT license"></a>
   </p>
 
   <p>
-    <a href="https://github.com/xvierpalopo/LumiLite/releases/download/v0.1.0-beta/LumiLite-macOS-arm64.dmg"><img src="https://img.shields.io/badge/Download-macOS-111111?style=for-the-badge&logo=apple&logoColor=white" alt="Download for macOS"></a>
-    <a href="https://github.com/xvierpalopo/LumiLite/releases/download/v0.1.0-beta/LumiLite-Windows-x64.zip"><img src="https://img.shields.io/badge/Download-Windows-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Download for Windows"></a>
-    <a href="https://github.com/xvierpalopo/LumiLite/releases/tag/v0.1.0-beta"><img src="https://img.shields.io/badge/All-Releases-6D28D9?style=for-the-badge&logo=github&logoColor=white" alt="All releases"></a>
+    <a href="#install">Install</a> ·
+    <a href="#screens">Screens</a> ·
+    <a href="#campus-support">Campus support</a> ·
+    <a href="#what-has-been-tested">What has been tested</a> ·
+    <a href="CHANGELOG.md">Changelog</a>
   </p>
 
-  <br>
-
-  <img src="assets/showcase-hero.png" alt="Lumi Lite expanded from the notch, showing today's classes, a rain alert and a five-day forecast, with the collapsed pill docked to the right edge" width="820">
-
-  <p><em>The expanded panel on macOS with sample data. The small pill on the right is Lumi docked to the screen edge.</em></p>
+  <img src="assets/showcase-hero.png" alt="The Lumi Lite panel open under the MacBook notch: a greeting, the current temperature, two assignments due soon and the page dock" width="860">
 </div>
 
-## What Lumi Lite does
+Lumi Lite sits in the MacBook notch, or in a small pill you can drag to any screen edge. Hover over it and a panel opens with today's classes, the next deadline, the rain forecast and whatever is playing. Move away and it folds back into a strip with Lumi's pixel eyes.
 
-Lumi Lite stays open all day, from morning lectures to late assignments, so it's built to cost as little as possible. There's no Electron or bundled browser engine: the macOS app is SwiftUI and AppKit, the Windows app is WinUI 3, and both react to system events instead of polling.
+The macOS app is Swift and SwiftUI, the Windows app is C# and WinUI 3. Neither uses Electron, and both wait for system events instead of polling.
 
-When you hover over the notch (or the pill, on screens without one), the panel opens with today's classes, the next deadline, the weather for the next few days and whatever is playing. Move the pointer away and it folds back into a thin strip with Lumi's pixel eyes.
+## Install
 
-## Get started
-
-The current release is **[v0.1.0-beta](https://github.com/xvierpalopo/LumiLite/releases/tag/v0.1.0-beta)**.
-
-| Platform | Requirements | Download |
+| Platform | Needs | How |
 | --- | --- | --- |
-| macOS | macOS 14+, Apple Silicon | [`.dmg`](https://github.com/xvierpalopo/LumiLite/releases/download/v0.1.0-beta/LumiLite-macOS-arm64.dmg) · [`.zip`](https://github.com/xvierpalopo/LumiLite/releases/download/v0.1.0-beta/LumiLite-macOS-arm64.zip) |
-| Windows x64 | Windows 10 or 11 | [`LumiLite-Windows-x64.zip`](https://github.com/xvierpalopo/LumiLite/releases/download/v0.1.0-beta/LumiLite-Windows-x64.zip) |
-| Windows ARM64 | Windows 11 on ARM | [`LumiLite-Windows-arm64.zip`](https://github.com/xvierpalopo/LumiLite/releases/download/v0.1.0-beta/LumiLite-Windows-arm64.zip) |
+| macOS | macOS 14+, Apple Silicon | Download the [`.dmg`](https://github.com/xvierpalopo/LumiLite/releases/latest/download/LumiLite-macOS-arm64.dmg) or [build it](#build-from-source) |
+| Windows | Windows 10 1809+ or 11, x64 | See [Releases](https://github.com/xvierpalopo/LumiLite/releases), or build `LumiLite-Setup.exe` with [one script](#build-from-source) |
 
-SHA-256 checksums: [`SHA256SUMS-macos.txt`](https://github.com/xvierpalopo/LumiLite/releases/download/v0.1.0-beta/SHA256SUMS-macos.txt) and [`SHA256SUMS-windows.txt`](https://github.com/xvierpalopo/LumiLite/releases/download/v0.1.0-beta/SHA256SUMS-windows.txt).
+> [!NOTE]
+> The newest packaged release is still **v0.1.0-beta**. Version 1.1.1, described here, is on `main` and has to be built from source until its release is published.
 
-### First launch
+The builds have no paid Apple or Microsoft certificate, so both systems warn you the first time.
 
-The builds aren't signed with a paid Apple or Microsoft certificate, so both systems warn you once.
+- **macOS** says the app "is damaged" or comes from an unidentified developer. Drag it to Applications, run `xattr -cr /Applications/LumiLite.app` in Terminal, and open it again.
+- **Windows** shows "Windows protected your PC". Click **More info**, then **Run anyway**. The 1.1.1 installer works offline and doesn't ask for an administrator.
 
-**macOS.** Drag `LumiLite.app` from the `.dmg` into Applications. If macOS says the app "is damaged" or is from an "unidentified developer", run this in Terminal and open it again:
+## Screens
 
-```bash
-xattr -cr /Applications/LumiLite.app
-```
+### macOS
 
-**Windows.** Extract the whole `.zip` to a folder you'll keep and run `LumiLite.exe` inside it (not from the zip preview). If SmartScreen says "Windows protected your PC", click **More info**, then **Run anyway**. Campus sign-in needs the WebView2 Runtime, which Windows 11 already has; on Windows 10 you may have to [install it](https://developer.microsoft.com/microsoft-edge/webview2/).
+<table>
+  <tr>
+    <td width="50%"><img src="assets/screens/macos-classes.png" alt="Classes page with the next class highlighted and a day picker"><br><sub>Classes, with the next one on top</sub></td>
+    <td width="50%"><img src="assets/screens/macos-due.png" alt="Due page listing assignments grouped by tomorrow and this week"><br><sub>Assignments grouped by when they are due</sub></td>
+  </tr>
+  <tr>
+    <td><img src="assets/screens/macos-weather.png" alt="Weather page with the current temperature, rain outlook and hourly line"><br><sub>Rain outlook from BMKG and Open-Meteo</sub></td>
+    <td><img src="assets/screens/macos-playing.png" alt="Now playing page with synced lyrics"><br><sub>Now playing with synced lyrics</sub></td>
+  </tr>
+  <tr>
+    <td><img src="assets/screens/macos-calendar.png" alt="Month calendar with markers for classes and deadlines"><br><sub>Classes and deadlines in one calendar</sub></td>
+    <td><img src="assets/screens/macos-light.png" alt="Today page in the light theme"><br><sub>Light theme</sub></td>
+  </tr>
+</table>
 
-## Highlights
+### Windows
 
-**Notch, pill and four-edge docking.** On a MacBook with a notch, the panel grows out of it. Elsewhere Lumi is a pill you can drag anywhere; let go near the top, bottom, left or right edge and it snaps there, turning into a slim side tab on the left and right.
+<table>
+  <tr>
+    <td width="33%"><img src="assets/screens/windows-weather.png" alt="Windows weather tab with a nine-day chart"><br><sub>Weather, two days back and a week ahead</sub></td>
+    <td width="33%"><img src="assets/screens/windows-academic.png" alt="Windows Academic tab set to ITB, before the first sync"><br><sub>Academic tab, set to ITB</sub></td>
+    <td width="33%"><img src="assets/screens/windows-light.png" alt="Windows Settings tab in the light theme"><br><sub>Settings in the light theme</sub></td>
+  </tr>
+</table>
 
-**Liquid Glass, Light and Dark.** Pick a solid theme or Liquid Glass, and set its transparency anywhere from 15% to 85%. Lumi's eyes change ink colour to stay readable on light backgrounds, and every few seconds they glance or blink once, then sit still.
+<sub>The macOS screens are rendered by the app with made-up classes and a made-up song. The Windows screens were captured on the Windows machine that runs the automated tests.</sub>
 
-**One sign-in for your campus.** Choose your campus, sign in on its official page, and the Academic tab fills in two views, `Jadwal` (schedule) and `Tugas` (tasks). Sign-in happens in a throwaway browser window whose data is deleted when sync ends.
+## What it does
 
-| Campus | Tasks | Schedule | Status |
+| | macOS | Windows |
+| --- | :---: | :---: |
+| Class schedule and assignments | ✓ | ✓ |
+| Exams, inbox, grades and forum from campus systems | ✓ | |
+| Rain, heat and UV alerts, once a day each | ✓ | ✓ |
+| Now playing with synced lyrics | ✓ | ✓ |
+| Pomodoro timer and study streak | ✓ | ✓ |
+| Countdown and stopwatch | ✓ | |
+| Clipboard history and file shelf | ✓ | ✓ |
+| To-do, notes, calendar and teleprompter | ✓ | |
+| Friends, study groups and ranks through SeeLumi | ✓ | ✓ |
+| Chat and voice calls through SeeLumi | ✓ | |
+| Dark, Light and Liquid Glass themes | ✓ | ✓ |
+
+On macOS, now playing reads Spotify and Apple Music. On Windows it follows any app that reports to the system media controls. Lyrics come from LRCLIB.
+
+## Campus support
+
+| Campus | Schedule | Assignments | Sign-in |
 | --- | --- | --- | --- |
-| UI, Fasilkom | SCELE + optional EMAS 3 | SLCM | Active |
-| UI, non-Fasilkom | EMAS 3 + optional SCELE | SLCM | Active |
-| UGM | eLOK | SIMASTER | Beta |
-| ITB | Edunex + optional Microsoft Teams | SIX | Beta |
+| UI, Fasilkom | SLCM | SCELE, optional EMAS 3 | SSO UI, then once more on SCELE and EMAS 3 |
+| UI, other faculties | SLCM on Windows, not yet on macOS | EMAS 3 | SSO UI for SLCM, and the EMAS 3 login page |
+| UGM | SIMASTER | eLOK | SSO UGM once |
+| ITB | SIX | Edunex, optional Microsoft Teams | Microsoft account of ITB once |
 
-**Multi-day weather with alerts.** The forecast combines Open-Meteo and BMKG. When rain, heat or high UV is coming, the panel opens on its own once that day to tell you, ideally before you leave for class.
+SCELE and EMAS 3 have their own login page and don't pick up the SSO UI session, so UI students type their password again there.
 
-**Media, focus and small tools.** Now Playing with synced lyrics from LRCLIB (Spotify and Apple Music on macOS, any app that reports to Windows media controls on Windows), a Pomodoro timer, clipboard history and a File Shelf for dragging files between apps. Study time feeds a local streak; you can also join friends, groups and a leaderboard through SeeLumi. With `shareStudy` off, nothing about your study days leaves the computer, and if you're signed out or offline, tracking just stays local.
+You sign in on the official campus page, inside a temporary window. On Windows the window also shows which site is asking. Lumi reads your schedule and tasks, then deletes the window's data. If one service fails, the tasks saved from the others stay.
 
-## How it works
+## Privacy
 
-1. **Native shell.** The panel is an `NSPanel` on macOS and a borderless always-on-top window on Windows. Neither runs a web view for its UI.
-2. **Events, not loops.** Hover, media, volume, clipboard, sleep and lock changes arrive as system callbacks. There's no subprocess polling and no animation loop running while the panel is idle.
-3. **Short-lived sign-in.** Campus sync opens a temporary WebView with a fresh profile, checks every navigation against an allowlist of campus domains, reads your schedule and tasks, then deletes the profile. Your password is never saved.
-4. **Secrets stay local.** Session tokens go into the macOS Keychain, or are encrypted with DPAPI under `%LOCALAPPDATA%\LumiLite` on Windows. Sync connects straight to campus servers; there is no Lumi Lite server in between.
+- Lumi Lite never stores your password.
+- Session tokens go into the macOS Keychain. On Windows they are encrypted with DPAPI under `%LOCALAPPDATA%\LumiLite`.
+- The sign-in window only opens pages on an allowlist of campus domains.
+- Campus sync talks to the campus servers directly.
+- With "Share my study time" off, your study minutes stay on your computer.
 
-## Status & what is still beta
+## What has been tested
 
-- **macOS** has been tested directly on a Mac.
-- **Windows** builds for x64 and ARM64 and passes 234 unit tests in CI, but it hasn't been run live on a Windows desktop yet. If something breaks, please [open an issue](https://github.com/xvierpalopo/LumiLite/issues).
-- **UGM and ITB** sync is Beta. The code is in place, but it hasn't been verified end to end with real student accounts.
+| | Result |
+| --- | --- |
+| macOS unit tests | 409 pass |
+| Windows core unit tests | 246 pass |
+| Windows app on Windows Server 2025 | Installs, opens every tab, loads the UI, UGM and ITB login pages, quits and uninstalls without errors |
+| Syncing with a real student account | Not verified for UI, UGM or ITB in 1.1.1 |
+| Windows 10, Windows on ARM, several monitors | Not tested |
+
+The Windows check runs in [CI](.github/workflows/windows.yml) whenever the Windows code changes. If something breaks for you, [open an issue](https://github.com/xvierpalopo/LumiLite/issues). On Windows, attach `%LOCALAPPDATA%\LumiLite\crash.log` if it exists.
 
 ## Build from source
 
-**macOS** (macOS 14+, Apple Silicon, Xcode Command Line Tools with Swift 5.10+):
+macOS, with the Xcode Command Line Tools (Swift 5.10+):
 
 ```bash
 git clone https://github.com/xvierpalopo/LumiLite.git
@@ -104,19 +142,30 @@ bash scripts/bundle-app.sh release
 open build/LumiLite.app
 ```
 
-**Windows** (.NET 9 SDK, Windows 10 1809+):
+Windows, with the .NET 9 SDK. The script installs Inno Setup if it is missing:
 
 ```powershell
 git clone https://github.com/xvierpalopo/LumiLite.git
-cd LumiLite\windows
-dotnet test LumiLite.Tests/LumiLite.Tests.csproj --configuration Release
-dotnet publish LumiLite.App/LumiLite.App.csproj -c Release -r win-x64 -p:Platform=x64 --self-contained true -o publish/win-x64
+cd LumiLite
+pwsh windows\scripts\build-installer.ps1 -Version 1.1.1
+# windows\dist\LumiLite-Setup.exe
 ```
 
-Use `-r win-arm64 -p:Platform=ARM64` for ARM. The Windows project layout is described in [`windows/README.md`](windows/README.md). Pushing a `v*` tag runs [`release.yml`](.github/workflows/release.yml), which tests and packages both platforms and attaches the files to a GitHub Release.
+If `swift test` complains about a module cache path, the folder was moved after an earlier build. Delete `.build` and run it again.
 
-## License & acknowledgments
+## Project layout
 
-Lumi Lite is released under the [MIT License](LICENSE).
+```text
+Sources/LumiLite/       macOS app: notch window and SwiftUI pages
+Sources/LumiLiteCore/   macOS logic: campus, weather, media, social
+Tests/                  macOS tests
+windows/                Windows app, core library, tests and installer
+scripts/                macOS packaging
+.github/workflows/      Windows checks and the release build
+```
 
-Lumi Lite is an independent open-source project inspired by SeeLumi and is not affiliated with the SeeLumi team. Thanks to Open-Meteo, BMKG and LRCLIB for the open data the app relies on.
+[`windows/README.md`](windows/README.md) describes the Windows project in detail. Pushing a `v*` tag runs [`release.yml`](.github/workflows/release.yml), which tests both apps and attaches the packages to a GitHub Release.
+
+## License and credits
+
+[MIT](LICENSE). Lumi Lite is an independent project inspired by SeeLumi and has no affiliation with the SeeLumi team. Weather data comes from BMKG and Open-Meteo, lyrics from LRCLIB.
