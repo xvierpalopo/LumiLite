@@ -23,6 +23,9 @@ Add-Type -Namespace Lumi -Name Mouse -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
 [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extra);
 [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+[StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hwnd, out RECT r);
+[DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hwnd, out RECT r);
 '@
 [void][Lumi.Mouse]::SetProcessDPIAware()
 
@@ -97,6 +100,12 @@ function Select-Tab([string]$name) {
     $tab.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern).Select()
     Start-Sleep -Milliseconds 700
 }
+function Get-FrameSize {
+    $hwnd = [IntPtr](Get-Pill).Current.NativeWindowHandle
+    $w = [Lumi.Mouse+RECT]::new(); $c = [Lumi.Mouse+RECT]::new()
+    [void][Lumi.Mouse]::GetWindowRect($hwnd, [ref]$w); [void][Lumi.Mouse]::GetClientRect($hwnd, [ref]$c)
+    return ($w.Right - $w.Left - $c.Right) + ($w.Bottom - $w.Top - $c.Bottom)
+}
 function Get-SyncFolders { @(Get-ChildItem $env:TEMP -Directory -Filter 'LumiLite-sync-*' -ErrorAction SilentlyContinue) }
 
 $script:app = $null
@@ -121,6 +130,8 @@ try {
     Save-Screen 'pill'
     Assert (-not $script:app.HasExited) 'app is still running after startup'
     Assert (-not (Test-Expanded)) 'starts as a collapsed pill'
+
+    Assert ((Get-FrameSize) -eq 0) 'no window frame around the pill'
 
     Step 'Second launch does not add a second pill'
     $second = Start-Process -FilePath $exe -PassThru
@@ -151,7 +162,7 @@ try {
     Assert (Test-Expanded) 'card stays open while the pointer is on the dropdown'
     Save-Screen 'dropdown'
     Click-Rect $item.Current.BoundingRectangle
-    [void](Wait-Until { (Get-Content (Join-Path $dataDir 'settings.json') -Raw | ConvertFrom-Json).Theme -eq 1 } 10 'Theme=Light in settings.json')
+    [void](Wait-Until { (Get-Content (Join-Path $dataDir 'settings.json') -Raw) -match '"Theme":1\b' } 10 'Theme=Light in settings.json')
     Save-Screen 'light-theme'
 
     Step 'Focus timer runs'
@@ -164,14 +175,14 @@ try {
     Invoke-Button (Wait-Until { Find-Element (Get-Pill) $Type::Button 'Sync Now' } 10 'the Sync Now button')
     $sync = Wait-Until { Get-AppWindow '^Login via' } 40 'the campus sign-in window'
     Write-Host "    window: $($sync.Current.Name)"
-    [void](Wait-Until { (Get-SyncFolders).Count -gt 0 } 20 'the temporary browser profile')
+    [void](Wait-Until { @(Get-SyncFolders).Count -gt 0 } 20 'the temporary browser profile')
     Start-Sleep -Seconds 12
     Save-Screen "sync-$($Campus.ToLower())"
     $blocked = Find-Text $sync '^Blocked a page'
     Assert ($null -eq $blocked) "no sign-in page is blocked by the allowlist $blocked"
     Invoke-Button (Find-Element $sync $Type::Button 'Cancel')
     [void](Wait-Until { $null -eq (Get-AppWindow '^Login via') } 20 'the sign-in window to close')
-    [void](Wait-Until { (Get-SyncFolders).Count -eq 0 } 30 'the temporary browser profile to be erased')
+    [void](Wait-Until { @(Get-SyncFolders).Count -eq 0 } 30 'the temporary browser profile to be erased')
     Select-Tab 'Academic'
     [void](Wait-Until { Find-Text (Get-Pill) '^Sync cancelled' } 10 'the result next to Sync Now')
     Save-Screen 'sync-cancelled'

@@ -9,10 +9,7 @@ namespace LumiLite.App.Interop;
 /// </summary>
 internal static class NativeMethods
 {
-    public const int GWL_STYLE = -16;
     public const int GWL_EXSTYLE = -20;
-    private const long FrameStyles = 0x00C00000L | 0x00040000L;              // WS_CAPTION (border + dialog frame), WS_THICKFRAME
-    private const long FrameExStyles = 0x1L | 0x100L | 0x200L | 0x20000L;    // DLGMODALFRAME, WINDOWEDGE, CLIENTEDGE, STATICEDGE
     private const uint SWP_REFRAME = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020; // NOSIZE, NOMOVE, NOZORDER, NOACTIVATE, FRAMECHANGED
     public const long WS_EX_TOOLWINDOW = 0x00000080L;
     public const long WS_EX_APPWINDOW = 0x00040000L;
@@ -81,16 +78,8 @@ internal static class NativeMethods
         SetWindowLongPtr(hwnd, GWL_EXSTYLE, new IntPtr(ex));
     }
 
-    /// <summary>
-    /// The borderless presenter still leaves a dialog frame on the window. Once a window region is set Windows paints
-    /// it in the classic style: a light 3 px line around the pill. Strip it so the client area fills the window.
-    /// </summary>
-    public static void RemoveFrame(IntPtr hwnd)
-    {
-        SetWindowLongPtr(hwnd, GWL_STYLE, new IntPtr(GetWindowLongPtr(hwnd, GWL_STYLE).ToInt64() & ~FrameStyles));
-        SetWindowLongPtr(hwnd, GWL_EXSTYLE, new IntPtr(GetWindowLongPtr(hwnd, GWL_EXSTYLE).ToInt64() & ~FrameExStyles));
-        SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_REFRAME);
-    }
+    /// <summary>Makes Windows ask for the frame size again (<c>WM_NCCALCSIZE</c>, answered by <see cref="WindowMessageHub"/>).</summary>
+    public static void RecalculateFrame(IntPtr hwnd) => SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_REFRAME);
 
     /// <summary>We draw our own pill shape, so turn off Windows 11 auto rounding and the accent border.</summary>
     public static void DisableDwmChrome(IntPtr hwnd)

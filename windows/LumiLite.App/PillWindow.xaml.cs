@@ -81,7 +81,6 @@ public sealed partial class PillWindow : Window
             AppWindow.SetIcon(iconPath);
         }
         NativeMethods.MakeToolWindow(_hwnd);
-        NativeMethods.RemoveFrame(_hwnd);
         NativeMethods.DisableDwmChrome(_hwnd);
         _backdrop = new GlassBackdropService(this);
 
@@ -115,6 +114,7 @@ public sealed partial class PillWindow : Window
         _eyes.FrameChanged += _ => RenderEyes();
 
         _messages = new WindowMessageHub(_hwnd);
+        NativeMethods.RecalculateFrame(_hwnd);
         _messages.ClipboardUpdated += OnClipboardUpdated;
         _messages.SessionLocked += OnSystemPause;
         _messages.Suspending += OnSystemPause;
