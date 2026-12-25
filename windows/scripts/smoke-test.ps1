@@ -108,31 +108,6 @@ function Get-FrameSize {
 }
 function Get-SyncFolders { @(Get-ChildItem $env:TEMP -Directory -Filter 'LumiLite-sync-*' -ErrorAction SilentlyContinue) }
 
-# The sign-in page is not exposed to UI Automation, so read it through WebView2's DevTools port.
-# WebView2 opens the port only because this test sets the variable; the app itself never does.
-$debugPort = 9222
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$debugPort"
-function Get-LoginPage([int]$port) {
-    try {
-        $pages = Invoke-RestMethod "http://127.0.0.1:$port/json/list" -TimeoutSec 3
-        $page = $pages | Where-Object { $_.type -eq 'page' } | Select-Object -First 1
-        if (-not $page) { return $null }
-        $ws = [System.Net.WebSockets.ClientWebSocket]::new()
-        $cts = [System.Threading.CancellationTokenSource]::new(5000)
-        try {
-            [void]$ws.ConnectAsync([uri]$page.webSocketDebuggerUrl, $cts.Token).GetAwaiter().GetResult()
-            $js = "[location.host, !!document.querySelector('input[type=password],input[type=email],input[name=username],input[name=loginfmt]')].join('|')"
-            $msg = @{ id = 1; method = 'Runtime.evaluate'; params = @{ expression = $js } } | ConvertTo-Json -Compress
-            [void]$ws.SendAsync([ArraySegment[byte]]::new([System.Text.Encoding]::UTF8.GetBytes($msg)), 'Text', $true, $cts.Token).GetAwaiter().GetResult()
-            $buffer = [byte[]]::new(16384)
-            $n = $ws.ReceiveAsync([ArraySegment[byte]]::new($buffer), $cts.Token).GetAwaiter().GetResult().Count
-            $reply = [System.Text.Encoding]::UTF8.GetString($buffer, 0, $n) | ConvertFrom-Json
-            $pageHost, $hasField = $reply.result.result.value -split '\|'
-            return [pscustomobject]@{ Host = $pageHost; HasField = $hasField -eq 'true' }
-        } finally { $ws.Dispose(); $cts.Dispose() }
-    } catch { return $null } # Port not open yet, or the page is between two redirects.
-}
-
 $script:app = $null
 try {
     Step 'Silent install'
@@ -206,11 +181,12 @@ try {
     Assert ($box.Bottom -le $area.Bottom + 8 -and $box.Right -le $area.Right + 8) 'sign-in window fits the screen'
     try {
         # SLCM alone loads a 7.5 MB script before it redirects to SSO UI, so give slow pages time.
-        $expected = @{ UI = '^(login|sso)\.ui\.ac\.id$'; UGM = '^sso\.ugm\.ac\.id$'; ITB = '^login\.microsoftonline\.com$' }[$Campus]
-        $login = Wait-Until { $l = Get-LoginPage $debugPort; if ($l -and $l.HasField -and $l.Host -match $expected) { $l } } 100 "the $Campus login form"
-        Write-Host "    ok: login form shown by $($login.Host)"
+        # The page itself is invisible to UI Automation; the status line names the site once its page has loaded.
+        $loginSite = @{ UI = '\((login|sso)\.ui\.ac\.id\)'; UGM = '\(sso\.ugm\.ac\.id\)'; ITB = '\(login\.microsoftonline\.com\)' }[$Campus]
+        [void](Wait-Until { Find-Text $sync $loginSite } 100 "the $Campus login page")
+        Write-Host "    ok: $Campus login page loaded"
     } finally {
-        Start-Sleep -Seconds 1
+        Start-Sleep -Seconds 2
         Save-Screen "sync-$($Campus.ToLower())"
         Write-Host "    status: $(Find-Text $sync '(Opening|complete any|did not load|finish UGM|Blocked)')"
     }

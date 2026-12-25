@@ -510,12 +510,12 @@ public sealed class EphemeralWebSyncWindow
     private async void OnNavigationCompleted(CoreWebView2 sender, CoreWebView2NavigationCompletedEventArgs e)
     {
         // OperationCanceled is a redirect replacing the page before it finished, which SSO does all the time.
-        if (_awaitingFirstPage && _step is { } step && e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
+        if (_step is { } step && e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
         {
+            // There is no address bar here, so name the site that is asking for the password.
+            if (e.IsSuccess) SetStatus($"{step.Title} ({new Uri(sender.Source).Host}): complete any SSO, captcha or verification here. This window stays open until you are signed in.");
+            else if (_awaitingFirstPage) SetStatus($"{step.DisplayName} did not load ({e.WebErrorStatus}). Check your connection, then press Cancel and Sync Now again.");
             _awaitingFirstPage = false;
-            SetStatus(e.IsSuccess
-                ? $"{step.Title}: complete any SSO, captcha or verification here. This window stays open until you are signed in."
-                : $"{step.DisplayName} did not load ({e.WebErrorStatus}). Check your connection, then press Cancel and Sync Now again.");
         }
 
         if (_onPageLoaded is not { } handler || !e.IsSuccess || !Uri.TryCreate(sender.Source, UriKind.Absolute, out var uri)) return;
