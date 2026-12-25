@@ -179,6 +179,7 @@ public sealed partial class PillWindow
         _campusCache = null;
         _edunexDeadlines = [];
         _moodleKeyDeadlines = [];
+        _syncError = null;
         SettingsStatus.Text = "Campus tokens, keys and cached schedule removed from this PC.";
         UpdateAcademicUi();
         UpdateDeadlineUi();

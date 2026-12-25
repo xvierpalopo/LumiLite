@@ -156,6 +156,26 @@ public sealed partial class PillWindow
 
     // MARK: - File Shelf (drag & drop)
 
+    /// <summary>
+    /// Picking up a file in Explorer deactivates and collapses the card, so dragging onto the pill has to open it:
+    /// the whole window accepts the drop and switches to the shelf.
+    /// </summary>
+    private void Root_DragEnter(object sender, DragEventArgs e)
+    {
+        if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
+        _hoverTimer.Stop();
+        ApplyHoverIntent(_hover.Click());
+        Tabs.SelectedIndex = FocusTabIndex;
+    }
+
+    private void Root_DragLeave(object sender, DragEventArgs e) => CollapseAfterDrag();
+
+    private void CollapseAfterDrag()
+    {
+        _hover.PointerExited(DateTimeOffset.Now);
+        ScheduleHoverTimer();
+    }
+
     private void Shelf_DragOver(object sender, DragEventArgs e)
     {
         if (e.DataView.Contains(StandardDataFormats.StorageItems))
@@ -169,6 +189,7 @@ public sealed partial class PillWindow
     {
         if (!e.DataView.Contains(StandardDataFormats.StorageItems)) return;
         var items = await e.DataView.GetStorageItemsAsync();
+        _hover.PointerEntered(DateTimeOffset.Now); // Stay open so the new item is visible; leaving the card collapses it as usual.
         _shelf.Add(items.Select(i => i.Path).Where(p => !string.IsNullOrEmpty(p)), DateTimeOffset.Now);
         LocalStorage.SaveShelf(_shelf.Items);
         RenderShelf();

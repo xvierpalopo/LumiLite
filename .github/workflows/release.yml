@@ -150,6 +150,9 @@ jobs:
           Get-ChildItem | Format-Table Name, Length
           Pop-Location
 
+      - name: Live app check (install, open, sign-in window, uninstall)
+        run: ./windows/scripts/smoke-test.ps1 -Setup windows/dist/LumiLite-Setup.exe -Campus UI -OutDir smoke-output
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-windows

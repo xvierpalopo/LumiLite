@@ -1,5 +1,6 @@
 using System.Text.Json;
 using LumiLite.Core.Campus;
+using LumiLite.Core.Mascot;
 
 namespace LumiLite.Core.Schedule;
 
@@ -137,24 +138,30 @@ public sealed record CampusSyncPlan(CampusSyncOptions Options, string WindowTitl
 
 public sealed record MoodleSource(SyncStepId Id, string Name, Uri Site, IReadOnlyList<string> SsoHosts)
 {
-    public static readonly MoodleSource Scele = new(SyncStepId.SceleLms, "SCELE UI", new Uri("https://scele.cs.ui.ac.id/"), ["scele.cs.ui.ac.id", "sso.ui.ac.id", "login.ui.ac.id", "accounts.ui.ac.id"]);
-    public static readonly MoodleSource Emas3 = new(SyncStepId.Emas3Lms, "EMAS 3 UI", new Uri("https://emas3.ui.ac.id/"), ["emas3.ui.ac.id", "sso.ui.ac.id", "login.ui.ac.id", "accounts.ui.ac.id"]);
+    /// <summary>SSO UI hosts, listed one by one (never <c>ui.ac.id</c>) so non-Fasilkom plans cannot reach SCELE. Must stay first: the sources below read it.</summary>
+    internal static readonly string[] UiSso = ["sso.ui.ac.id", "login.ui.ac.id", "accounts.ui.ac.id", "cas.ui.ac.id", "academic.ui.ac.id"];
+
+    public static readonly MoodleSource Scele = new(SyncStepId.SceleLms, "SCELE UI", new Uri("https://scele.cs.ui.ac.id/"), ["scele.cs.ui.ac.id", .. UiSso]);
+    public static readonly MoodleSource Emas3 = new(SyncStepId.Emas3Lms, "EMAS 3 UI", new Uri("https://emas3.ui.ac.id/"), ["emas3.ui.ac.id", .. UiSso]);
     public static readonly MoodleSource Elok = new(SyncStepId.ElokLms, "eLOK UGM", new Uri("https://elok.ugm.ac.id/"), ["elok.ugm.ac.id", "sso.ugm.ac.id"]);
 
     public string Host => Site.Host;
     public Uri Dashboard => new(Site, "my/");
+
+    /// <summary>Short label stored on each deadline, e.g. "SCELE", "EMAS" or "eLOK".</summary>
+    public string DeadlineSource => Name.Split(' ')[0];
 }
 
 /// <summary>Builds the one-door, one-window sync plan per campus (parity with macOS <c>UnifiedCampusSSOSyncService</c>).</summary>
 public static class CampusSyncPlanner
 {
-    public static readonly Uri UgmElokLogin = new("https://elok.ugm.ac.id/login/index.php");
+    public static readonly Uri UgmElokLogin = new("https://elok.ugm.ac.id/login/index.php?authCAS=CAS");
     public static readonly Uri SlcmSchedulePage = new("https://slcm.ui.ac.id/akademik/course-plan/view-schedule");
     public static readonly Uri EdunexSso = new("https://sso-edunex.itb.ac.id/");
     public static readonly Uri TeamsStart = new("https://teams.microsoft.com/");
 
-    private static readonly string[] MicrosoftSignIn = ["login.microsoftonline.com", "login.live.com", "aadcdn.msftauth.net", "aadcdn.msauth.net", "sso.itb.ac.id"];
-    private static readonly string[] SlcmHosts = ["slcm.ui.ac.id", "sso.ui.ac.id", "login.ui.ac.id"];
+    private static readonly string[] MicrosoftSignIn = ["login.microsoftonline.com", "login.microsoft.com", "login.live.com", "account.live.com", "aadcdn.msftauth.net", "aadcdn.msauth.net", "sso.itb.ac.id", "sts.itb.ac.id"];
+    private static readonly string[] SlcmHosts = ["slcm.ui.ac.id", .. MoodleSource.UiSso];
     private static readonly string[] SimasterHosts = ["simaster.ugm.ac.id", "sso.ugm.ac.id"];
     private static readonly string[] SixHosts = ["six.itb.ac.id", .. MicrosoftSignIn];
     private static readonly string[] EdunexHosts = ["sso-edunex.itb.ac.id", "edunex.itb.ac.id", .. MicrosoftSignIn];
@@ -171,7 +178,10 @@ public static class CampusSyncPlanner
     {
         var slcm = new SyncStep(
             SyncStepId.SlcmSchedule, "Login via SSO UI · SLCM", SlcmSchedulePage, SyncStepKind.InterceptPayloads, SlcmHosts, ["slcm.ui.ac.id"], ["schedule"],
-            [SyncScripts.FetchXhrInterceptor([@"\/course-plan\/me\/schedule(?:[?#]|$)", @"\/course-plan\/me\/classes(?:[?#]|$)"], ["slcm.ui.ac.id"])],
+            [
+                SyncScripts.FetchXhrInterceptor([@"\/course-plan\/me\/schedule(?:[?#]|$)", @"\/course-plan\/me\/classes(?:[?#]|$)"], ["slcm.ui.ac.id"]),
+                SyncScripts.SsoAutoContinue(["slcm.ui.ac.id"]),
+            ],
             TimeSpan.FromSeconds(240));
         var steps = new List<SyncStep> { slcm };
         if (options.Faculty == UIFacultyMode.Fasilkom)
@@ -185,7 +195,7 @@ public static class CampusSyncPlanner
             steps.Add(MoodleStep(MoodleSource.Emas3, "Sync EMAS 3 UI", null));
         }
 
-        return Plan(options, "Login via SSO UI", steps, TimeSpan.FromSeconds(360));
+        return Plan(options, "Login via SSO UI", steps, TimeSpan.FromSeconds(900));
     }
 
     private static CampusSyncPlan BuildUGM(CampusSyncOptions options)
@@ -193,9 +203,12 @@ public static class CampusSyncPlanner
         var elok = MoodleStep(MoodleSource.Elok, "Login via SSO UGM · eLOK", UgmElokLogin, TimeSpan.FromSeconds(240));
         var simaster = new SyncStep(
             SyncStepId.SimasterSchedule, "Sync SIMASTER UGM", SimasterPage.Portal, SyncStepKind.SimasterSchedule, SimasterHosts, ["simaster.ugm.ac.id"], ["mhs_jadwal_kuliah/content"],
-            [SyncScripts.FetchXhrInterceptor([@"\/akademik\/mhs_jadwal_kuliah\/content\/?"], ["simaster.ugm.ac.id"])],
+            [
+                SyncScripts.FetchXhrInterceptor([@"\/akademik\/mhs_jadwal_kuliah\/content\/?"], ["simaster.ugm.ac.id"]),
+                SyncScripts.SsoAutoContinue(["simaster.ugm.ac.id"]),
+            ],
             TimeSpan.FromSeconds(300));
-        return Plan(options, "Login via SSO UGM", [elok, simaster], TimeSpan.FromSeconds(540));
+        return Plan(options, "Login via SSO UGM", [elok, simaster], TimeSpan.FromSeconds(900), "ugm.ac.id");
     }
 
     private static CampusSyncPlan BuildITB(CampusSyncOptions options)
@@ -220,10 +233,10 @@ public static class CampusSyncPlanner
 
     private static SyncStep MoodleStep(MoodleSource source, string title, Uri? start, TimeSpan? timeout = null) =>
         new(source.Id, title, start ?? source.Dashboard, SyncStepKind.MoodleDashboard, source.SsoHosts, [source.Host], [SyncScripts.MoodleAjaxPayloadKey],
-            [SyncScripts.MoodleDashboardAjax([source.Host])], timeout ?? TimeSpan.FromSeconds(180));
+            [SyncScripts.MoodleDashboardAjax([source.Host]), SyncScripts.SsoAutoContinue([source.Host])], timeout ?? TimeSpan.FromSeconds(180));
 
-    private static CampusSyncPlan Plan(CampusSyncOptions options, string title, IReadOnlyList<SyncStep> steps, TimeSpan total) =>
-        new(options, title, steps.SelectMany(s => s.StepHosts).Select(HostAllowlist.Normalize).Distinct().ToList(), steps, total);
+    private static CampusSyncPlan Plan(CampusSyncOptions options, string title, IReadOnlyList<SyncStep> steps, TimeSpan total, params string[] extraHosts) =>
+        new(options, title, steps.SelectMany(s => s.StepHosts).Concat(extraHosts).Select(HostAllowlist.Normalize).Distinct().ToList(), steps, total);
 }
 
 /// <summary>
@@ -246,6 +259,32 @@ public static class SyncScripts
         "XMLHttpRequest.prototype.open=function(m,u){this.__lumiUrl=u;return __o.apply(this,arguments);};" +
         "XMLHttpRequest.prototype.send=function(){var x=this;x.addEventListener('load',function(){try{var k=__m(x.__lumiUrl);if(k&&x.status>=200&&x.status<300&&(x.responseType===''||x.responseType==='text')){__lumiPost('intercept',k,x.__lumiUrl,x.responseText);}}catch(_){}});return __s.apply(this,arguments);};" +
         "})();";
+
+    /// <summary>
+    /// On a portal's own login page (host-guarded, so never on the SSO form itself), follows the "Sign in with SSO"
+    /// link at most twice per tab, so one SSO session carries through every step without extra clicks.
+    /// Parity with macOS <c>ssoAutoContinueScript</c>. Pages without such a link (SCELE, EMAS 3) are left untouched.
+    /// </summary>
+    public static string SsoAutoContinue(IEnumerable<string> portalHosts) =>
+        "(function(){" + HostAllowlist.HostGuardJs(portalHosts) + """
+        function __go(){try{
+        if(/[?&]ticket=/.test(location.search))return;
+        var path=(location.pathname||'').toLowerCase(),body=document.body;
+        var simaster=!!document.querySelector('a[href*="/ugmfw/signin_simaster/signin_proses"]');
+        var login=/login|signin|sign-in|auth|accounts/.test(path)||(body&&body.classList&&body.classList.contains('notloggedin'))||((path==='/'||path==='')&&simaster);
+        if(!login)return;
+        var n=Number(sessionStorage.getItem('lumi-sso-continue')||0);if(n>=2)return;
+        var links=document.querySelectorAll('a[href]');
+        for(var i=0;i<links.length;i++){
+        var href=String(links[i].href||''),text=String(links[i].textContent||'').toLowerCase();
+        if(/logout|signout|help|bantuan|faq|forgot|lupa|reset|register|daftar|panduan|guide/i.test(href))continue;
+        if(/\b(lupa|forgot|reset|bantuan|help|faq|panduan|daftar|register)\b/i.test(text))continue;
+        if(/[?&]authCAS=CAS\b/i.test(href)||/\/ugmfw\/signin_simaster\/signin_proses(?:[\/?#]|$)/i.test(href)||/^https:\/\/sso\.(ui|ugm)\.ac\.id\/(?:cas\d*\/)?login(?:[\/?#]|$)/i.test(href)){
+        sessionStorage.setItem('lumi-sso-continue',String(n+1));location.assign(href);return;}}
+        }catch(_){}}
+        if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',__go);}else{__go();}
+        })();
+        """;
 
     public static string LocalStorageReader(string key, IEnumerable<string> allowedHosts) =>
         "(function(){" + HostAllowlist.HostGuardJs(allowedHosts) + PostFn +
@@ -283,6 +322,33 @@ public static class SyncScripts
     /// <summary>Returns <c>[title, html]</c> as a JSON array for page classification.</summary>
     public const string PageSnapshot =
         "JSON.stringify([document.title||'',document.documentElement?document.documentElement.outerHTML.slice(0,400000):''])";
+}
+
+/// <summary>Combines a new sync with the offline cache so one failed service never erases another service's tasks.</summary>
+public static class CampusDeadlineMerge
+{
+    private static readonly (SyncStepId Step, string Source)[] StepSources =
+    [
+        (SyncStepId.SceleLms, MoodleSource.Scele.DeadlineSource),
+        (SyncStepId.Emas3Lms, MoodleSource.Emas3.DeadlineSource),
+        (SyncStepId.ElokLms, MoodleSource.Elok.DeadlineSource),
+        (SyncStepId.TeamsLms, "Teams"),
+    ];
+
+    /// <summary>Services that finished are replaced by <paramref name="captured"/>; the rest keep what was cached.</summary>
+    public static List<AcademicDeadline> AfterSync(IEnumerable<AcademicDeadline> previous, IEnumerable<AcademicDeadline> captured, IReadOnlyCollection<SyncStepId> completed)
+    {
+        var refreshed = StepSources.Where(s => completed.Contains(s.Step)).Select(s => s.Source).ToHashSet(StringComparer.Ordinal);
+        return [.. previous.Where(d => !refreshed.Contains(d.Source)), .. captured];
+    }
+
+    /// <summary>One list for the UI. The course is part of the key: two courses can both have "Tugas 1" due at the same time.</summary>
+    public static List<AcademicDeadline> Combine(params IEnumerable<AcademicDeadline>[] sources) =>
+        sources.SelectMany(s => s)
+            .GroupBy(d => (d.Title, d.CourseName, d.DueAt))
+            .Select(g => g.First())
+            .OrderBy(d => d.DueAt)
+            .ToList();
 }
 
 public enum CampusSwitchStage
@@ -353,11 +419,15 @@ public static class CampusCredentials
 {
     public static string EdunexToken => "campus-itb-edunex";
 
+    /// <summary>EMAS 3 key for non-Fasilkom, kept apart from the SCELE key so neither is ever sent to the other site.</summary>
+    public static string Emas3Key => "moodle-ui-emas3";
+
     public static string MoodleKey(CampusKind campus) => $"moodle-{campus.ToString().ToLowerInvariant()}";
 
     public static IReadOnlyList<string> SecretNames(CampusKind campus) => campus switch
     {
         CampusKind.ITB => [EdunexToken],
+        CampusKind.UI => [MoodleKey(campus), Emas3Key],
         _ => [MoodleKey(campus)],
     };
 }

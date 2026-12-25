@@ -39,6 +39,9 @@ public sealed record CampusCache
     public CampusKind Campus { get; init; }
     public List<ClassSession> Sessions { get; init; } = [];
     public List<AcademicDeadline> Deadlines { get; init; } = [];
+    /// <summary>Last lists fetched with a saved Edunex token or Moodle key, shown while offline.</summary>
+    public List<AcademicDeadline> EdunexDeadlines { get; init; } = [];
+    public List<AcademicDeadline> MoodleKeyDeadlines { get; init; } = [];
     public DateTimeOffset? SyncedAt { get; init; }
     public string? SemesterLabel { get; init; }
     public Dictionary<string, string> StepErrors { get; init; } = [];

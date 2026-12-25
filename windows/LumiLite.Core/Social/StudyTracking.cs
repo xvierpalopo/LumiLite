@@ -269,7 +269,7 @@ public sealed class SeeLumiSocialClient
         {
             response = await _http.SendAsync(request, ct).ConfigureAwait(false);
         }
-        catch (HttpRequestException)
+        catch (Exception ex) when (ex is HttpRequestException || (ex is TaskCanceledException && !ct.IsCancellationRequested))
         {
             throw new SocialException(SocialErrorKind.Offline, "Network unavailable.");
         }

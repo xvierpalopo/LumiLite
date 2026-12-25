@@ -10,6 +10,7 @@ namespace LumiLite.App.Interop;
 internal static class NativeMethods
 {
     public const int GWL_EXSTYLE = -20;
+    private const uint SWP_REFRAME = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020; // NOSIZE, NOMOVE, NOZORDER, NOACTIVATE, FRAMECHANGED
     public const long WS_EX_TOOLWINDOW = 0x00000080L;
     public const long WS_EX_APPWINDOW = 0x00040000L;
 
@@ -37,6 +38,10 @@ internal static class NativeMethods
 
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
     public static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
 
     [DllImport("user32.dll")]
     public static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, [MarshalAs(UnmanagedType.Bool)] bool bRedraw);
@@ -72,6 +77,9 @@ internal static class NativeMethods
         ex = (ex | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW;
         SetWindowLongPtr(hwnd, GWL_EXSTYLE, new IntPtr(ex));
     }
+
+    /// <summary>Makes Windows ask for the frame size again (<c>WM_NCCALCSIZE</c>, answered by <see cref="WindowMessageHub"/>).</summary>
+    public static void RecalculateFrame(IntPtr hwnd) => SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, SWP_REFRAME);
 
     /// <summary>We draw our own pill shape, so turn off Windows 11 auto rounding and the accent border.</summary>
     public static void DisableDwmChrome(IntPtr hwnd)

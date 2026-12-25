@@ -6,9 +6,14 @@ namespace LumiLite.App.Interop;
 /// One window subclass that turns Win32 broadcast messages into events, so nothing polls:
 /// <c>WM_CLIPBOARDUPDATE</c> (via <c>AddClipboardFormatListener</c>), <c>WM_WTSSESSION_CHANGE</c>
 /// (screen lock/unlock via <c>WTSRegisterSessionNotification</c>) and <c>WM_POWERBROADCAST</c> (sleep/resume).
+/// It also keeps the window frameless: the borderless presenter leaves a dialog frame that Windows paints in the
+/// classic style (a light 3 px line around the pill) once a window region is set.
 /// </summary>
 internal sealed class WindowMessageHub : IDisposable
 {
+    private const uint WM_NCCALCSIZE = 0x0083;
+    private const uint WM_NCPAINT = 0x0085;
+    private const uint WM_NCACTIVATE = 0x0086;
     private const uint WM_CLIPBOARDUPDATE = 0x031D;
     private const uint WM_WTSSESSION_CHANGE = 0x02B1;
     private const uint WM_POWERBROADCAST = 0x0218;
@@ -51,6 +56,11 @@ internal sealed class WindowMessageHub : IDisposable
     {
         switch (msg)
         {
+            case WM_NCCALCSIZE when wParam != IntPtr.Zero:
+            case WM_NCPAINT:
+                return IntPtr.Zero; // The client area is the whole window, so there is no frame to measure or paint.
+            case WM_NCACTIVATE:
+                return DefSubclassProc(hwnd, msg, wParam, new IntPtr(-1)); // -1: change state without repainting a frame.
             case WM_CLIPBOARDUPDATE:
                 ClipboardUpdated?.Invoke();
                 break;

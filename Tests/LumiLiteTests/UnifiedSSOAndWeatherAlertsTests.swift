@@ -580,6 +580,40 @@ struct UnifiedSSOAndWeatherAlertsTests {
 
     // MARK: - 4. Proactive Weather Alerts (Rainy Today, Hot Today, High UV Today)
 
+    @Test("Rain, heat and UV that already passed today do not raise an evening alert")
+    func proactiveWeatherAlertsIgnoreHoursThatAlreadyPassed() {
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = TimeZone(secondsFromGMT: 7 * 3600)
+        df.dateFormat = "yyyy-MM-dd'T'HH:mm"
+        func kinds(at time: String) -> [ProactiveWeatherAlertKind] {
+            let now = df.date(from: "2026-12-25T\(time)")!
+            let snapshot = WeatherSnapshot(
+                location: .defaultUIDepok,
+                bmkgAreaName: "Depok",
+                current: OpenMeteoCurrentSummary(temperatureC: 26, apparentTemperatureC: 28, weatherCode: 3, dailyHighC: 35, dailyLowC: 24, uvIndex: 0),
+                hourly: (0..<24).map { h in
+                    let afternoon = h == 14
+                    return HourlyWeatherPoint(
+                        date: df.date(from: String(format: "2026-12-25T%02d:00", h))!, hourLabel: "\(h)",
+                        temperatureC: afternoon ? 35 : 26, weatherCode: afternoon ? 63 : 3,
+                        precipitationProbability: afternoon ? 90 : 10, precipitationMM: afternoon ? 8 : 0
+                    )
+                },
+                daily: [DailyWeatherDay(id: "2026-12-25", date: now, weatherCode: 63, tempMaxC: 35, tempMinC: 24, precipitationProbabilityMax: 90, precipitationSumMM: 8, uvIndexMax: 9)],
+                nowHourIndex: 0,
+                utcOffsetSeconds: 7 * 3600,
+                slots: [],
+                rainWindows: [],
+                alert: RainAlertSummary(headline: "", detail: ""),
+                sourceNames: ["Open-Meteo"]
+            )
+            return ProactiveWeatherAlertEvaluator.evaluate(snapshot: snapshot, alertsEnabled: true, now: now).map(\.kind)
+        }
+        #expect(kinds(at: "08:00") == [.rainyToday, .hotToday, .highUVToday])
+        #expect(kinds(at: "21:37").isEmpty)
+    }
+
     @Test("ProactiveWeatherAlertEvaluator triggers Rainy, Hot, High UV, respects toggle, and deduplicates per day")
     func proactiveWeatherAlertEvaluationAndDedup() {
         let df = DateFormatter()

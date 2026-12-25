@@ -22,17 +22,29 @@ public sealed partial class PillWindow
     private bool _syncRunning;
     private CancellationTokenSource? _syncCts;
     private int _campusGeneration;
+    private string? _syncError;
 
     private CampusSyncOptions SyncOptions => new(_settings.Campus, _settings.Faculty, _settings.IncludeUIEmas3, _settings.IncludeItbTeams);
 
     private IReadOnlyList<AcademicDeadline> AllDeadlines =>
-        (_campusCache?.Deadlines ?? []).Concat(_moodleKeyDeadlines).Concat(_edunexDeadlines)
-            .GroupBy(d => (d.Title, d.DueAt))
-            .Select(g => g.First())
-            .OrderBy(d => d.DueAt)
-            .ToList();
+        CampusDeadlineMerge.Combine(_campusCache?.Deadlines ?? [], _moodleKeyDeadlines, _edunexDeadlines);
 
-    private void LoadCampusCache() => _campusCache = LocalStorage.LoadCampusCache(_settings.Campus);
+    private void LoadCampusCache()
+    {
+        _campusCache = LocalStorage.LoadCampusCache(_settings.Campus);
+        _edunexDeadlines = _campusCache?.EdunexDeadlines ?? [];
+        _moodleKeyDeadlines = _campusCache?.MoodleKeyDeadlines ?? [];
+    }
+
+    private void SaveTokenDeadlines()
+    {
+        _campusCache = (_campusCache ?? new CampusCache { Campus = _settings.Campus }) with
+        {
+            EdunexDeadlines = [.. _edunexDeadlines],
+            MoodleKeyDeadlines = [.. _moodleKeyDeadlines],
+        };
+        LocalStorage.SaveCampusCache(_campusCache);
+    }
 
     private WeeklyScheduleView ScheduleView => new(
         _scope,
@@ -76,7 +88,7 @@ public sealed partial class PillWindow
         var view = ScheduleView;
         var now = DateTimeOffset.Now;
         CampusSummary.Text = CampusSyncPlanner.Build(SyncOptions).ServiceSummary;
-        SyncStatusText.Text = _syncRunning ? "Syncing… finish sign-in in the Lumi sync window." : view.StatusText(now);
+        SyncStatusText.Text = _syncRunning ? "Syncing… finish sign-in in the Lumi sync window." : _syncError ?? view.StatusText(now);
         var errors = _campusCache?.StepErrors.Values.ToList() ?? [];
         SemesterText.Text = string.Join(" · ", new[] { view.SemesterLabel is { Length: > 0 } semester ? $"Active semester: {semester}" : null }
             .Concat(errors.Take(2))
@@ -205,6 +217,7 @@ public sealed partial class PillWindow
     {
         if (_syncRunning) return;
         _syncRunning = true;
+        _syncError = null;
         var syncCampus = _settings.Campus;
         var generation = _campusGeneration;
         var syncCts = new CancellationTokenSource();
@@ -222,12 +235,13 @@ public sealed partial class PillWindow
             }
 
             var previous = _campusCache?.Campus == syncCampus ? _campusCache : null;
-            var deadlines = capture.Deadlines.ToList();
             _campusCache = new CampusCache
             {
                 Campus = syncCampus,
                 Sessions = capture.ScheduleSynced ? capture.Sessions : previous?.Sessions ?? [],
-                Deadlines = deadlines.Count > 0 || capture.CompletedSteps.Count > 0 ? deadlines : previous?.Deadlines ?? [],
+                Deadlines = CampusDeadlineMerge.AfterSync(previous?.Deadlines ?? [], capture.Deadlines, capture.CompletedSteps),
+                EdunexDeadlines = [.. _edunexDeadlines],
+                MoodleKeyDeadlines = [.. _moodleKeyDeadlines],
                 SyncedAt = capture.ScheduleSynced ? DateTimeOffset.Now : previous?.SyncedAt,
                 SemesterLabel = capture.SemesterLabel ?? previous?.SemesterLabel,
                 StepErrors = capture.StepErrors.ToDictionary(p => p.Key.ToString(), p => p.Value),
@@ -236,7 +250,8 @@ public sealed partial class PillWindow
         }
         catch (Exception ex) when (ex is OperationCanceledException or InvalidOperationException or System.Runtime.InteropServices.COMException or IOException)
         {
-            SettingsStatus.Text = ex is OperationCanceledException
+            // Shown right under the Sync Now button that was pressed.
+            _syncError = ex is OperationCanceledException
                 ? "Sync cancelled. The sign-in window's data was erased."
                 : ex is InvalidOperationException && !string.IsNullOrWhiteSpace(ex.Message)
                     ? ex.Message
@@ -261,7 +276,6 @@ public sealed partial class PillWindow
     {
         var generation = _campusGeneration;
         var campus = _settings.Campus;
-        _edunexDeadlines = [];
         if (campus == CampusKind.ITB && SecretStore.Load(CampusCredentials.EdunexToken) is { } token)
         {
             try
@@ -269,6 +283,7 @@ public sealed partial class PillWindow
                 var fetched = await new EdunexClient(Http).FetchAllDeadlinesAsync(token);
                 if (generation != _campusGeneration || _settings.Campus != campus) return;
                 _edunexDeadlines = fetched;
+                SaveTokenDeadlines();
             }
             catch (EdunexException ex)
             {
@@ -288,11 +303,13 @@ public sealed partial class PillWindow
 
     // MARK: - Advanced Moodle Security Key fallback
 
-    private string MoodleSecretName => CampusCredentials.MoodleKey(_settings.Campus);
+    private bool UsesEmas3Key => _settings is { Campus: CampusKind.UI, Faculty: UIFacultyMode.NonFasilkom };
+
+    private string MoodleSecretName => UsesEmas3Key ? CampusCredentials.Emas3Key : CampusCredentials.MoodleKey(_settings.Campus);
 
     private Uri? MoodleSite => _settings.Campus switch
     {
-        CampusKind.UI => MoodleRest.Scele,
+        CampusKind.UI => UsesEmas3Key ? MoodleRest.Emas3 : MoodleRest.Scele,
         CampusKind.UGM => MoodleRest.Elok,
         _ => null,
     };
@@ -317,6 +334,7 @@ public sealed partial class PillWindow
     {
         SecretStore.Delete(MoodleSecretName);
         _moodleKeyDeadlines = [];
+        SaveTokenDeadlines();
         SettingsStatus.Text = "Security key removed from this PC.";
         UpdateAcademicUi();
         UpdateDeadlineUi();
@@ -324,16 +342,20 @@ public sealed partial class PillWindow
 
     private async Task SyncMoodleKeyAsync()
     {
-        _moodleKeyDeadlines = [];
-        if (MoodleSite is not { } site || SecretStore.Load(MoodleSecretName) is not { } token) return;
+        var secretName = MoodleSecretName;
+        if (MoodleSite is not { } site || SecretStore.Load(secretName) is not { } token) return;
+        var generation = _campusGeneration;
         try
         {
             var client = new MoodleClient(Http, site);
-            _moodleKeyDeadlines = await client.GetUpcomingDeadlinesAsync(token, DateTimeOffset.Now);
+            var fetched = await client.GetUpcomingDeadlinesAsync(token, DateTimeOffset.Now);
+            if (generation != _campusGeneration) return; // The campus changed while this request was running.
+            _moodleKeyDeadlines = fetched;
+            SaveTokenDeadlines();
         }
         catch (MoodleException ex)
         {
-            if (ex.IsInvalidToken) SecretStore.Delete(MoodleSecretName);
+            if (ex.IsInvalidToken) SecretStore.Delete(secretName);
             SettingsStatus.Text = ex.IsInvalidToken ? "That security key was rejected. Generate a new one and paste it again." : ex.Message;
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
@@ -393,8 +415,7 @@ public sealed partial class PillWindow
             if (result.ClearCachedSchedule) LocalStorage.DeleteCampusCache(current.Campus);
             _settings = _settings with { Campus = result.Target.Campus, Faculty = result.Target.Faculty };
             LocalStorage.SaveSettings(_settings);
-            _moodleKeyDeadlines = [];
-            _edunexDeadlines = [];
+            _syncError = null;
             LoadCampusCache();
             _weatherFetchedAt = DateTimeOffset.MinValue;
             UpdateAcademicUi();

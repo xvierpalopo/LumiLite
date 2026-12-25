@@ -241,7 +241,7 @@ public sealed partial class PillWindow
             {
                 await LoadRanksAsync();
             }
-            catch (SocialException ex)
+            catch (Exception ex) when (ex is SocialException or HttpRequestException or TaskCanceledException)
             {
                 SocialStatus.Text = ex.Message;
             }
@@ -264,6 +264,11 @@ public sealed partial class PillWindow
             SocialStatus.Text = ex.ShouldFallbackToLocalOnly
                 ? $"Local Study Tracking Only: {ex.Message}"
                 : ex.Message;
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or IOException or System.Text.Json.JsonException)
+        {
+            Diagnostics.CrashGuard.Log("Social request", ex);
+            SocialStatus.Text = "SeeLumi did not respond properly. Try again in a moment.";
         }
 
         UpdateSocialUi();

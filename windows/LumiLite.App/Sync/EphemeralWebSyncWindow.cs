@@ -1,8 +1,10 @@
 using System.Text.Json;
+using LumiLite.App.Interop;
 using LumiLite.Core.Campus;
 using LumiLite.Core.Mascot;
 using LumiLite.Core.Schedule;
 using LumiLite.Core.Security;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.Web.WebView2.Core;
@@ -45,6 +47,7 @@ public sealed class EphemeralWebSyncWindow
     private SyncStep? _step;
     private Func<Uri, Task>? _onPageLoaded;
     private bool _windowClosed;
+    private bool _awaitingFirstPage;
 
     private EphemeralWebSyncWindow(CampusSyncPlan plan)
     {
@@ -64,12 +67,24 @@ public sealed class EphemeralWebSyncWindow
         Grid.SetRow(_webView, 1);
         root.Children.Add(_webView);
         _window = new Window { Title = $"{plan.WindowTitle} · Lumi Lite", Content = root };
-        _window.AppWindow.Resize(new Windows.Graphics.SizeInt32(1000, 780));
+        var iconPath = Path.Combine(AppContext.BaseDirectory, "Assets", "AppIcon.ico");
+        if (File.Exists(iconPath)) _window.AppWindow.SetIcon(iconPath);
+        FitToScreen(_window);
         _window.Closed += (_, _) =>
         {
             _windowClosed = true;
             _closed.Cancel();
         };
+    }
+
+    /// <summary>1000 x 780 at the display's scale, centred and never larger than the work area, so Cancel and the login form stay on screen.</summary>
+    private static void FitToScreen(Window window)
+    {
+        var scale = NativeMethods.DpiScale(WinRT.Interop.WindowNative.GetWindowHandle(window));
+        var area = DisplayArea.GetFromWindowId(window.AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea;
+        var width = Math.Min((int)(1000 * scale), area.Width);
+        var height = Math.Min((int)(780 * scale), area.Height);
+        window.AppWindow.MoveAndResize(new Windows.Graphics.RectInt32(area.X + (area.Width - width) / 2, area.Y + (area.Height - height) / 2, width, height));
     }
 
     /// <summary>Deletes sync folders left behind if the app was killed mid-sync (called once at startup).</summary>
@@ -95,6 +110,14 @@ public sealed class EphemeralWebSyncWindow
         try
         {
             await sync.RunCoreAsync(progress);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && sync._capture.CompletedSteps.Count > 0)
+        {
+            // Closing the window after some services finished keeps what was already read.
+            foreach (var step in plan.Steps.Where(s => !sync._capture.CompletedSteps.Contains(s.Id)))
+            {
+                sync._capture.StepErrors.TryAdd(step.Id, $"{step.DisplayName}: window closed before this finished.");
+            }
         }
         finally
         {
@@ -173,7 +196,7 @@ public sealed class EphemeralWebSyncWindow
             {
                 _capture.StepErrors[step.Id] = $"{step.DisplayName} timed out. Finish sign-in faster or try Sync Now again.";
             }
-            catch (Exception ex) when (ex is JsonException or FormatException or EdunexException or InvalidOperationException)
+            catch (Exception ex) when (ex is JsonException or FormatException or EdunexException or InvalidOperationException or System.Runtime.InteropServices.COMException)
             {
                 _capture.StepErrors[step.Id] = $"{step.DisplayName}: {ex.Message}";
             }
@@ -190,7 +213,8 @@ public sealed class EphemeralWebSyncWindow
     {
         var core = _webView.CoreWebView2;
         _step = step;
-        SetStatus($"{step.Title}: complete any SSO, captcha or verification here. This window stays open until you are signed in.");
+        _awaitingFirstPage = true;
+        SetStatus($"Opening {step.DisplayName}… Campus pages can take up to a minute on a slow connection.");
         foreach (var js in step.DocumentScripts)
         {
             _scriptIds.Add(await core.AddScriptToExecuteOnDocumentCreatedAsync(js));
@@ -274,7 +298,7 @@ public sealed class EphemeralWebSyncWindow
             SyncStepId.Emas3Lms => MoodleSource.Emas3,
             _ => MoodleSource.Scele,
         };
-        var (deadlines, usedDom) = MoodleDashboard.ParseCapture([message.Body], html, source.Name.Split(' ')[0], source.Site, DateTimeOffset.Now);
+        var (deadlines, usedDom) = MoodleDashboard.ParseCapture([message.Body], html, source.DeadlineSource, source.Site, DateTimeOffset.Now);
         _capture.Deadlines.AddRange(deadlines);
         _capture.UsedMoodleDomFallback |= usedDom;
     }
@@ -485,6 +509,15 @@ public sealed class EphemeralWebSyncWindow
 
     private async void OnNavigationCompleted(CoreWebView2 sender, CoreWebView2NavigationCompletedEventArgs e)
     {
+        // OperationCanceled is a redirect replacing the page before it finished, which SSO does all the time.
+        if (_step is { } step && e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
+        {
+            // There is no address bar here, so name the site that is asking for the password.
+            if (e.IsSuccess) SetStatus($"{step.Title} ({new Uri(sender.Source).Host}): complete any SSO, captcha or verification here. This window stays open until you are signed in.");
+            else if (_awaitingFirstPage) SetStatus($"{step.DisplayName} did not load ({e.WebErrorStatus}). Check your connection, then press Cancel and Sync Now again.");
+            _awaitingFirstPage = false;
+        }
+
         if (_onPageLoaded is not { } handler || !e.IsSuccess || !Uri.TryCreate(sender.Source, UriKind.Absolute, out var uri)) return;
         try
         {
