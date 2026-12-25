@@ -18,7 +18,7 @@ The build isn't signed with a paid certificate, so SmartScreen may show "Windows
 
 Lumi Lite no longer exits silently. A startup failure shows an error dialog and writes the details to `%LOCALAPPDATA%\LumiLite\crash.log`. Paste that path into File Explorer's address bar to open it, and attach the file when you [open an issue](https://github.com/xvierpalopo/LumiLite/issues).
 
-This build compiles and passes its unit tests in CI but hasn't been tested much on real Windows desktops yet, so reports help.
+CI installs and opens this build on Windows Server 2025. It hasn't been tried on many real PCs yet, so reports help.
 
 ## Project layout
 
