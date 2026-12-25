@@ -856,6 +856,9 @@ public enum ProactiveWeatherAlertEvaluator {
             pt.date >= now.addingTimeInterval(-3600) && pt.date < tomorrowStart
         }
         let todayDaily = snapshot.daily.first
+        // Whole-day figures include hours that already passed, so they only stand in when no hourly data is left.
+        let dailyOnly = remainingTodayHours.isEmpty
+        let isUVPeakAhead = cal.component(.hour, from: now) < 16
 
         var alerts: [ProactiveWeatherAlert] = []
 
@@ -868,7 +871,8 @@ public enum ProactiveWeatherAlertEvaluator {
             let chance = pt.rainChance ?? (Double(pt.precipitationProbability ?? 0) / 100.0)
             return chance >= thresholds.rainChance || pt.precipitationMM >= thresholds.rainPrecipitationMM
         }
-        let hasRainDailyToday = (todayDaily?.precipitationSumMM ?? 0) >= 2.5
+        let hasRainDailyToday = dailyOnly
+            && (todayDaily?.precipitationSumMM ?? 0) >= 2.5
             && (todayDaily?.precipitationProbabilityMax ?? 0) >= Int((thresholds.rainChance * 100).rounded())
 
         if (hasRainWindowToday || hasRainHourToday || hasRainDailyToday),
@@ -892,8 +896,8 @@ public enum ProactiveWeatherAlertEvaluator {
         let tempCandidates: [Double] = [
             snapshot.current?.temperatureC,
             snapshot.current?.apparentTemperatureC,
-            snapshot.current?.dailyHighC,
-            todayDaily?.tempMaxC
+            dailyOnly ? snapshot.current?.dailyHighC : nil,
+            dailyOnly ? todayDaily?.tempMaxC : nil
         ].compactMap { $0 } + remainingTodayHours.flatMap { [$0.temperatureC, $0.apparentTemperatureC].compactMap { $0 } }
 
         if let maxTemp = tempCandidates.max(),
@@ -917,7 +921,7 @@ public enum ProactiveWeatherAlertEvaluator {
 
         // 3. High UV Today
         let uvCandidates: [Double] = [
-            todayDaily?.uvIndexMax,
+            isUVPeakAhead ? todayDaily?.uvIndexMax : nil,
             snapshot.current?.uvIndex
         ].compactMap { $0 }
 

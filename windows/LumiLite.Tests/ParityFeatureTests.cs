@@ -316,6 +316,19 @@ public class ParityFeatureTests
         [new DailyForecast(new DateOnly(2026, 12, 15), 2, temp, 24, (int)rainProb, precip, uv)],
         []);
 
+    [Theory]
+    [InlineData(8, 0, 3)]
+    [InlineData(21, 37, 0)]
+    public void ProactiveAlertsIgnoreHoursThatAlreadyPassed(int hour, int minute, int expected)
+    {
+        // Hot, wet and high UV at 14:00 only; the daily figures still say so late in the evening.
+        var hourly = Enumerable.Range(0, 24).Select(h => new HourlyForecast(
+            new DateTimeOffset(2026, 12, 25, h, 0, 0, Wib), h == 14 ? 35 : 26, h == 14 ? 63 : 3, h == 14 ? 90 : 10, null, h == 14 ? 9 : 0, h == 14 ? 8 : 0)).ToList();
+        var snapshot = new WeatherSnapshot(Wib, 26, hourly, [new DailyForecast(new DateOnly(2026, 12, 25), 63, 35, 24, 90, 8, 9)], []);
+        var now = new DateTimeOffset(2026, 12, 25, hour, minute, 0, Wib);
+        Assert.Equal(expected, ProactiveWeatherEvaluator.Evaluate(snapshot, true, new HashSet<string>(), now).Count);
+    }
+
     [Fact]
     public void ProactiveAlertsTriggerOncePerDay()
     {

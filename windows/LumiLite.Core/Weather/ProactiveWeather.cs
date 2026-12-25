@@ -61,11 +61,13 @@ public static class ProactiveWeatherEvaluator
         var id = language == AppLanguage.Id;
         var remaining = snapshot.Hourly.Where(h => h.Time >= now.AddHours(-1) && h.Time < tomorrow).ToList();
         var today = snapshot.Today(now);
+        // Whole-day figures include hours that already passed, so they only stand in when no hourly data is left.
+        var dailyOnly = remaining.Count == 0;
         var alerts = new List<ProactiveWeatherAlert>();
 
         var rainWindow = snapshot.RainWindows.Any(w => w.End >= now && w.Start < tomorrow && (w.MaxChance >= th.RainChance || w.PeakRateMmPerHour >= th.RainPrecipitationMm));
         var rainHour = remaining.Any(h => (h.PrecipitationProbability ?? 0) / 100.0 >= th.RainChance || h.PrecipitationMm >= th.RainPrecipitationMm);
-        var rainDaily = (today?.PrecipitationSumMm ?? 0) >= 2.5 && (today?.PrecipitationProbabilityMax ?? 0) >= (int)Math.Round(th.RainChance * 100);
+        var rainDaily = dailyOnly && (today?.PrecipitationSumMm ?? 0) >= 2.5 && (today?.PrecipitationProbabilityMax ?? 0) >= (int)Math.Round(th.RainChance * 100);
         if ((rainWindow || rainHour || rainDaily) && !deliveredKeys.Contains(DedupKey(ProactiveWeatherAlertKind.RainyToday, key)))
         {
             alerts.Add(new ProactiveWeatherAlert($"proactive-rain-{key}", ProactiveWeatherAlertKind.RainyToday,
@@ -74,7 +76,7 @@ public static class ProactiveWeatherEvaluator
                 AlertTone.Info, key, now));
         }
 
-        var temps = new[] { snapshot.CurrentTemperatureC, today?.TempMaxC }
+        var temps = new[] { snapshot.CurrentTemperatureC, dailyOnly ? today?.TempMaxC : null }
             .Concat(remaining.SelectMany(h => new double?[] { h.TemperatureC, h.ApparentTemperatureC }))
             .OfType<double>()
             .ToList();
@@ -87,7 +89,7 @@ public static class ProactiveWeatherEvaluator
                 AlertTone.Warn, key, now));
         }
 
-        var uvs = new[] { today?.UvIndexMax }.Concat(remaining.Select(h => h.UvIndex)).OfType<double>().ToList();
+        var uvs = new[] { local.Hour < 16 ? today?.UvIndexMax : null }.Concat(remaining.Select(h => h.UvIndex)).OfType<double>().ToList();
         if (uvs.Count > 0 && uvs.Max() >= th.HighUvIndex && !deliveredKeys.Contains(DedupKey(ProactiveWeatherAlertKind.HighUvToday, key)))
         {
             var uv = (int)Math.Round(uvs.Max());

@@ -81,6 +81,7 @@ public sealed partial class PillWindow : Window
             AppWindow.SetIcon(iconPath);
         }
         NativeMethods.MakeToolWindow(_hwnd);
+        NativeMethods.RemoveFrame(_hwnd);
         NativeMethods.DisableDwmChrome(_hwnd);
         _backdrop = new GlassBackdropService(this);
 

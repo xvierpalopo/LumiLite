@@ -111,7 +111,7 @@ try {
     New-Item -ItemType Directory -Force -Path $dataDir | Out-Null
     Remove-Item $crashLog -ErrorAction SilentlyContinue
     $campusIndex = @{ UI = 0; UGM = 1; ITB = 2 }[$Campus]
-    Set-Content (Join-Path $dataDir 'settings.json') "{`"Campus`":$campusIndex}" -Encoding utf8
+    Set-Content (Join-Path $dataDir 'settings.json') "{`"Campus`":$campusIndex,`"ProactiveWeatherAlerts`":false}" -Encoding utf8
 
     Step 'Launch'
     [void][Lumi.Mouse]::SetCursorPos(5, 600)
@@ -133,6 +133,14 @@ try {
         Save-Screen "tab-$($tab.ToLower())"
         Assert (-not $script:app.HasExited) "tab '$tab' opens"
     }
+
+    Step 'Weather alert banner'
+    Select-Tab 'Weather'
+    Invoke-Button (Wait-Until { Find-Element (Get-Pill) $Type::Button 'Rainy' } 10 'the Rainy preview button')
+    [void](Wait-Until { Find-Text (Get-Pill) '^Hujan Terpantau' } 10 'the rain alert')
+    Save-Screen 'weather-alert'
+    Invoke-Button (Find-Element (Get-Pill) $Type::Button 'OK')
+    Select-Tab 'Settings'
 
     Step 'Dropdown stays open under the pointer and its choice is saved'
     $combo = Wait-Until { Find-Element (Get-Pill) $Type::ComboBox 'Theme' } 10 'the Theme dropdown'
